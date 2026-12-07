@@ -1,0 +1,36 @@
+# Xhibia — Engineering & Architecture Rules
+
+## 1. Core Software Principles
+- Strictly apply **SOLID**, **DRY**, **KISS**, and **OOP** principles.
+- **No Over-Engineering:** Never introduce abstractions, patterns, or wrappers unless there is a clear, immediate use case.
+- **ACID & Data Integrity:** All multi-step state mutations must be wrapped in database transactions with proper rollback handling.
+- **Strict Microservice Isolation:** Services NEVER access another service's database directly. Communicate only via **REST** (external/Gateway), **gRPC** (internal sync), or **RabbitMQ** (internal async).
+- **12-Factor & Production Readiness (Hetzner/Docker):** Zero hardcoded secrets, URLs, or `localhost` references. All configuration must come from `.env`. Every service must expose a `GET /health` endpoint and use multi-stage Dockerfiles.
+
+## 2. Security & Multi-Tenancy
+- **Authentication:** Stateless JWT (RS256). Auth Service signs with Private Key; all other services verify locally with Public Key.
+- **Authorization:** Enforce strict RBAC for roles: `super_admin`, `organizer`, `exhibitor`, `visitor`, `kiosk`.
+- **Event Isolation:** Every event-scoped query must enforce `event_id` isolation at both application level and PostgreSQL Row-Level Security (RLS) level.
+- **Input Validation:** Never trust client input. Validate strictly at the boundary (FormRequests in Laravel, Struct tags in Go, Pydantic in FastAPI).
+
+## 3. Stack-Specific Standards
+- **Laravel (Auth & Event Services):**
+  - Use Action/Service classes for business logic; keep Controllers thin.
+  - Use FormRequests for validation and API Resources for JSON serialization.
+  - Strict typing (`declare(strict_types=1);`) in all PHP files.
+- **Go (Ticketing & Check-in Service):**
+  - Follow Standard Go Project Layout (`cmd/`, `internal/handler`, `internal/service`, `internal/repository`).
+  - Explicit error handling everywhere; never ignore errors (`_`).
+  - Use context (`context.Context`) for timeouts and cancellation across DB, Redis, and gRPC calls.
+- **Python / FastAPI (Payment Service):**
+  - Strict type hints and Pydantic v2 models for all request/response schemas.
+  - Async/await for all I/O operations.
+  - Clean separation: `routers/`, `services/`, `repositories/`, `schemas/`.
+- **Vue 3 (Web Portal) & Tauri (Kiosk App):**
+  - Vue 3 Composition API with `<script setup lang="ts">` and TypeScript.
+  - Pinia for state management. Keep UI minimalist, utilitarian, and clean (Tailwind CSS).
+
+## 4. Git & Code Quality
+- Follow Conventional Commits (`feat:`, `fix:`, `chore:`, `refactor:`, `docs:`).
+- Write concise, self-documenting code. Comments should explain *why*, not *what*.
+- Never commit `.env` files; always maintain an up-to-date `.env.example` per service.
