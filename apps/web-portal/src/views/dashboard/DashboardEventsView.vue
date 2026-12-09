@@ -1,0 +1,627 @@
+<script setup lang="ts">
+import { onMounted, reactive, ref } from 'vue'
+import { Check, Copy, KeyRound, Plus, Ticket } from 'lucide-vue-next'
+import { extractApiErrorMessage } from '@/api/client'
+import { eventsApi, ticketingApi } from '@/api/services'
+import BaseModal from '@/components/BaseModal.vue'
+import StatusBadge from '@/components/StatusBadge.vue'
+import { useAuthStore } from '@/stores/auth'
+import type { EventApiKeyCreated, EventItem, EventStatus, TicketType } from '@/types/api'
+import { formatDateRange, formatMoney } from '@/utils/format'
+
+const auth = useAuthStore()
+
+const events = ref<EventItem[]>([])
+const loading = ref(true)
+const errorMessage = ref<string | null>(null)
+const feedbackMessage = ref<string | null>(null)
+
+const selectedEventForTiers = ref<EventItem | null>(null)
+const selectedEventTicketTypes = ref<TicketType[]>([])
+const loadingTiers = ref(false)
+
+// Create Event Modal
+const showCreateEventModal = ref(false)
+const savingEvent = ref(false)
+const eventForm = reactive({
+  organizer_id: auth.user?.id ?? '',
+  title: '',
+  slug: '',
+  venue: '',
+  description: '',
+  starts_at: new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 16),
+  ends_at: new Date(Date.now() + 10 * 86400000).toISOString().slice(0, 16),
+  status: 'published' as EventStatus,
+})
+
+// Create Ticket Type Modal
+const ticketTypeModalEvent = ref<EventItem | null>(null)
+const savingTicketType = ref(false)
+const ticketTypeForm = reactive({
+  name: '',
+  price_major: '0',
+  currency: 'TRY',
+  quota: 100,
+})
+
+// Generate API Key Modal
+const apiKeyModalEvent = ref<EventItem | null>(null)
+const apiKeyName = ref('')
+const generatingKey = ref(false)
+const createdApiKey = ref<EventApiKeyCreated | null>(null)
+const copiedKey = ref(false)
+
+async function loadEvents(): Promise<void> {
+  loading.value = true
+  errorMessage.value = null
+  try {
+    events.value = await eventsApi.listPublished(50)
+    const first = events.value[0]
+    if (first && !selectedEventForTiers.value) {
+      await selectEventTiers(first)
+    }
+  } catch (err) {
+    errorMessage.value = extractApiErrorMessage(err, 'Failed to load events.')
+  } finally {
+    loading.value = false
+  }
+}
+
+async function selectEventTiers(event: EventItem): Promise<void> {
+  selectedEventForTiers.value = event
+  loadingTiers.value = true
+  try {
+    selectedEventTicketTypes.value = await ticketingApi.listTicketTypes(event.id)
+  } catch {
+    selectedEventTicketTypes.value = []
+  } finally {
+    loadingTiers.value = false
+  }
+}
+
+async function handleCreateEvent(): Promise<void> {
+  savingEvent.value = true
+  errorMessage.value = null
+  feedbackMessage.value = null
+  try {
+    const created = await eventsApi.createEvent({
+      organizer_id: eventForm.organizer_id.trim(),
+      title: eventForm.title.trim(),
+      slug: eventForm.slug.trim() || undefined,
+      venue: eventForm.venue.trim(),
+      description: eventForm.description.trim() || undefined,
+      starts_at: new Date(eventForm.starts_at).toISOString(),
+      ends_at: new Date(eventForm.ends_at).toISOString(),
+      status: eventForm.status,
+    })
+    events.value = [created, ...events.value]
+    showCreateEventModal.value = false
+    eventForm.title = ''
+    eventForm.slug = ''
+    eventForm.venue = ''
+    eventForm.description = ''
+    feedbackMessage.value = `Event "${created.title}" created.`
+    await selectEventTiers(created)
+  } catch (err) {
+    errorMessage.value = extractApiErrorMessage(err, 'Failed to create event.')
+  } finally {
+    savingEvent.value = false
+  }
+}
+
+async function handleUpdateStatus(event: EventItem, nextStatus: EventStatus): Promise<void> {
+  errorMessage.value = null
+  feedbackMessage.value = null
+  try {
+    const updated = await eventsApi.updateEvent(event.id, { status: nextStatus })
+    events.value = events.value.map((item) => (item.id === updated.id ? updated : item))
+    feedbackMessage.value = `Updated "${updated.title}" status to ${updated.status}.`
+  } catch (err) {
+    errorMessage.value = extractApiErrorMessage(err, 'Failed to update event status.')
+  }
+}
+
+function openTicketTypeModal(event: EventItem): void {
+  ticketTypeModalEvent.value = event
+  ticketTypeForm.name = ''
+  ticketTypeForm.price_major = '0'
+  ticketTypeForm.currency = 'TRY'
+  ticketTypeForm.quota = 100
+}
+
+async function handleCreateTicketType(): Promise<void> {
+  if (!ticketTypeModalEvent.value) return
+  savingTicketType.value = true
+  errorMessage.value = null
+  feedbackMessage.value = null
+  try {
+    const priceMinor = Math.round(Number.parseFloat(ticketTypeForm.price_major || '0') * 100)
+    const created = await ticketingApi.createTicketType({
+      event_id: ticketTypeModalEvent.value.id,
+      name: ticketTypeForm.name.trim(),
+      price_minor: Number.isFinite(priceMinor) && priceMinor >= 0 ? priceMinor : 0,
+      currency: ticketTypeForm.currency.toUpperCase(),
+      quota: Number(ticketTypeForm.quota),
+    })
+    const target = ticketTypeModalEvent.value
+    ticketTypeModalEvent.value = null
+    feedbackMessage.value = `Ticket type "${created.name}" created for "${target.title}".`
+    await selectEventTiers(target)
+  } catch (err) {
+    errorMessage.value = extractApiErrorMessage(err, 'Failed to create ticket type.')
+  } finally {
+    savingTicketType.value = false
+  }
+}
+
+function openApiKeyModal(event: EventItem): void {
+  apiKeyModalEvent.value = event
+  apiKeyName.value = ''
+  createdApiKey.value = null
+  copiedKey.value = false
+}
+
+async function handleGenerateApiKey(): Promise<void> {
+  if (!apiKeyModalEvent.value) return
+  generatingKey.value = true
+  errorMessage.value = null
+  try {
+    createdApiKey.value = await eventsApi.createApiKey(
+      apiKeyModalEvent.value.id,
+      apiKeyName.value.trim(),
+    )
+  } catch (err) {
+    errorMessage.value = extractApiErrorMessage(err, 'Failed to generate API key.')
+  } finally {
+    generatingKey.value = false
+  }
+}
+
+async function copyApiKey(): Promise<void> {
+  if (!createdApiKey.value) return
+  await navigator.clipboard.writeText(createdApiKey.value.api_key)
+  copiedKey.value = true
+}
+
+onMounted(loadEvents)
+</script>
+
+<template>
+  <div class="space-y-6">
+    <div class="flex flex-wrap items-center justify-between gap-4">
+      <div>
+        <h1 class="text-xl font-semibold text-slate-900">Events, Tickets & API Keys</h1>
+        <p class="mt-0.5 text-sm text-slate-500">
+          Manage event lifecycle, configure ticket inventory tiers, and issue headless API keys.
+        </p>
+      </div>
+
+      <button
+        v-if="auth.hasRole('super_admin')"
+        type="button"
+        class="inline-flex items-center gap-1.5 rounded-md bg-slate-900 px-3.5 py-2 text-sm font-medium text-white hover:bg-slate-800"
+        @click="showCreateEventModal = true"
+      >
+        <Plus class="h-4 w-4" />
+        <span>New Event</span>
+      </button>
+    </div>
+
+    <div
+      v-if="errorMessage"
+      role="alert"
+      class="rounded-md border border-rose-200 bg-rose-50 px-4 py-2.5 text-sm text-rose-700"
+    >
+      {{ errorMessage }}
+    </div>
+
+    <div
+      v-if="feedbackMessage"
+      role="status"
+      class="rounded-md border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-sm text-emerald-700"
+    >
+      {{ feedbackMessage }}
+    </div>
+
+    <!-- Events Table -->
+    <div class="rounded-lg border border-slate-200 bg-white">
+      <div
+        tabindex="0"
+        role="region"
+        aria-label="Events table"
+        class="data-table-wrapper"
+      >
+        <table class="w-full border-collapse text-left text-sm">
+          <thead class="border-b border-slate-200 bg-slate-50 text-xs font-semibold uppercase tracking-wide text-slate-500">
+            <tr>
+              <th scope="col" class="px-4 py-3">Event</th>
+              <th scope="col" class="px-4 py-3">Dates</th>
+              <th scope="col" class="px-4 py-3">Status</th>
+              <th scope="col" class="px-4 py-3 text-right">Actions</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-slate-100">
+            <tr v-if="loading">
+              <td colspan="4" class="px-4 py-8 text-center text-slate-400">Loading events...</td>
+            </tr>
+            <tr v-else-if="events.length === 0">
+              <td colspan="4" class="px-4 py-8 text-center text-slate-500">
+                No events available yet.
+              </td>
+            </tr>
+            <tr
+              v-for="event in events"
+              :key="event.id"
+              :class="[
+                'hover:bg-slate-50',
+                selectedEventForTiers?.id === event.id ? 'bg-slate-50/80' : '',
+              ]"
+            >
+              <td class="px-4 py-3">
+                <button
+                  type="button"
+                  class="text-left font-medium text-slate-900 hover:underline"
+                  @click="selectEventTiers(event)"
+                >
+                  {{ event.title }}
+                </button>
+                <p class="text-xs text-slate-500">{{ event.venue }} · /{{ event.slug }}</p>
+              </td>
+              <td class="whitespace-nowrap px-4 py-3 text-xs text-slate-600">
+                {{ formatDateRange(event.starts_at, event.ends_at) }}
+              </td>
+              <td class="whitespace-nowrap px-4 py-3">
+                <StatusBadge :status="event.status" />
+              </td>
+              <td class="whitespace-nowrap px-4 py-3 text-right">
+                <div class="inline-flex items-center gap-1.5">
+                  <button
+                    v-if="event.status !== 'published'"
+                    type="button"
+                    class="rounded border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-700 hover:bg-emerald-100"
+                    @click="handleUpdateStatus(event, 'published')"
+                  >
+                    Publish
+                  </button>
+                  <button
+                    type="button"
+                    class="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                    @click="openTicketTypeModal(event)"
+                  >
+                    <Ticket class="h-3.5 w-3.5" />
+                    <span>+ Tier</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                    @click="openApiKeyModal(event)"
+                  >
+                    <KeyRound class="h-3.5 w-3.5" />
+                    <span>API Key</span>
+                  </button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Ticket Tiers for Selected Event -->
+    <div v-if="selectedEventForTiers" class="rounded-lg border border-slate-200 bg-white p-5">
+      <div class="flex items-center justify-between">
+        <div>
+          <h2 class="text-sm font-semibold text-slate-900">
+            Ticket Tiers — {{ selectedEventForTiers.title }}
+          </h2>
+          <p class="text-xs text-slate-500">Live inventory from ticketing-service.</p>
+        </div>
+        <button
+          type="button"
+          class="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50"
+          @click="openTicketTypeModal(selectedEventForTiers)"
+        >
+          <Plus class="h-3.5 w-3.5" />
+          <span>Add Tier</span>
+        </button>
+      </div>
+
+      <p v-if="loadingTiers" class="mt-4 text-xs text-slate-400">Loading ticket tiers...</p>
+      <p v-else-if="selectedEventTicketTypes.length === 0" class="mt-4 text-xs text-slate-500">
+        No ticket tiers configured for this event yet.
+      </p>
+      <div v-else class="mt-4 grid gap-3 sm:grid-cols-2">
+        <div
+          v-for="tt in selectedEventTicketTypes"
+          :key="tt.id"
+          class="flex items-center justify-between rounded-md border border-slate-200 p-3 text-sm"
+        >
+          <div>
+            <p class="font-medium text-slate-900">{{ tt.name }}</p>
+            <p class="text-xs text-slate-500">
+              Sold {{ tt.sold_count }} / {{ tt.quota }} ({{ tt.remaining_quota }} left)
+            </p>
+          </div>
+          <span class="font-semibold text-slate-900">
+            {{ formatMoney(tt.price_minor, tt.currency) }}
+          </span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Create Event Modal -->
+    <BaseModal
+      :open="showCreateEventModal"
+      title="Create Event"
+      @close="showCreateEventModal = false"
+    >
+      <form class="space-y-4" @submit.prevent="handleCreateEvent">
+        <div>
+          <label for="evt-title" class="block text-sm font-medium text-slate-700">Title</label>
+          <input
+            id="evt-title"
+            v-model="eventForm.title"
+            type="text"
+            required
+            class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
+          />
+        </div>
+
+        <div class="grid gap-3 sm:grid-cols-2">
+          <div>
+            <label for="evt-slug" class="block text-sm font-medium text-slate-700">
+              Slug (optional)
+            </label>
+            <input
+              id="evt-slug"
+              v-model="eventForm.slug"
+              type="text"
+              placeholder="auto-generated-if-blank"
+              class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
+            />
+          </div>
+          <div>
+            <label for="evt-status" class="block text-sm font-medium text-slate-700">Status</label>
+            <select
+              id="evt-status"
+              v-model="eventForm.status"
+              class="mt-1 block w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
+            >
+              <option value="published">Published</option>
+              <option value="draft">Draft</option>
+            </select>
+          </div>
+        </div>
+
+        <div>
+          <label for="evt-venue" class="block text-sm font-medium text-slate-700">Venue</label>
+          <input
+            id="evt-venue"
+            v-model="eventForm.venue"
+            type="text"
+            required
+            class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
+          />
+        </div>
+
+        <div class="grid gap-3 sm:grid-cols-2">
+          <div>
+            <label for="evt-start" class="block text-sm font-medium text-slate-700">Starts at</label>
+            <input
+              id="evt-start"
+              v-model="eventForm.starts_at"
+              type="datetime-local"
+              required
+              class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
+            />
+          </div>
+          <div>
+            <label for="evt-end" class="block text-sm font-medium text-slate-700">Ends at</label>
+            <input
+              id="evt-end"
+              v-model="eventForm.ends_at"
+              type="datetime-local"
+              required
+              class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
+            />
+          </div>
+        </div>
+
+        <div>
+          <label for="evt-organizer" class="block text-sm font-medium text-slate-700">
+            Organizer User UUID
+          </label>
+          <input
+            id="evt-organizer"
+            v-model="eventForm.organizer_id"
+            type="text"
+            required
+            class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 font-mono text-xs focus:border-slate-900 focus:outline-none"
+          />
+        </div>
+
+        <div>
+          <label for="evt-desc" class="block text-sm font-medium text-slate-700">Description</label>
+          <textarea
+            id="evt-desc"
+            v-model="eventForm.description"
+            rows="2"
+            class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
+          />
+        </div>
+
+        <div class="flex justify-end gap-2 pt-2">
+          <button
+            type="button"
+            class="rounded-md border border-slate-200 px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+            @click="showCreateEventModal = false"
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            :disabled="savingEvent"
+            class="rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-60"
+          >
+            {{ savingEvent ? 'Creating...' : 'Create Event' }}
+          </button>
+        </div>
+      </form>
+    </BaseModal>
+
+    <!-- Create Ticket Type Modal -->
+    <BaseModal
+      :open="ticketTypeModalEvent !== null"
+      :title="`Add Ticket Tier — ${ticketTypeModalEvent?.title ?? ''}`"
+      @close="ticketTypeModalEvent = null"
+    >
+      <form class="space-y-4" @submit.prevent="handleCreateTicketType">
+        <div>
+          <label for="tt-name" class="block text-sm font-medium text-slate-700">Tier name</label>
+          <input
+            id="tt-name"
+            v-model="ticketTypeForm.name"
+            type="text"
+            required
+            placeholder="General Admission or VIP Pass"
+            class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
+          />
+        </div>
+
+        <div class="grid gap-3 sm:grid-cols-3">
+          <div>
+            <label for="tt-price" class="block text-sm font-medium text-slate-700">
+              Price (0 = Free)
+            </label>
+            <input
+              id="tt-price"
+              v-model="ticketTypeForm.price_major"
+              type="number"
+              min="0"
+              step="0.01"
+              required
+              class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
+            />
+          </div>
+          <div>
+            <label for="tt-currency" class="block text-sm font-medium text-slate-700">Currency</label>
+            <select
+              id="tt-currency"
+              v-model="ticketTypeForm.currency"
+              class="mt-1 block w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
+            >
+              <option value="TRY">TRY</option>
+              <option value="USD">USD</option>
+              <option value="EUR">EUR</option>
+            </select>
+          </div>
+          <div>
+            <label for="tt-quota" class="block text-sm font-medium text-slate-700">Quota</label>
+            <input
+              id="tt-quota"
+              v-model.number="ticketTypeForm.quota"
+              type="number"
+              min="1"
+              required
+              class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
+            />
+          </div>
+        </div>
+
+        <div class="flex justify-end gap-2 pt-2">
+          <button
+            type="button"
+            class="rounded-md border border-slate-200 px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+            @click="ticketTypeModalEvent = null"
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            :disabled="savingTicketType"
+            class="rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-60"
+          >
+            {{ savingTicketType ? 'Saving...' : 'Create Ticket Tier' }}
+          </button>
+        </div>
+      </form>
+    </BaseModal>
+
+    <!-- One-Time Headless API Key Modal -->
+    <BaseModal
+      :open="apiKeyModalEvent !== null"
+      :title="`Headless API Key — ${apiKeyModalEvent?.title ?? ''}`"
+      @close="apiKeyModalEvent = null"
+    >
+      <div v-if="createdApiKey" class="space-y-4">
+        <div class="rounded-md border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">
+          Copy this key now. For security, the plaintext key is only shown once and stored as a SHA-256 hash.
+        </div>
+
+        <div>
+          <p class="text-xs font-medium text-slate-500">X-Event-API-Key</p>
+          <div class="mt-1 flex items-center gap-2">
+            <code class="block flex-1 overflow-x-auto rounded border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900">
+              {{ createdApiKey.api_key }}
+            </code>
+            <button
+              type="button"
+              class="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50"
+              @click="copyApiKey"
+            >
+              <Check v-if="copiedKey" class="h-3.5 w-3.5 text-emerald-600" />
+              <Copy v-else class="h-3.5 w-3.5" />
+              <span>{{ copiedKey ? 'Copied' : 'Copy' }}</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="flex justify-end">
+          <button
+            type="button"
+            class="rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800"
+            @click="apiKeyModalEvent = null"
+          >
+            Done
+          </button>
+        </div>
+      </div>
+
+      <form v-else class="space-y-4" @submit.prevent="handleGenerateApiKey">
+        <p class="text-sm text-slate-600">
+          Generate a scoped <code class="rounded bg-slate-100 px-1 py-0.5 text-xs">evt_live_...</code> key for
+          headless websites calling <code class="text-xs">/api/v1/events/external/*</code>.
+        </p>
+
+        <div>
+          <label for="apikey-name" class="block text-sm font-medium text-slate-700">Key label</label>
+          <input
+            id="apikey-name"
+            v-model="apiKeyName"
+            type="text"
+            required
+            placeholder="Official Event Website"
+            class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
+          />
+        </div>
+
+        <div class="flex justify-end gap-2 pt-2">
+          <button
+            type="button"
+            class="rounded-md border border-slate-200 px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+            @click="apiKeyModalEvent = null"
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            :disabled="generatingKey"
+            class="rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-60"
+          >
+            {{ generatingKey ? 'Generating...' : 'Generate Key' }}
+          </button>
+        </div>
+      </form>
+    </BaseModal>
+  </div>
+</template>

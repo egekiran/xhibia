@@ -1,0 +1,406 @@
+<script setup lang="ts">
+import { computed, onMounted, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
+import {
+  ArrowLeft,
+  Building2,
+  Calendar,
+  ExternalLink,
+  MapPin,
+  Package,
+  Ticket,
+} from 'lucide-vue-next'
+import { extractApiErrorMessage } from '@/api/client'
+import { eventsApi, ticketingApi } from '@/api/services'
+import StatusBadge from '@/components/StatusBadge.vue'
+import type { EventItem, Exhibitor, Product, TicketType } from '@/types/api'
+import { formatAttributeValue, formatDateRange, formatMoney } from '@/utils/format'
+
+type TabKey = 'tickets' | 'exhibitors' | 'products'
+
+const route = useRoute()
+const slug = computed(() => String(route.params.slug ?? ''))
+
+const event = ref<EventItem | null>(null)
+const ticketTypes = ref<TicketType[]>([])
+const exhibitors = ref<Exhibitor[]>([])
+const products = ref<Product[]>([])
+
+const activeTab = ref<TabKey>('tickets')
+const selectedCategory = ref('')
+const loading = ref(true)
+const errorMessage = ref<string | null>(null)
+
+const tabs: ReadonlyArray<{ key: TabKey; label: string }> = [
+  { key: 'tickets', label: 'Tickets' },
+  { key: 'exhibitors', label: 'Exhibitors' },
+  { key: 'products', label: 'Products' },
+]
+
+const categories = computed(() => {
+  const unique = new Set<string>()
+  for (const product of products.value) {
+    if (product.category) {
+      unique.add(product.category)
+    }
+  }
+  return Array.from(unique).sort()
+})
+
+const filteredProducts = computed(() => {
+  if (!selectedCategory.value) {
+    return products.value
+  }
+  return products.value.filter((p) => p.category === selectedCategory.value)
+})
+
+const exhibitorMap = computed(() => {
+  const map = new Map<string, Exhibitor>()
+  for (const ex of exhibitors.value) {
+    map.set(ex.id, ex)
+  }
+  return map
+})
+
+function handleTabKeydown(e: KeyboardEvent, index: number): void {
+  if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return
+  e.preventDefault()
+  const nextIndex =
+    e.key === 'ArrowRight'
+      ? (index + 1) % tabs.length
+      : (index - 1 + tabs.length) % tabs.length
+  const nextTab = tabs[nextIndex]
+  if (nextTab) {
+    activeTab.value = nextTab.key
+    document.getElementById(`event-tab-${nextTab.key}`)?.focus()
+  }
+}
+
+async function loadEventDetail(): Promise<void> {
+  if (!slug.value) return
+  loading.value = true
+  errorMessage.value = null
+  selectedCategory.value = ''
+
+  try {
+    const loadedEvent = await eventsApi.getBySlug(slug.value)
+    event.value = loadedEvent
+
+    const [loadedTypes, loadedExhibitors, loadedProducts] = await Promise.all([
+      ticketingApi.listTicketTypes(loadedEvent.id),
+      eventsApi.listApprovedExhibitors(loadedEvent.slug),
+      eventsApi.listProducts(loadedEvent.slug),
+    ])
+
+    ticketTypes.value = loadedTypes
+    exhibitors.value = loadedExhibitors
+    products.value = loadedProducts
+  } catch (err) {
+    errorMessage.value = extractApiErrorMessage(err, 'Event not found or unavailable.')
+  } finally {
+    loading.value = false
+  }
+}
+
+onMounted(loadEventDetail)
+watch(slug, loadEventDetail)
+</script>
+
+<template>
+  <main class="mx-auto max-w-6xl px-4 py-8 sm:px-6">
+    <RouterLink
+      to="/"
+      class="inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 hover:text-slate-900"
+    >
+      <ArrowLeft class="h-4 w-4" />
+      <span>All events</span>
+    </RouterLink>
+
+    <div
+      v-if="errorMessage"
+      role="alert"
+      class="mt-6 rounded-md border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700"
+    >
+      {{ errorMessage }}
+    </div>
+
+    <div v-else-if="loading" class="mt-6 space-y-4">
+      <div class="h-36 animate-pulse rounded-lg border border-slate-200 bg-white p-6" />
+      <div class="h-56 animate-pulse rounded-lg border border-slate-200 bg-white p-6" />
+    </div>
+
+    <template v-else-if="event">
+      <section class="mt-4 rounded-lg border border-slate-200 bg-white p-6">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <StatusBadge :status="event.status" />
+          <span class="font-mono text-xs text-slate-400">ID: {{ event.id }}</span>
+        </div>
+
+        <h1 class="mt-3 text-2xl font-semibold tracking-tight text-slate-900">
+          {{ event.title }}
+        </h1>
+
+        <p v-if="event.description" class="mt-2 max-w-3xl text-sm leading-relaxed text-slate-600">
+          {{ event.description }}
+        </p>
+
+        <div class="mt-5 flex flex-wrap gap-x-6 gap-y-2 border-t border-slate-100 pt-4 text-sm text-slate-700">
+          <div class="flex items-center gap-2">
+            <Calendar class="h-4 w-4 text-slate-400" />
+            <span>{{ formatDateRange(event.starts_at, event.ends_at) }}</span>
+          </div>
+          <div class="flex items-center gap-2">
+            <MapPin class="h-4 w-4 text-slate-400" />
+            <span>{{ event.venue }}</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Accessible Tabs -->
+      <section class="mt-6">
+        <div
+          role="tablist"
+          aria-label="Event sections"
+          class="flex flex-nowrap gap-1 overflow-x-auto border-b border-slate-200"
+        >
+          <button
+            v-for="(tab, idx) in tabs"
+            :id="`event-tab-${tab.key}`"
+            :key="tab.key"
+            type="button"
+            role="tab"
+            :aria-selected="activeTab === tab.key"
+            :tabindex="activeTab === tab.key ? 0 : -1"
+            class="inline-flex shrink-0 items-center gap-2 px-4 py-3 text-sm font-medium text-slate-600 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-slate-900 aria-selected:text-slate-900"
+            @click="activeTab = tab.key"
+            @keydown="handleTabKeydown($event, idx)"
+          >
+            <Ticket v-if="tab.key === 'tickets'" class="h-4 w-4" />
+            <Building2 v-else-if="tab.key === 'exhibitors'" class="h-4 w-4" />
+            <Package v-else class="h-4 w-4" />
+            <span>{{ tab.label }}</span>
+            <span class="rounded bg-slate-100 px-1.5 py-0.5 text-xs text-slate-600">
+              {{
+                tab.key === 'tickets'
+                  ? ticketTypes.length
+                  : tab.key === 'exhibitors'
+                    ? exhibitors.length
+                    : products.length
+              }}
+            </span>
+          </button>
+        </div>
+
+        <!-- Tickets Panel -->
+        <div
+          role="tabpanel"
+          aria-labelledby="event-tab-tickets"
+          :hidden="activeTab !== 'tickets'"
+        >
+          <div class="pt-5">
+            <div
+              v-if="ticketTypes.length === 0"
+              class="rounded-lg border border-slate-200 bg-white px-6 py-10 text-center text-sm text-slate-500"
+            >
+              No active ticket tiers available for this event yet.
+            </div>
+
+            <div v-else class="space-y-3">
+              <div
+                v-for="tt in ticketTypes"
+                :key="tt.id"
+                class="flex flex-col gap-4 rounded-lg border border-slate-200 bg-white p-5 sm:flex-row sm:items-center sm:justify-between"
+              >
+                <div>
+                  <h2 class="text-base font-semibold text-slate-900">{{ tt.name }}</h2>
+                  <p class="mt-1 text-sm text-slate-500">
+                    {{ tt.remaining_quota }} of {{ tt.quota }} remaining
+                  </p>
+                </div>
+
+                <div class="flex items-center justify-between gap-4 sm:justify-end">
+                  <span class="text-lg font-semibold text-slate-900">
+                    {{ formatMoney(tt.price_minor, tt.currency) }}
+                  </span>
+
+                  <RouterLink
+                    v-if="tt.remaining_quota > 0"
+                    :to="{
+                      path: `/checkout/${tt.id}`,
+                      query: { eventId: event.id, slug: event.slug },
+                    }"
+                    class="inline-flex items-center rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800"
+                  >
+                    {{ tt.price_minor === 0 ? 'Get Ticket' : 'Buy Ticket' }}
+                  </RouterLink>
+                  <button
+                    v-else
+                    type="button"
+                    disabled
+                    class="cursor-not-allowed rounded-md border border-slate-200 bg-slate-100 px-4 py-2 text-sm font-medium text-slate-400"
+                  >
+                    Sold out
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Exhibitors Panel -->
+        <div
+          role="tabpanel"
+          aria-labelledby="event-tab-exhibitors"
+          :hidden="activeTab !== 'exhibitors'"
+        >
+          <div class="pt-5">
+            <div
+              v-if="exhibitors.length === 0"
+              class="rounded-lg border border-slate-200 bg-white px-6 py-10 text-center text-sm text-slate-500"
+            >
+              No approved exhibitors listed for this event yet.
+            </div>
+
+            <div v-else class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+              <div
+                v-for="exhibitor in exhibitors"
+                :key="exhibitor.id"
+                class="flex flex-col justify-between rounded-lg border border-slate-200 bg-white p-5"
+              >
+                <div>
+                  <div class="flex items-center justify-between gap-2">
+                    <h2 class="text-base font-semibold text-slate-900">
+                      {{ exhibitor.company_name }}
+                    </h2>
+                    <span
+                      v-if="exhibitor.booth_number"
+                      class="shrink-0 rounded border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-xs font-medium text-slate-700"
+                    >
+                      Booth {{ exhibitor.booth_number }}
+                    </span>
+                  </div>
+                  <p v-if="exhibitor.description" class="mt-2 text-sm text-slate-600">
+                    {{ exhibitor.description }}
+                  </p>
+                </div>
+
+                <div v-if="exhibitor.website" class="mt-4 border-t border-slate-100 pt-3">
+                  <a
+                    :href="exhibitor.website"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="inline-flex items-center gap-1 text-xs font-medium text-slate-700 hover:text-slate-900"
+                  >
+                    <span>Visit website</span>
+                    <ExternalLink class="h-3.5 w-3.5" />
+                  </a>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- MongoDB Products Catalog Panel -->
+        <div
+          role="tabpanel"
+          aria-labelledby="event-tab-products"
+          :hidden="activeTab !== 'products'"
+        >
+          <div class="pt-5">
+            <div v-if="categories.length > 0" class="mb-4 flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                :class="[
+                  'rounded-md border px-3 py-1.5 text-xs font-medium',
+                  selectedCategory === ''
+                    ? 'border-slate-900 bg-slate-900 text-white'
+                    : 'border-slate-200 bg-white text-slate-700 hover:border-slate-400',
+                ]"
+                @click="selectedCategory = ''"
+              >
+                All categories
+              </button>
+              <button
+                v-for="cat in categories"
+                :key="cat"
+                type="button"
+                :class="[
+                  'rounded-md border px-3 py-1.5 text-xs font-medium capitalize',
+                  selectedCategory === cat
+                    ? 'border-slate-900 bg-slate-900 text-white'
+                    : 'border-slate-200 bg-white text-slate-700 hover:border-slate-400',
+                ]"
+                @click="selectedCategory = cat"
+              >
+                {{ cat }}
+              </button>
+            </div>
+
+            <div
+              v-if="filteredProducts.length === 0"
+              class="rounded-lg border border-slate-200 bg-white px-6 py-10 text-center text-sm text-slate-500"
+            >
+              No products in this catalog yet.
+            </div>
+
+            <div v-else class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+              <article
+                v-for="product in filteredProducts"
+                :key="product.id"
+                class="flex flex-col justify-between rounded-lg border border-slate-200 bg-white p-5"
+              >
+                <div>
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-xs font-medium capitalize text-slate-700">
+                      {{ product.category }}
+                    </span>
+                    <span v-if="product.sku" class="font-mono text-xs text-slate-400">
+                      {{ product.sku }}
+                    </span>
+                  </div>
+
+                  <h2 class="mt-2.5 text-base font-semibold text-slate-900">
+                    {{ product.name }}
+                  </h2>
+
+                  <p
+                    v-if="exhibitorMap.get(product.exhibitor_id)"
+                    class="mt-0.5 text-xs font-medium text-slate-500"
+                  >
+                    {{ exhibitorMap.get(product.exhibitor_id)?.company_name }}
+                    <template v-if="exhibitorMap.get(product.exhibitor_id)?.booth_number">
+                      · Booth {{ exhibitorMap.get(product.exhibitor_id)?.booth_number }}
+                    </template>
+                  </p>
+
+                  <p v-if="product.description" class="mt-2 text-sm text-slate-600">
+                    {{ product.description }}
+                  </p>
+                </div>
+
+                <!-- Dynamic schemaless MongoDB attributes -->
+                <dl
+                  v-if="Object.keys(product.attributes).length > 0"
+                  class="mt-4 divide-y divide-slate-100 rounded-md border border-slate-100 bg-slate-50/70 px-3 py-1 text-xs"
+                >
+                  <div
+                    v-for="[attrKey, attrVal] in Object.entries(product.attributes)"
+                    :key="attrKey"
+                    class="flex items-baseline justify-between gap-3 py-1.5"
+                  >
+                    <dt class="font-medium capitalize text-slate-500">
+                      {{ attrKey.replace(/_/g, ' ') }}
+                    </dt>
+                    <dd class="text-right font-medium text-slate-900">
+                      {{ formatAttributeValue(attrVal) }}
+                    </dd>
+                  </div>
+                </dl>
+              </article>
+            </div>
+          </div>
+        </div>
+      </section>
+    </template>
+  </main>
+</template>

@@ -1,0 +1,196 @@
+import { apiClient } from '@/api/client'
+import type {
+  ApiEnvelope,
+  EventApiKeyCreated,
+  EventItem,
+  EventStatus,
+  Exhibitor,
+  ExhibitorStatus,
+  PaginatedResponse,
+  PaymentRecord,
+  Product,
+  ProductAttributeValue,
+  Ticket,
+  TicketType,
+} from '@/types/api'
+
+export interface CreateEventPayload {
+  organizer_id: string
+  title: string
+  slug?: string
+  description?: string
+  venue: string
+  starts_at: string
+  ends_at: string
+  status?: EventStatus
+}
+
+export interface UpdateEventPayload {
+  title?: string
+  description?: string | null
+  venue?: string
+  starts_at?: string
+  ends_at?: string
+  status?: EventStatus
+}
+
+export interface CreateExhibitorPayload {
+  owner_user_id?: string | null
+  company_name: string
+  booth_number?: string | null
+  description?: string | null
+  website?: string | null
+  status?: ExhibitorStatus
+}
+
+export interface UpsertProductPayload {
+  name: string
+  sku?: string | null
+  category: string
+  description?: string | null
+  attributes: Record<string, ProductAttributeValue>
+  is_active?: boolean
+}
+
+export interface CreateTicketTypePayload {
+  event_id: string
+  name: string
+  price_minor: number
+  currency: string
+  quota: number
+  is_active?: boolean
+}
+
+export interface PurchaseTicketPayload {
+  event_id: string
+  ticket_type_id: string
+  attendee_name: string
+  attendee_email: string
+  idempotency_key: string
+}
+
+export const eventsApi = {
+  async listPublished(perPage = 50): Promise<EventItem[]> {
+    const res = await apiClient.get<PaginatedResponse<EventItem>>('/events', {
+      params: { per_page: perPage },
+    })
+    return res.data.data
+  },
+
+  async getBySlug(slug: string): Promise<EventItem> {
+    const res = await apiClient.get<ApiEnvelope<EventItem>>(`/events/${encodeURIComponent(slug)}`)
+    return res.data.data
+  },
+
+  async listApprovedExhibitors(slug: string, perPage = 100): Promise<Exhibitor[]> {
+    const res = await apiClient.get<PaginatedResponse<Exhibitor>>(
+      `/events/${encodeURIComponent(slug)}/exhibitors`,
+      { params: { per_page: perPage } },
+    )
+    return res.data.data
+  },
+
+  async listProducts(
+    slug: string,
+    params?: { category?: string; exhibitor_id?: string; per_page?: number },
+  ): Promise<Product[]> {
+    const res = await apiClient.get<PaginatedResponse<Product>>(
+      `/events/${encodeURIComponent(slug)}/products`,
+      { params: { per_page: 100, ...params } },
+    )
+    return res.data.data
+  },
+
+  async createEvent(payload: CreateEventPayload): Promise<EventItem> {
+    const res = await apiClient.post<ApiEnvelope<EventItem>>('/events', payload)
+    return res.data.data
+  },
+
+  async updateEvent(eventId: string, payload: UpdateEventPayload): Promise<EventItem> {
+    const res = await apiClient.patch<ApiEnvelope<EventItem>>(`/events/${eventId}`, payload)
+    return res.data.data
+  },
+
+  async createApiKey(eventId: string, name: string): Promise<EventApiKeyCreated> {
+    const res = await apiClient.post<ApiEnvelope<EventApiKeyCreated>>(
+      `/events/${eventId}/api-keys`,
+      { name },
+    )
+    return res.data.data
+  },
+
+  async createExhibitor(eventId: string, payload: CreateExhibitorPayload): Promise<Exhibitor> {
+    const res = await apiClient.post<ApiEnvelope<Exhibitor>>(
+      `/events/${eventId}/exhibitors`,
+      payload,
+    )
+    return res.data.data
+  },
+
+  async createProduct(exhibitorId: string, payload: UpsertProductPayload): Promise<Product> {
+    const res = await apiClient.post<ApiEnvelope<Product>>(
+      `/exhibitors/${exhibitorId}/products`,
+      payload,
+    )
+    return res.data.data
+  },
+
+  async updateProduct(
+    exhibitorId: string,
+    productId: string,
+    payload: Partial<UpsertProductPayload>,
+  ): Promise<Product> {
+    const res = await apiClient.patch<ApiEnvelope<Product>>(
+      `/exhibitors/${exhibitorId}/products/${productId}`,
+      payload,
+    )
+    return res.data.data
+  },
+
+  async deleteProduct(exhibitorId: string, productId: string): Promise<void> {
+    await apiClient.delete(`/exhibitors/${exhibitorId}/products/${productId}`)
+  },
+}
+
+export const ticketingApi = {
+  async listTicketTypes(eventId: string): Promise<TicketType[]> {
+    const res = await apiClient.get<ApiEnvelope<TicketType[]>>('/tickets/types', {
+      params: { event_id: eventId },
+    })
+    return res.data.data
+  },
+
+  async createTicketType(payload: CreateTicketTypePayload): Promise<TicketType> {
+    const res = await apiClient.post<ApiEnvelope<TicketType>>('/tickets/types', payload)
+    return res.data.data
+  },
+
+  async purchaseTicket(payload: PurchaseTicketPayload): Promise<Ticket> {
+    const res = await apiClient.post<ApiEnvelope<Ticket>>('/tickets/purchase', payload)
+    return res.data.data
+  },
+
+  async finalizeTicket(ticketId: string): Promise<Ticket> {
+    const res = await apiClient.post<ApiEnvelope<Ticket>>(`/tickets/${ticketId}/finalize`)
+    return res.data.data
+  },
+
+  async listMyTickets(): Promise<Ticket[]> {
+    const res = await apiClient.get<ApiEnvelope<Ticket[]>>('/tickets/my')
+    return res.data.data
+  },
+}
+
+export const paymentsApi = {
+  async getPayment(paymentId: string): Promise<PaymentRecord> {
+    const res = await apiClient.get<PaymentRecord>(`/payments/${paymentId}`)
+    return res.data
+  },
+
+  async confirmPayment(paymentId: string, cardLast4: string): Promise<PaymentRecord> {
+    const res = await apiClient.post<PaymentRecord>(`/payments/${paymentId}/confirm`, {
+      card_last4: cardLast4,
+    })
+    return res.data
+  },
+}

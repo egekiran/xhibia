@@ -1,0 +1,147 @@
+export type UserRole = 'super_admin' | 'organizer' | 'exhibitor' | 'visitor' | 'kiosk'
+
+export interface User {
+  id: string
+  name: string
+  email: string
+  role: UserRole
+  event_id: string | null
+  is_active: boolean
+  created_at: string
+  updated_at: string
+}
+
+export interface AuthTokenBundle {
+  token_type: string
+  access_token: string
+  expires_in: number
+  refresh_token: string
+  user: User
+}
+
+export type EventStatus = 'draft' | 'published' | 'archived'
+
+export interface EventItem {
+  id: string
+  organizer_id: string
+  title: string
+  slug: string
+  description: string | null
+  venue: string
+  starts_at: string
+  ends_at: string
+  status: EventStatus
+  created_at: string
+  updated_at: string
+}
+
+export interface EventApiKeyCreated {
+  id: string
+  event_id: string
+  name: string
+  key_prefix: string
+  api_key: string
+  is_active: boolean
+  created_at: string
+}
+
+export type ExhibitorStatus = 'pending' | 'approved' | 'rejected'
+
+export interface Exhibitor {
+  id: string
+  event_id: string
+  owner_user_id: string | null
+  company_name: string
+  booth_number: string | null
+  description: string | null
+  website: string | null
+  status: ExhibitorStatus
+  created_at: string
+  updated_at: string
+}
+
+export type ProductAttributeValue =
+  | string
+  | number
+  | boolean
+  | null
+  | ProductAttributeValue[]
+  | { [key: string]: ProductAttributeValue }
+
+export interface Product {
+  id: string
+  event_id: string
+  exhibitor_id: string
+  name: string
+  sku: string | null
+  category: string
+  description: string | null
+  attributes: Record<string, ProductAttributeValue>
+  is_active: boolean
+  created_at: string
+  updated_at: string
+}
+
+export interface TicketType {
+  id: string
+  event_id: string
+  name: string
+  price_minor: number
+  currency: string
+  quota: number
+  sold_count: number
+  remaining_quota: number
+  is_active: boolean
+  created_at: string
+  updated_at: string
+}
+
+export type TicketStatus = 'pending_payment' | 'issued' | 'cancelled' | 'checked_in'
+
+export interface Ticket {
+  id: string
+  event_id: string
+  ticket_type_id: string
+  ticket_type_name?: string
+  user_id: string
+  idempotency_key: string
+  attendee_name: string
+  attendee_email: string
+  payment_id: string | null
+  status: TicketStatus
+  qr_token: string | null
+  checked_in_at: string | null
+  created_at: string
+  updated_at: string
+}
+
+export type PaymentStatus = 'pending' | 'paid' | 'failed' | 'refunded'
+
+export interface PaymentRecord {
+  id: string
+  idempotency_key: string
+  event_id: string
+  order_id: string
+  user_id: string
+  amount_minor: number
+  currency: string
+  status: PaymentStatus
+  card_last4: string | null
+  failure_reason: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface ApiEnvelope<T> {
+  data: T
+}
+
+export interface PaginatedResponse<T> {
+  data: T[]
+  meta?: {
+    current_page: number
+    last_page: number
+    per_page: number
+    total: number
+  }
+}
