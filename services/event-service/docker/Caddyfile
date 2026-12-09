@@ -1,0 +1,11 @@
+{
+    auto_https off
+    frankenphp
+    admin off
+}
+
+:8002 {
+    root * /app/public
+    encode zstd gzip
+    php_server
+}

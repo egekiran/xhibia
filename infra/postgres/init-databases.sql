@@ -13,3 +13,7 @@ WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'xhibia_ticketing')\ge
 
 SELECT 'CREATE DATABASE xhibia_payment'
 WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'xhibia_payment')\gexec
+
+-- Dedicated non-superuser, NOBYPASSRLS role used for transaction-scoped RLS enforcement in event-service.
+SELECT 'CREATE ROLE xhibia_event_app NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS'
+WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'xhibia_event_app')\gexec
