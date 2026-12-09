@@ -1,0 +1,83 @@
+export type UserRole = 'super_admin' | 'organizer' | 'exhibitor' | 'visitor' | 'kiosk'
+
+export const ALLOWED_KIOSK_ROLES: readonly UserRole[] = [
+  'kiosk',
+  'organizer',
+  'super_admin',
+] as const
+
+export interface User {
+  id: string
+  name: string
+  email: string
+  role: UserRole
+  event_id: string | null
+  is_active: boolean
+}
+
+export interface AuthTokenBundle {
+  token_type: string
+  access_token: string
+  expires_in: number
+  refresh_token: string
+  user: User
+}
+
+export interface EventItem {
+  id: string
+  organizer_id: string
+  title: string
+  slug: string
+  description: string | null
+  venue: string | null
+  starts_at: string
+  ends_at: string
+  status: 'draft' | 'published' | 'archived'
+}
+
+export interface CheckinBadge {
+  ticket_id: string
+  event_id: string
+  attendee_name: string
+  attendee_email: string
+  ticket_type_name: string
+  checked_in_at: string
+}
+
+export interface GeneratedBadgePdf {
+  bytes: Uint8Array
+  blobUrl: string
+  filename: string
+}
+
+export type ScanResult =
+  | { kind: 'idle' }
+  | {
+      kind: 'success'
+      qrToken: string
+      badge: CheckinBadge
+      pdf: GeneratedBadgePdf
+      scannedAt: string
+    }
+  | {
+      kind: 'already_checked_in'
+      qrToken: string
+      message: string
+      scannedAt: string
+    }
+  | {
+      kind: 'invalid'
+      qrToken: string
+      code: string
+      message: string
+      scannedAt: string
+    }
+
+export interface ScanHistoryEntry {
+  id: string
+  qrToken: string
+  status: 'success' | 'already_checked_in' | 'invalid'
+  label: string
+  detail: string
+  timestamp: string
+}
