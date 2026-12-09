@@ -6,18 +6,25 @@ import (
 
 	"github.com/egekiran/xhibia/services/ticketing-service/internal/auth"
 	"github.com/egekiran/xhibia/services/ticketing-service/internal/domain"
+	"github.com/egekiran/xhibia/services/ticketing-service/internal/metrics"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 )
 
-func NewRouter(h *Handler, verifier *auth.Verifier) http.Handler {
+func NewRouter(h *Handler, verifier *auth.Verifier, m *metrics.Metrics) http.Handler {
+	if m == nil {
+		m = metrics.New()
+	}
+
 	r := chi.NewRouter()
 
 	r.Use(middleware.RealIP)
 	r.Use(middleware.Recoverer)
 	r.Use(middleware.Timeout(15 * time.Second))
+	r.Use(m.Middleware())
 
 	r.Get("/health", h.Health)
+	r.Handle("/metrics", m.Handler())
 
 	r.Route("/api/v1", func(r chi.Router) {
 		// Public ticket type catalog.

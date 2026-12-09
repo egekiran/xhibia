@@ -15,6 +15,7 @@ import (
 	"github.com/egekiran/xhibia/services/ticketing-service/internal/auth"
 	"github.com/egekiran/xhibia/services/ticketing-service/internal/domain"
 	"github.com/egekiran/xhibia/services/ticketing-service/internal/grpcclient"
+	"github.com/egekiran/xhibia/services/ticketing-service/internal/metrics"
 	"github.com/egekiran/xhibia/services/ticketing-service/internal/pb/paymentv1"
 	"github.com/egekiran/xhibia/services/ticketing-service/internal/repository"
 	"github.com/google/uuid"
@@ -56,6 +57,16 @@ type CheckinStore interface {
 	MarkCheckedIn(ctx context.Context, qrToken string, ttl time.Duration) error
 }
 
+type MetricsRecorder interface {
+	RecordTicketIssued(ticketType string)
+	RecordCheckinScan(result string)
+}
+
+type noopMetricsRecorder struct{}
+
+func (noopMetricsRecorder) RecordTicketIssued(string) {}
+func (noopMetricsRecorder) RecordCheckinScan(string)  {}
+
 type CreateTicketTypeInput struct {
 	EventID    uuid.UUID
 	Name       string
@@ -83,6 +94,7 @@ type TicketingService struct {
 	payments        PaymentGateway
 	publisher       EventPublisher
 	checkinStore    CheckinStore
+	metrics         MetricsRecorder
 	qrSigningSecret []byte
 	logger          *slog.Logger
 }
@@ -103,9 +115,17 @@ func NewTicketingService(
 		payments:        payments,
 		publisher:       publisher,
 		checkinStore:    checkinStore,
+		metrics:         noopMetricsRecorder{},
 		qrSigningSecret: []byte(qrSigningSecret),
 		logger:          logger,
 	}
+}
+
+func (s *TicketingService) WithMetrics(recorder MetricsRecorder) *TicketingService {
+	if recorder != nil {
+		s.metrics = recorder
+	}
+	return s
 }
 
 func (s *TicketingService) CreateTicketType(ctx context.Context, claims *auth.Claims, input CreateTicketTypeInput) (domain.TicketType, error) {
@@ -170,6 +190,7 @@ func (s *TicketingService) PurchaseTicket(ctx context.Context, claims *auth.Clai
 
 	// Free ticket: already atomically issued with QR token -> publish ticket.issued event.
 	if reserved.TicketType.PriceMinor == 0 {
+		s.metrics.RecordTicketIssued(metrics.TicketTypeFree)
 		s.publishTicketIssued(ctx, reserved.Ticket)
 		return reserved.Ticket, nil
 	}
@@ -238,6 +259,7 @@ func (s *TicketingService) FinalizeTicket(ctx context.Context, claims *auth.Clai
 			return domain.Ticket{}, issueErr
 		}
 		if transitioned {
+			s.metrics.RecordTicketIssued(metrics.TicketTypePaid)
 			s.publishTicketIssued(ctx, issued)
 		}
 		return issued, nil
@@ -260,10 +282,12 @@ func (s *TicketingService) ListMyTickets(ctx context.Context, claims *auth.Claim
 func (s *TicketingService) ScanCheckIn(ctx context.Context, claims *auth.Claims, input CheckinScanInput) (domain.CheckinBadge, error) {
 	qrToken := strings.TrimSpace(input.QRToken)
 	if qrToken == "" || input.EventID == uuid.Nil {
+		s.metrics.RecordCheckinScan(metrics.CheckinResultInvalid)
 		return domain.CheckinBadge{}, domain.ErrInvalidInput
 	}
 
 	if claims.Role != domain.RoleSuperAdmin && claims.EventID != nil && *claims.EventID != input.EventID {
+		s.metrics.RecordCheckinScan(metrics.CheckinResultInvalid)
 		return domain.CheckinBadge{}, domain.ErrForbidden
 	}
 
@@ -272,6 +296,7 @@ func (s *TicketingService) ScanCheckIn(ctx context.Context, claims *auth.Claims,
 	if err != nil {
 		s.logger.Warn("redis IsCheckedIn failed; falling back to PostgreSQL", "error", err)
 	} else if alreadyDone {
+		s.metrics.RecordCheckinScan(metrics.CheckinResultDuplicate)
 		return domain.CheckinBadge{}, domain.ErrAlreadyCheckedIn
 	}
 
@@ -281,6 +306,7 @@ func (s *TicketingService) ScanCheckIn(ctx context.Context, claims *auth.Claims,
 		return domain.CheckinBadge{}, fmt.Errorf("acquire checkin lock: %w", err)
 	}
 	if !lockAcquired {
+		s.metrics.RecordCheckinScan(metrics.CheckinResultDuplicate)
 		return domain.CheckinBadge{}, domain.ErrAlreadyCheckedIn
 	}
 	defer func() {
@@ -293,13 +319,19 @@ func (s *TicketingService) ScanCheckIn(ctx context.Context, claims *auth.Claims,
 
 	badge, err := s.repo.CheckInByQRToken(ctx, qrToken, input.EventID)
 	if err != nil {
-		if errors.Is(err, domain.ErrAlreadyCheckedIn) {
+		switch {
+		case errors.Is(err, domain.ErrAlreadyCheckedIn):
+			s.metrics.RecordCheckinScan(metrics.CheckinResultDuplicate)
 			if markErr := s.checkinStore.MarkCheckedIn(ctx, qrToken, checkinDoneTTL); markErr != nil {
 				s.logger.Warn("failed to backfill checkin done marker in redis", "error", markErr)
 			}
+		case errors.Is(err, domain.ErrNotFound), errors.Is(err, domain.ErrInvalidState):
+			s.metrics.RecordCheckinScan(metrics.CheckinResultInvalid)
 		}
 		return domain.CheckinBadge{}, err
 	}
+
+	s.metrics.RecordCheckinScan(metrics.CheckinResultSuccess)
 
 	if markErr := s.checkinStore.MarkCheckedIn(ctx, qrToken, checkinDoneTTL); markErr != nil {
 		s.logger.Warn("failed to set checkin done marker in redis", "error", markErr)

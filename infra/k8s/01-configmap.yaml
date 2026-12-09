@@ -1,0 +1,61 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: xhibia-config
+  namespace: xhibia
+data:
+  APP_ENV: "production"
+  APP_DEBUG: "false"
+  LOG_CHANNEL: "stderr"
+  LOG_LEVEL: "info"
+  DB_HOST: "postgres"
+  DB_PORT: "5432"
+  DB_SSLMODE: "disable"
+  DB_RLS_ROLE: "xhibia_event_app"
+  MONGODB_DATABASE: "xhibia_catalog"
+  REDIS_HOST: "redis"
+  REDIS_PORT: "6379"
+  REDIS_DB: "0"
+  RABBITMQ_HOST: "rabbitmq"
+  RABBITMQ_PORT: "5672"
+  RABBITMQ_VHOST: "/"
+  RABBITMQ_EXCHANGE: "xhibia.events"
+  RABBITMQ_DLX: "xhibia.dlx"
+  RABBITMQ_QUEUE: "notification.ticket_issued"
+  RABBITMQ_DLQ: "notification.ticket_issued.dlq"
+  RABBITMQ_ROUTING_KEY: "ticket.issued"
+  RABBITMQ_PREFETCH_COUNT: "10"
+  JWT_ISSUER: "xhibia-auth"
+  JWT_ACCESS_TTL_MINUTES: "15"
+  JWT_REFRESH_TTL_DAYS: "30"
+  AUTH_SERVICE_PUBLIC_KEY_URL: "http://auth-service:8001/api/v1/auth/public-key"
+  PAYMENT_GRPC_ADDR: "payment-service:50051"
+  PAYMENT_GRPC_TIMEOUT_SECONDS: "5"
+  SUPER_ADMIN_NAME: "Xhibia Super Admin"
+  SUPER_ADMIN_EMAIL: "admin@xhibia.example.com"
+  SMTP_HOST: "smtp.example.com"
+  SMTP_PORT: "587"
+  SMTP_FROM_EMAIL: "tickets@xhibia.example.com"
+  SMTP_FROM_NAME: "Xhibia Tickets"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-init-sql
+  namespace: xhibia
+data:
+  init-databases.sql: |
+    SELECT 'CREATE DATABASE xhibia_auth'
+    WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'xhibia_auth')\gexec
+
+    SELECT 'CREATE DATABASE xhibia_event'
+    WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'xhibia_event')\gexec
+
+    SELECT 'CREATE DATABASE xhibia_ticketing'
+    WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'xhibia_ticketing')\gexec
+
+    SELECT 'CREATE DATABASE xhibia_payment'
+    WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'xhibia_payment')\gexec
+
+    SELECT 'CREATE ROLE xhibia_event_app NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS'
+    WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'xhibia_event_app')\gexec

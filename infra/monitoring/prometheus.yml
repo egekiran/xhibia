@@ -1,0 +1,17 @@
+global:
+  scrape_interval: 10s
+  evaluation_interval: 10s
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  - job_name: ticketing-service
+    metrics_path: /metrics
+    scrape_interval: 10s
+    static_configs:
+      - targets: ["ticketing-service:8003"]
+        labels:
+          service: ticketing-service
+          component: core

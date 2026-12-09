@@ -10,6 +10,7 @@ import (
 	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -19,6 +20,7 @@ import (
 	"github.com/egekiran/xhibia/services/ticketing-service/internal/domain"
 	"github.com/egekiran/xhibia/services/ticketing-service/internal/grpcclient"
 	"github.com/egekiran/xhibia/services/ticketing-service/internal/handler"
+	"github.com/egekiran/xhibia/services/ticketing-service/internal/metrics"
 	"github.com/egekiran/xhibia/services/ticketing-service/internal/pb/paymentv1"
 	"github.com/egekiran/xhibia/services/ticketing-service/internal/repository"
 	"github.com/egekiran/xhibia/services/ticketing-service/internal/service"
@@ -256,9 +258,10 @@ func TestHTTPHandlersHealthRBACAndKioskDoubleScan(t *testing.T) {
 		byQR:        make(map[string]uuid.UUID),
 	}
 	checkin := &simpleCheckin{locks: make(map[string]bool), done: make(map[string]bool)}
-	svc := service.NewTicketingService(repo, mockPayments{}, noopPublisher{}, checkin, "qr-secret", nil)
+	promMetrics := metrics.New()
+	svc := service.NewTicketingService(repo, mockPayments{}, noopPublisher{}, checkin, "qr-secret", nil).WithMetrics(promMetrics)
 	h := handler.NewHandler(svc, okPinger{}, okPinger{}, okPinger{}, nil)
-	router := handler.NewRouter(h, verifier)
+	router := handler.NewRouter(h, verifier, promMetrics)
 
 	// 1. Health check returns 200 OK.
 	rec := httptest.NewRecorder()
@@ -370,5 +373,25 @@ func TestHTTPHandlersHealthRBACAndKioskDoubleScan(t *testing.T) {
 	// Public key was fetched once and cached locally across all authenticated requests.
 	if keyFetches.Load() != 1 {
 		t.Fatalf("expected 1 public-key HTTP fetch, got %d", keyFetches.Load())
+	}
+
+	// 6. Prometheus /metrics exposes HTTP and custom business counters with expected values.
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /metrics, got %d", rec.Code)
+	}
+	metricsBody := rec.Body.String()
+	for _, want := range []string{
+		`xhibia_http_requests_total{method="POST",route="/api/v1/checkin/scan",status="200"} 1`,
+		`xhibia_http_requests_total{method="POST",route="/api/v1/checkin/scan",status="409"} 1`,
+		`xhibia_http_request_duration_seconds_bucket`,
+		`xhibia_tickets_issued_total{type="free"} 1`,
+		`xhibia_checkin_scans_total{result="success"} 1`,
+		`xhibia_checkin_scans_total{result="duplicate"} 1`,
+	} {
+		if !strings.Contains(metricsBody, want) {
+			t.Fatalf("expected /metrics to contain %q, got:\n%s", want, metricsBody)
+		}
 	}
 }

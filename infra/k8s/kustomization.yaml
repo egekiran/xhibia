@@ -1,0 +1,18 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: xhibia
+
+labels:
+  - includeSelectors: false
+    pairs:
+      app.kubernetes.io/part-of: xhibia
+
+resources:
+  - 00-namespace.yaml
+  - 01-configmap.yaml
+  - 02-secrets.example.yaml
+  - 10-stateful-infra.yaml
+  - 20-services.yaml
+  - 30-hpa-ticketing.yaml
+  - 40-ingress.yaml

@@ -15,6 +15,7 @@ import (
 	"github.com/egekiran/xhibia/services/ticketing-service/internal/grpcclient"
 	"github.com/egekiran/xhibia/services/ticketing-service/internal/handler"
 	"github.com/egekiran/xhibia/services/ticketing-service/internal/messaging"
+	"github.com/egekiran/xhibia/services/ticketing-service/internal/metrics"
 	"github.com/egekiran/xhibia/services/ticketing-service/internal/repository"
 	"github.com/egekiran/xhibia/services/ticketing-service/internal/service"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -107,6 +108,8 @@ func main() {
 		cfg.JWTPublicKeyTimout,
 	)
 
+	promMetrics := metrics.New()
+
 	ticketingSvc := service.NewTicketingService(
 		ticketRepo,
 		paymentClient,
@@ -114,10 +117,10 @@ func main() {
 		checkinStore,
 		cfg.QRSigningSecret,
 		logger,
-	)
+	).WithMetrics(promMetrics)
 
 	httpHandler := handler.NewHandler(ticketingSvc, ticketRepo, checkinStore, rmqPublisher, logger)
-	router := handler.NewRouter(httpHandler, jwtVerifier)
+	router := handler.NewRouter(httpHandler, jwtVerifier, promMetrics)
 
 	srv := &http.Server{
 		Addr:              cfg.HTTPAddr(),
