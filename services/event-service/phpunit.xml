@@ -31,6 +31,8 @@
         <env name="DB_PASSWORD" value="change_me_postgres_password"/>
         <env name="DB_RLS_ROLE" value="xhibia_event_app"/>
         <env name="DB_URL" value=""/>
+        <env name="MONGODB_URI" value="mongodb://xhibia:change_me_mongo_password@127.0.0.1:27017/?authSource=admin"/>
+        <env name="MONGODB_DATABASE" value="xhibia_catalog_test"/>
         <env name="JWT_ISSUER" value="xhibia-auth"/>
         <env name="AUTH_SERVICE_PUBLIC_KEY_URL" value="http://auth-service:8001/api/v1/auth/public-key"/>
         <env name="MAIL_MAILER" value="array"/>

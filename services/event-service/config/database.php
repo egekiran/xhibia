@@ -102,6 +102,14 @@ return [
             'sslmode' => env('DB_SSLMODE', 'prefer'),
         ],
 
+        'mongodb' => [
+            'driver' => 'mongodb',
+            'uri' => (string) env('MONGODB_URI', ''),
+            'database' => (string) env('MONGODB_DATABASE', 'xhibia_catalog'),
+            'connect_timeout_ms' => (int) env('MONGODB_CONNECT_TIMEOUT_MS', 3000),
+            'server_selection_timeout_ms' => (int) env('MONGODB_SERVER_SELECTION_TIMEOUT_MS', 3000),
+        ],
+
         'sqlsrv' => [
             'driver' => 'sqlsrv',
             'url' => env('DB_URL'),

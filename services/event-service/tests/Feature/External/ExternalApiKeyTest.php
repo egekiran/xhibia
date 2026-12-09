@@ -88,7 +88,10 @@ class ExternalApiKeyTest extends EventTestCase
             ->assertExactJson([
                 'status' => 'ok',
                 'service' => 'event-service',
-                'database' => 'connected',
+                'dependencies' => [
+                    'postgres' => 'connected',
+                    'mongodb' => 'connected',
+                ],
             ]);
     }
 }

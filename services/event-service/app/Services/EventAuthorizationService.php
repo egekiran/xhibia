@@ -45,4 +45,17 @@ class EventAuthorizationService
 
         throw new AccessDeniedHttpException('Forbidden: you do not have permission to manage this exhibitor.');
     }
+
+    public function assertCanManageExhibitorCatalog(
+        Exhibitor $exhibitor,
+        string $userId,
+        UserRole $role,
+        ?string $jwtEventId,
+    ): void {
+        if ($role === UserRole::SuperAdmin) {
+            return;
+        }
+
+        $this->assertCanManageExhibitor($exhibitor, $userId, $role, $jwtEventId);
+    }
 }

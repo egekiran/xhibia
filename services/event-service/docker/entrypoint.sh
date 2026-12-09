@@ -5,6 +5,7 @@ mkdir -p /app/storage/logs /app/storage/framework/cache/data /app/storage/framew
 
 if [ "${RUN_MIGRATIONS:-false}" = "true" ]; then
     php /app/artisan migrate --force --no-interaction
+    php /app/artisan catalog:ensure-indexes --no-interaction
 fi
 
 exec "$@"
