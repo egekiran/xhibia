@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=75.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "xhibia-notification-worker"
+version = "0.1.0"
+description = "Xhibia stateless RabbitMQ notification worker with QR PDF ticket generation and SMTP delivery."
+requires-python = ">=3.12"
+dependencies = [
+    "aio-pika>=9.5.0,<10.0.0",
+    "aiohttp>=3.11.0,<4.0.0",
+    "aiosmtplib>=3.0.0,<5.0.0",
+    "pydantic>=2.10.0,<3.0.0",
+    "pydantic-settings>=2.6.0,<3.0.0",
+    "qrcode[pil]>=8.0,<9.0",
+    "reportlab>=4.2.0,<5.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0,<9.0.0",
+    "pytest-asyncio>=0.24.0,<1.0.0",
+    "ruff>=0.8.0,<1.0.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["app*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
