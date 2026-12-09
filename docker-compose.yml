@@ -89,6 +89,52 @@ services:
       retries: 5
       start_period: 20s
 
+  auth-service:
+    build:
+      context: ./services/auth-service
+      dockerfile: Dockerfile
+    container_name: xhibia-auth-service
+    restart: unless-stopped
+    environment:
+      APP_NAME: xhibia-auth
+      APP_ENV: ${AUTH_APP_ENV:-production}
+      APP_KEY: ${AUTH_APP_KEY:?AUTH_APP_KEY must be set in .env}
+      APP_DEBUG: ${AUTH_APP_DEBUG:-false}
+      APP_URL: http://auth-service:8001
+      LOG_CHANNEL: stderr
+      LOG_LEVEL: ${AUTH_LOG_LEVEL:-info}
+      DB_CONNECTION: pgsql
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_DATABASE: xhibia_auth
+      DB_USERNAME: ${POSTGRES_USER:?POSTGRES_USER must be set in .env}
+      DB_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      SESSION_DRIVER: array
+      CACHE_STORE: array
+      QUEUE_CONNECTION: sync
+      JWT_ISSUER: ${JWT_ISSUER:-xhibia-auth}
+      JWT_ACCESS_TTL_MINUTES: ${JWT_ACCESS_TTL_MINUTES:-15}
+      JWT_REFRESH_TTL_DAYS: ${JWT_REFRESH_TTL_DAYS:-30}
+      JWT_PRIVATE_KEY_PATH: /app/storage/keys/private.pem
+      JWT_PUBLIC_KEY_PATH: /app/storage/keys/public.pem
+      SUPER_ADMIN_NAME: ${SUPER_ADMIN_NAME:-Xhibia Super Admin}
+      SUPER_ADMIN_EMAIL: ${SUPER_ADMIN_EMAIL:-admin@xhibia.local}
+      SUPER_ADMIN_PASSWORD: ${SUPER_ADMIN_PASSWORD:?SUPER_ADMIN_PASSWORD must be set in .env}
+      RUN_MIGRATIONS: "true"
+    volumes:
+      - auth_keys:/app/storage/keys
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - xhibia_net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8001/health > /dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
   api-gateway:
     image: nginx:alpine
     container_name: xhibia-api-gateway
@@ -97,6 +143,9 @@ services:
       - "${GATEWAY_PORT:?GATEWAY_PORT must be set in .env}:80"
     volumes:
       - ./infra/gateway/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      auth-service:
+        condition: service_healthy
     networks:
       - xhibia_net
     healthcheck:
@@ -116,3 +165,4 @@ volumes:
   mongo_data:
   redis_data:
   rabbitmq_data:
+  auth_keys:
