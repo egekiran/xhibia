@@ -176,6 +176,96 @@ services:
       retries: 5
       start_period: 15s
 
+  payment-service:
+    build:
+      context: .
+      dockerfile: services/payment-service/Dockerfile
+    container_name: xhibia-payment-service
+    restart: unless-stopped
+    environment:
+      APP_NAME: xhibia-payment
+      APP_ENV: ${PAYMENT_APP_ENV:-production}
+      APP_DEBUG: ${PAYMENT_APP_DEBUG:-false}
+      LOG_LEVEL: ${PAYMENT_LOG_LEVEL:-INFO}
+      HTTP_HOST: 0.0.0.0
+      HTTP_PORT: 8004
+      GRPC_ENABLED: "true"
+      GRPC_HOST: 0.0.0.0
+      GRPC_PORT: 50051
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_DATABASE: xhibia_payment
+      DB_USERNAME: ${POSTGRES_USER:?POSTGRES_USER must be set in .env}
+      DB_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      JWT_ISSUER: ${JWT_ISSUER:-xhibia-auth}
+      AUTH_SERVICE_PUBLIC_KEY_URL: http://auth-service:8001/api/v1/auth/public-key
+      RUN_MIGRATIONS: "true"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      auth-service:
+        condition: service_healthy
+    networks:
+      - xhibia_net
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8004/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  ticketing-service:
+    build:
+      context: .
+      dockerfile: services/ticketing-service/Dockerfile
+    container_name: xhibia-ticketing-service
+    restart: unless-stopped
+    environment:
+      APP_ENV: ${TICKETING_APP_ENV:-production}
+      HTTP_HOST: 0.0.0.0
+      HTTP_PORT: 8003
+      LOG_LEVEL: ${TICKETING_LOG_LEVEL:-info}
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_DATABASE: xhibia_ticketing
+      DB_USERNAME: ${POSTGRES_USER:?POSTGRES_USER must be set in .env}
+      DB_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      DB_SSLMODE: disable
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}
+      REDIS_DB: 0
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: 5672
+      RABBITMQ_USER: ${RABBITMQ_DEFAULT_USER:?RABBITMQ_DEFAULT_USER must be set in .env}
+      RABBITMQ_PASSWORD: ${RABBITMQ_DEFAULT_PASS:?RABBITMQ_DEFAULT_PASS must be set in .env}
+      RABBITMQ_VHOST: ${RABBITMQ_DEFAULT_VHOST:?RABBITMQ_DEFAULT_VHOST must be set in .env}
+      RABBITMQ_EXCHANGE: xhibia.events
+      PAYMENT_GRPC_ADDR: payment-service:50051
+      PAYMENT_GRPC_TIMEOUT_SECONDS: 5
+      JWT_ISSUER: ${JWT_ISSUER:-xhibia-auth}
+      AUTH_SERVICE_PUBLIC_KEY_URL: http://auth-service:8001/api/v1/auth/public-key
+      QR_SIGNING_SECRET: ${TICKETING_QR_SIGNING_SECRET:?TICKETING_QR_SIGNING_SECRET must be set in .env}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      auth-service:
+        condition: service_healthy
+      payment-service:
+        condition: service_healthy
+    networks:
+      - xhibia_net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8003/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
   api-gateway:
     image: nginx:alpine
     container_name: xhibia-api-gateway
@@ -188,6 +278,10 @@ services:
       auth-service:
         condition: service_healthy
       event-service:
+        condition: service_healthy
+      payment-service:
+        condition: service_healthy
+      ticketing-service:
         condition: service_healthy
     networks:
       - xhibia_net

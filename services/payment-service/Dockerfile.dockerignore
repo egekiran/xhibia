@@ -1,0 +1,12 @@
+*
+!proto/payment.proto
+!services/payment-service/pyproject.toml
+!services/payment-service/alembic.ini
+!services/payment-service/alembic
+!services/payment-service/app
+!services/payment-service/scripts
+!services/payment-service/docker
+**/__pycache__
+**/*.pyc
+**/.env
+**/.env.*

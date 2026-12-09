@@ -1,0 +1,374 @@
+package service
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+
+	"github.com/egekiran/xhibia/services/ticketing-service/internal/auth"
+	"github.com/egekiran/xhibia/services/ticketing-service/internal/domain"
+	"github.com/egekiran/xhibia/services/ticketing-service/internal/grpcclient"
+	"github.com/egekiran/xhibia/services/ticketing-service/internal/pb/paymentv1"
+	"github.com/egekiran/xhibia/services/ticketing-service/internal/repository"
+	"github.com/google/uuid"
+)
+
+const (
+	RoutingKeyTicketIssued    = "ticket.issued"
+	RoutingKeyCheckinRecorded = "checkin.recorded"
+
+	checkinLockTTL = 10 * time.Second
+	checkinDoneTTL = 24 * time.Hour
+)
+
+type TicketStore interface {
+	CreateTicketType(ctx context.Context, tt domain.TicketType) (domain.TicketType, error)
+	ListActiveTicketTypes(ctx context.Context, eventID uuid.UUID) ([]domain.TicketType, error)
+	ReserveAndCreateTicket(ctx context.Context, params repository.ReserveTicketParams) (repository.ReserveTicketResult, error)
+	SetPaymentID(ctx context.Context, ticketID, paymentID uuid.UUID) (domain.Ticket, error)
+	GetTicketByID(ctx context.Context, ticketID uuid.UUID) (domain.Ticket, error)
+	ListUserTickets(ctx context.Context, userID uuid.UUID) ([]domain.Ticket, error)
+	MarkTicketIssued(ctx context.Context, ticketID uuid.UUID, generateQR func(ticketID, eventID uuid.UUID) (string, error)) (domain.Ticket, bool, error)
+	CancelTicketAndReleaseQuota(ctx context.Context, ticketID uuid.UUID) (domain.Ticket, error)
+	CheckInByQRToken(ctx context.Context, qrToken string, eventID uuid.UUID) (domain.CheckinBadge, error)
+}
+
+type PaymentGateway interface {
+	CreatePaymentIntent(ctx context.Context, input grpcclient.PaymentIntentInput) (grpcclient.PaymentResult, error)
+	GetPaymentStatus(ctx context.Context, paymentID uuid.UUID) (grpcclient.PaymentResult, error)
+}
+
+type EventPublisher interface {
+	Publish(ctx context.Context, routingKey string, payload any) error
+}
+
+type CheckinStore interface {
+	IsCheckedIn(ctx context.Context, qrToken string) (bool, error)
+	AcquireScanLock(ctx context.Context, qrToken string, ttl time.Duration) (bool, error)
+	ReleaseScanLock(ctx context.Context, qrToken string) error
+	MarkCheckedIn(ctx context.Context, qrToken string, ttl time.Duration) error
+}
+
+type CreateTicketTypeInput struct {
+	EventID    uuid.UUID
+	Name       string
+	PriceMinor int64
+	Currency   string
+	Quota      int
+	IsActive   *bool
+}
+
+type PurchaseTicketInput struct {
+	EventID        uuid.UUID
+	TicketTypeID   uuid.UUID
+	AttendeeName   string
+	AttendeeEmail  string
+	IdempotencyKey string
+}
+
+type CheckinScanInput struct {
+	QRToken string
+	EventID uuid.UUID
+}
+
+type TicketingService struct {
+	repo            TicketStore
+	payments        PaymentGateway
+	publisher       EventPublisher
+	checkinStore    CheckinStore
+	qrSigningSecret []byte
+	logger          *slog.Logger
+}
+
+func NewTicketingService(
+	repo TicketStore,
+	payments PaymentGateway,
+	publisher EventPublisher,
+	checkinStore CheckinStore,
+	qrSigningSecret string,
+	logger *slog.Logger,
+) *TicketingService {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &TicketingService{
+		repo:            repo,
+		payments:        payments,
+		publisher:       publisher,
+		checkinStore:    checkinStore,
+		qrSigningSecret: []byte(qrSigningSecret),
+		logger:          logger,
+	}
+}
+
+func (s *TicketingService) CreateTicketType(ctx context.Context, claims *auth.Claims, input CreateTicketTypeInput) (domain.TicketType, error) {
+	if claims.Role == domain.RoleOrganizer && claims.EventID != nil && *claims.EventID != input.EventID {
+		return domain.TicketType{}, domain.ErrForbidden
+	}
+
+	name := strings.TrimSpace(input.Name)
+	currency := strings.ToUpper(strings.TrimSpace(input.Currency))
+	if input.EventID == uuid.Nil || name == "" || input.PriceMinor < 0 || len(currency) != 3 || input.Quota <= 0 {
+		return domain.TicketType{}, domain.ErrInvalidInput
+	}
+
+	isActive := true
+	if input.IsActive != nil {
+		isActive = *input.IsActive
+	}
+
+	return s.repo.CreateTicketType(ctx, domain.TicketType{
+		ID:         uuid.New(),
+		EventID:    input.EventID,
+		Name:       name,
+		PriceMinor: input.PriceMinor,
+		Currency:   currency,
+		Quota:      input.Quota,
+		IsActive:   isActive,
+	})
+}
+
+func (s *TicketingService) ListActiveTicketTypes(ctx context.Context, eventID uuid.UUID) ([]domain.TicketType, error) {
+	if eventID == uuid.Nil {
+		return nil, domain.ErrInvalidInput
+	}
+	return s.repo.ListActiveTicketTypes(ctx, eventID)
+}
+
+func (s *TicketingService) PurchaseTicket(ctx context.Context, claims *auth.Claims, input PurchaseTicketInput) (domain.Ticket, error) {
+	name := strings.TrimSpace(input.AttendeeName)
+	email := strings.ToLower(strings.TrimSpace(input.AttendeeEmail))
+	idemKey := strings.TrimSpace(input.IdempotencyKey)
+
+	if input.EventID == uuid.Nil || input.TicketTypeID == uuid.Nil || name == "" || !strings.Contains(email, "@") || idemKey == "" {
+		return domain.Ticket{}, domain.ErrInvalidInput
+	}
+
+	reserved, err := s.repo.ReserveAndCreateTicket(ctx, repository.ReserveTicketParams{
+		EventID:        input.EventID,
+		TicketTypeID:   input.TicketTypeID,
+		UserID:         claims.UserID,
+		IdempotencyKey: idemKey,
+		AttendeeName:   name,
+		AttendeeEmail:  email,
+		GenerateQR:     s.generateQRToken,
+	})
+	if err != nil {
+		return domain.Ticket{}, err
+	}
+
+	if reserved.AlreadyExists {
+		return reserved.Ticket, nil
+	}
+
+	// Free ticket: already atomically issued with QR token -> publish ticket.issued event.
+	if reserved.TicketType.PriceMinor == 0 {
+		s.publishTicketIssued(ctx, reserved.Ticket)
+		return reserved.Ticket, nil
+	}
+
+	// Paid ticket: create payment intent over gRPC outside the PostgreSQL row lock.
+	paymentRes, err := s.payments.CreatePaymentIntent(ctx, grpcclient.PaymentIntentInput{
+		IdempotencyKey: idemKey,
+		EventID:        reserved.Ticket.EventID,
+		OrderID:        reserved.Ticket.ID,
+		UserID:         claims.UserID,
+		AmountMinor:    reserved.TicketType.PriceMinor,
+		Currency:       reserved.TicketType.Currency,
+	})
+	if err != nil {
+		// Compensating transaction: cancel reserved ticket and restore quota so no inventory leaks.
+		if _, cancelErr := s.repo.CancelTicketAndReleaseQuota(ctx, reserved.Ticket.ID); cancelErr != nil {
+			s.logger.Error("failed compensating quota release after payment gRPC error",
+				"ticket_id", reserved.Ticket.ID,
+				"grpc_error", err,
+				"cancel_error", cancelErr,
+			)
+		}
+		return domain.Ticket{}, fmt.Errorf("%w: %v", domain.ErrPaymentUpstream, err)
+	}
+
+	updated, err := s.repo.SetPaymentID(ctx, reserved.Ticket.ID, paymentRes.PaymentID)
+	if err != nil {
+		return domain.Ticket{}, fmt.Errorf("persist payment_id on ticket: %w", err)
+	}
+	return updated, nil
+}
+
+func (s *TicketingService) FinalizeTicket(ctx context.Context, claims *auth.Claims, ticketID uuid.UUID) (domain.Ticket, error) {
+	if ticketID == uuid.Nil {
+		return domain.Ticket{}, domain.ErrInvalidInput
+	}
+
+	ticket, err := s.repo.GetTicketByID(ctx, ticketID)
+	if err != nil {
+		return domain.Ticket{}, err
+	}
+
+	if !canManageTicket(ticket, claims) {
+		return domain.Ticket{}, domain.ErrForbidden
+	}
+
+	if ticket.Status == domain.TicketStatusIssued {
+		return ticket, nil
+	}
+	if ticket.Status != domain.TicketStatusPendingPayment {
+		return domain.Ticket{}, domain.ErrInvalidState
+	}
+	if ticket.PaymentID == nil {
+		return domain.Ticket{}, domain.ErrInvalidState
+	}
+
+	paymentRes, err := s.payments.GetPaymentStatus(ctx, *ticket.PaymentID)
+	if err != nil {
+		return domain.Ticket{}, fmt.Errorf("%w: %v", domain.ErrPaymentUpstream, err)
+	}
+
+	switch paymentRes.Status {
+	case paymentv1.PaymentStatus_PAID:
+		issued, transitioned, issueErr := s.repo.MarkTicketIssued(ctx, ticket.ID, s.generateQRToken)
+		if issueErr != nil {
+			return domain.Ticket{}, issueErr
+		}
+		if transitioned {
+			s.publishTicketIssued(ctx, issued)
+		}
+		return issued, nil
+
+	case paymentv1.PaymentStatus_FAILED, paymentv1.PaymentStatus_REFUNDED:
+		return s.repo.CancelTicketAndReleaseQuota(ctx, ticket.ID)
+
+	case paymentv1.PaymentStatus_PENDING:
+		return domain.Ticket{}, domain.ErrPaymentPending
+
+	default:
+		return domain.Ticket{}, domain.ErrPaymentUpstream
+	}
+}
+
+func (s *TicketingService) ListMyTickets(ctx context.Context, claims *auth.Claims) ([]domain.Ticket, error) {
+	return s.repo.ListUserTickets(ctx, claims.UserID)
+}
+
+func (s *TicketingService) ScanCheckIn(ctx context.Context, claims *auth.Claims, input CheckinScanInput) (domain.CheckinBadge, error) {
+	qrToken := strings.TrimSpace(input.QRToken)
+	if qrToken == "" || input.EventID == uuid.Nil {
+		return domain.CheckinBadge{}, domain.ErrInvalidInput
+	}
+
+	if claims.Role != domain.RoleSuperAdmin && claims.EventID != nil && *claims.EventID != input.EventID {
+		return domain.CheckinBadge{}, domain.ErrForbidden
+	}
+
+	// Fast-path Redis check to short-circuit already checked-in badges immediately.
+	alreadyDone, err := s.checkinStore.IsCheckedIn(ctx, qrToken)
+	if err != nil {
+		s.logger.Warn("redis IsCheckedIn failed; falling back to PostgreSQL", "error", err)
+	} else if alreadyDone {
+		return domain.CheckinBadge{}, domain.ErrAlreadyCheckedIn
+	}
+
+	// Redis SETNX lock prevents simultaneous double-scans at high concurrency.
+	lockAcquired, err := s.checkinStore.AcquireScanLock(ctx, qrToken, checkinLockTTL)
+	if err != nil {
+		return domain.CheckinBadge{}, fmt.Errorf("acquire checkin lock: %w", err)
+	}
+	if !lockAcquired {
+		return domain.CheckinBadge{}, domain.ErrAlreadyCheckedIn
+	}
+	defer func() {
+		releaseCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if relErr := s.checkinStore.ReleaseScanLock(releaseCtx, qrToken); relErr != nil {
+			s.logger.Warn("failed to release checkin redis lock", "error", relErr)
+		}
+	}()
+
+	badge, err := s.repo.CheckInByQRToken(ctx, qrToken, input.EventID)
+	if err != nil {
+		if errors.Is(err, domain.ErrAlreadyCheckedIn) {
+			if markErr := s.checkinStore.MarkCheckedIn(ctx, qrToken, checkinDoneTTL); markErr != nil {
+				s.logger.Warn("failed to backfill checkin done marker in redis", "error", markErr)
+			}
+		}
+		return domain.CheckinBadge{}, err
+	}
+
+	if markErr := s.checkinStore.MarkCheckedIn(ctx, qrToken, checkinDoneTTL); markErr != nil {
+		s.logger.Warn("failed to set checkin done marker in redis", "error", markErr)
+	}
+
+	if pubErr := s.publisher.Publish(ctx, RoutingKeyCheckinRecorded, map[string]any{
+		"event_type":       RoutingKeyCheckinRecorded,
+		"ticket_id":        badge.TicketID,
+		"event_id":         badge.EventID,
+		"attendee_name":    badge.AttendeeName,
+		"attendee_email":   badge.AttendeeEmail,
+		"ticket_type_name": badge.TicketTypeName,
+		"checked_in_at":    badge.CheckedInAt,
+	}); pubErr != nil {
+		s.logger.Error("failed to publish checkin.recorded event", "ticket_id", badge.TicketID, "error", pubErr)
+	}
+
+	return badge, nil
+}
+
+func (s *TicketingService) generateQRToken(ticketID, eventID uuid.UUID) (string, error) {
+	nonce := make([]byte, 16)
+	if _, err := rand.Read(nonce); err != nil {
+		return "", fmt.Errorf("read random bytes for qr token: %w", err)
+	}
+	nonceHex := hex.EncodeToString(nonce)
+
+	mac := hmac.New(sha256.New, s.qrSigningSecret)
+	if _, err := mac.Write([]byte(eventID.String() + ":" + ticketID.String() + ":" + nonceHex)); err != nil {
+		return "", fmt.Errorf("compute qr hmac: %w", err)
+	}
+	sigHex := hex.EncodeToString(mac.Sum(nil))[:32]
+
+	return "xhb_" + nonceHex + "_" + sigHex, nil
+}
+
+func (s *TicketingService) publishTicketIssued(ctx context.Context, ticket domain.Ticket) {
+	qrToken := ""
+	if ticket.QRToken != nil {
+		qrToken = *ticket.QRToken
+	}
+
+	event := domain.TicketIssuedEvent{
+		EventType:      RoutingKeyTicketIssued,
+		TicketID:       ticket.ID,
+		EventID:        ticket.EventID,
+		TicketTypeID:   ticket.TicketTypeID,
+		TicketTypeName: ticket.TicketTypeName,
+		UserID:         ticket.UserID,
+		AttendeeName:   ticket.AttendeeName,
+		AttendeeEmail:  ticket.AttendeeEmail,
+		QRToken:        qrToken,
+		IssuedAt:       time.Now().UTC(),
+	}
+
+	if err := s.publisher.Publish(ctx, RoutingKeyTicketIssued, event); err != nil {
+		s.logger.Error("failed to publish ticket.issued event to RabbitMQ",
+			"ticket_id", ticket.ID,
+			"error", err,
+		)
+	}
+}
+
+func canManageTicket(ticket domain.Ticket, claims *auth.Claims) bool {
+	if claims.Role == domain.RoleSuperAdmin {
+		return true
+	}
+	if claims.Role == domain.RoleOrganizer {
+		return claims.EventID == nil || *claims.EventID == ticket.EventID
+	}
+	return ticket.UserID == claims.UserID
+}

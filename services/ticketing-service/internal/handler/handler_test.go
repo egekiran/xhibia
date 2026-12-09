@@ -1,0 +1,374 @@
+package handler_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/egekiran/xhibia/services/ticketing-service/internal/auth"
+	"github.com/egekiran/xhibia/services/ticketing-service/internal/domain"
+	"github.com/egekiran/xhibia/services/ticketing-service/internal/grpcclient"
+	"github.com/egekiran/xhibia/services/ticketing-service/internal/handler"
+	"github.com/egekiran/xhibia/services/ticketing-service/internal/pb/paymentv1"
+	"github.com/egekiran/xhibia/services/ticketing-service/internal/repository"
+	"github.com/egekiran/xhibia/services/ticketing-service/internal/service"
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
+)
+
+type okPinger struct{ err error }
+
+func (p okPinger) Ping(_ context.Context) error { return p.err }
+
+type noopPublisher struct{}
+
+func (noopPublisher) Publish(_ context.Context, _ string, _ any) error { return nil }
+
+type mockPayments struct{}
+
+func (mockPayments) CreatePaymentIntent(_ context.Context, _ grpcclient.PaymentIntentInput) (grpcclient.PaymentResult, error) {
+	return grpcclient.PaymentResult{PaymentID: uuid.New(), Status: paymentv1.PaymentStatus_PENDING}, nil
+}
+func (mockPayments) GetPaymentStatus(_ context.Context, paymentID uuid.UUID) (grpcclient.PaymentResult, error) {
+	return grpcclient.PaymentResult{PaymentID: paymentID, Status: paymentv1.PaymentStatus_PAID}, nil
+}
+
+type simpleCheckin struct {
+	mu    sync.Mutex
+	locks map[string]bool
+	done  map[string]bool
+}
+
+func (c *simpleCheckin) IsCheckedIn(_ context.Context, qr string) (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.done[qr], nil
+}
+func (c *simpleCheckin) AcquireScanLock(_ context.Context, qr string, _ time.Duration) (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.locks[qr] {
+		return false, nil
+	}
+	c.locks[qr] = true
+	return true, nil
+}
+func (c *simpleCheckin) ReleaseScanLock(_ context.Context, qr string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.locks, qr)
+	return nil
+}
+func (c *simpleCheckin) MarkCheckedIn(_ context.Context, qr string, _ time.Duration) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.done[qr] = true
+	return nil
+}
+
+type simpleRepo struct {
+	mu          sync.Mutex
+	ticketTypes map[uuid.UUID]domain.TicketType
+	tickets     map[uuid.UUID]domain.Ticket
+	byQR        map[string]uuid.UUID
+}
+
+func (r *simpleRepo) CreateTicketType(_ context.Context, tt domain.TicketType) (domain.TicketType, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	tt.Remaining = tt.Quota
+	r.ticketTypes[tt.ID] = tt
+	return tt, nil
+}
+func (r *simpleRepo) ListActiveTicketTypes(_ context.Context, eventID uuid.UUID) ([]domain.TicketType, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]domain.TicketType, 0)
+	for _, tt := range r.ticketTypes {
+		if tt.EventID == eventID && tt.IsActive {
+			out = append(out, tt)
+		}
+	}
+	return out, nil
+}
+func (r *simpleRepo) ReserveAndCreateTicket(_ context.Context, params repository.ReserveTicketParams) (repository.ReserveTicketResult, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	tt, ok := r.ticketTypes[params.TicketTypeID]
+	if !ok {
+		return repository.ReserveTicketResult{}, domain.ErrNotFound
+	}
+	if tt.SoldCount >= tt.Quota {
+		return repository.ReserveTicketResult{}, domain.ErrSoldOut
+	}
+	tt.SoldCount++
+	tt.Remaining = tt.Quota - tt.SoldCount
+	r.ticketTypes[tt.ID] = tt
+	id := uuid.New()
+	tok, err := params.GenerateQR(id, params.EventID)
+	if err != nil {
+		return repository.ReserveTicketResult{}, err
+	}
+	t := domain.Ticket{
+		ID:             id,
+		EventID:        params.EventID,
+		TicketTypeID:   tt.ID,
+		TicketTypeName: tt.Name,
+		UserID:         params.UserID,
+		IdempotencyKey: params.IdempotencyKey,
+		AttendeeName:   params.AttendeeName,
+		AttendeeEmail:  params.AttendeeEmail,
+		Status:         domain.TicketStatusIssued,
+		QRToken:        &tok,
+	}
+	r.tickets[id] = t
+	r.byQR[tok] = id
+	return repository.ReserveTicketResult{Ticket: t, TicketType: tt}, nil
+}
+func (r *simpleRepo) SetPaymentID(_ context.Context, id, _ uuid.UUID) (domain.Ticket, error) {
+	return r.tickets[id], nil
+}
+func (r *simpleRepo) GetTicketByID(_ context.Context, id uuid.UUID) (domain.Ticket, error) {
+	return r.tickets[id], nil
+}
+func (r *simpleRepo) ListUserTickets(_ context.Context, userID uuid.UUID) ([]domain.Ticket, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]domain.Ticket, 0)
+	for _, t := range r.tickets {
+		if t.UserID == userID {
+			out = append(out, t)
+		}
+	}
+	return out, nil
+}
+func (r *simpleRepo) MarkTicketIssued(_ context.Context, id uuid.UUID, _ func(uuid.UUID, uuid.UUID) (string, error)) (domain.Ticket, bool, error) {
+	return r.tickets[id], true, nil
+}
+func (r *simpleRepo) CancelTicketAndReleaseQuota(_ context.Context, id uuid.UUID) (domain.Ticket, error) {
+	return r.tickets[id], nil
+}
+func (r *simpleRepo) CheckInByQRToken(_ context.Context, qr string, eventID uuid.UUID) (domain.CheckinBadge, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	id, ok := r.byQR[qr]
+	if !ok {
+		return domain.CheckinBadge{}, domain.ErrNotFound
+	}
+	t := r.tickets[id]
+	if t.EventID != eventID {
+		return domain.CheckinBadge{}, domain.ErrNotFound
+	}
+	if t.Status == domain.TicketStatusCheckedIn {
+		return domain.CheckinBadge{}, domain.ErrAlreadyCheckedIn
+	}
+	now := time.Now().UTC()
+	t.Status = domain.TicketStatusCheckedIn
+	t.CheckedInAt = &now
+	r.tickets[id] = t
+	return domain.CheckinBadge{
+		TicketID:       t.ID,
+		EventID:        t.EventID,
+		AttendeeName:   t.AttendeeName,
+		AttendeeEmail:  t.AttendeeEmail,
+		TicketTypeName: t.TicketTypeName,
+		CheckedInAt:    now,
+	}, nil
+}
+
+func generateTestRSA(t *testing.T) (*rsa.PrivateKey, string) {
+	t.Helper()
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate rsa key: %v", err)
+	}
+	der, err := x509.MarshalPKIXPublicKey(&priv.PublicKey)
+	if err != nil {
+		t.Fatalf("marshal public key: %v", err)
+	}
+	pubPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
+	return priv, pubPEM
+}
+
+func signTestJWT(t *testing.T, priv *rsa.PrivateKey, userID uuid.UUID, role domain.UserRole, eventID *uuid.UUID) string {
+	t.Helper()
+	now := time.Now()
+	claims := jwt.MapClaims{
+		"sub":      userID.String(),
+		"email":    string(role) + "@xhibia.test",
+		"role":     string(role),
+		"event_id": nil,
+		"iss":      "xhibia-auth",
+		"iat":      now.Unix(),
+		"exp":      now.Add(15 * time.Minute).Unix(),
+	}
+	if eventID != nil {
+		claims["event_id"] = eventID.String()
+	}
+	tok := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+	signed, err := tok.SignedString(priv)
+	if err != nil {
+		t.Fatalf("sign jwt: %v", err)
+	}
+	return signed
+}
+
+func mustMarshal(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("marshal json: %v", err)
+	}
+	return b
+}
+
+func TestHTTPHandlersHealthRBACAndKioskDoubleScan(t *testing.T) {
+	priv, pubPEM := generateTestRSA(t)
+
+	var keyFetches atomic.Int32
+	authServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		keyFetches.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(map[string]string{
+			"algorithm":  "RS256",
+			"issuer":     "xhibia-auth",
+			"public_key": pubPEM,
+		}); err != nil {
+			t.Errorf("encode pubkey: %v", err)
+		}
+	}))
+	defer authServer.Close()
+
+	verifier := auth.NewVerifier("xhibia-auth", authServer.URL, "", time.Hour, 2*time.Second)
+	repo := &simpleRepo{
+		ticketTypes: make(map[uuid.UUID]domain.TicketType),
+		tickets:     make(map[uuid.UUID]domain.Ticket),
+		byQR:        make(map[string]uuid.UUID),
+	}
+	checkin := &simpleCheckin{locks: make(map[string]bool), done: make(map[string]bool)}
+	svc := service.NewTicketingService(repo, mockPayments{}, noopPublisher{}, checkin, "qr-secret", nil)
+	h := handler.NewHandler(svc, okPinger{}, okPinger{}, okPinger{}, nil)
+	router := handler.NewRouter(h, verifier)
+
+	// 1. Health check returns 200 OK.
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /health, got %d", rec.Code)
+	}
+
+	eventID := uuid.New()
+	organizerToken := signTestJWT(t, priv, uuid.New(), domain.RoleOrganizer, &eventID)
+	visitorToken := signTestJWT(t, priv, uuid.New(), domain.RoleVisitor, nil)
+	kioskToken := signTestJWT(t, priv, uuid.New(), domain.RoleKiosk, &eventID)
+
+	// 2. Visitor cannot create ticket types (403); organizer can (201).
+	createBody := mustMarshal(t, map[string]any{
+		"event_id":    eventID.String(),
+		"name":        "Free Early Bird",
+		"price_minor": 0,
+		"currency":    "TRY",
+		"quota":       5,
+	})
+
+	reqForbidden := httptest.NewRequest(http.MethodPost, "/api/v1/tickets/types", bytes.NewReader(createBody))
+	reqForbidden.Header.Set("Authorization", "Bearer "+visitorToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, reqForbidden)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for visitor creating ticket type, got %d", rec.Code)
+	}
+
+	reqCreate := httptest.NewRequest(http.MethodPost, "/api/v1/tickets/types", bytes.NewReader(createBody))
+	reqCreate.Header.Set("Authorization", "Bearer "+organizerToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, reqCreate)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 creating ticket type, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	var ttResp struct {
+		Data domain.TicketType `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &ttResp); err != nil {
+		t.Fatalf("decode ticket type response: %v", err)
+	}
+
+	// 3. Public GET /api/v1/tickets/types?event_id=... works without JWT.
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/tickets/types?event_id="+eventID.String(), nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 listing ticket types, got %d", rec.Code)
+	}
+
+	// 4. Visitor purchases free ticket -> 201 with QR token.
+	purchaseBody := mustMarshal(t, map[string]any{
+		"event_id":        eventID.String(),
+		"ticket_type_id":  ttResp.Data.ID.String(),
+		"attendee_name":   "Jane Doe",
+		"attendee_email":  "jane@xhibia.test",
+		"idempotency_key": "http-purchase-1",
+	})
+	reqBuy := httptest.NewRequest(http.MethodPost, "/api/v1/tickets/purchase", bytes.NewReader(purchaseBody))
+	reqBuy.Header.Set("Authorization", "Bearer "+visitorToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, reqBuy)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 purchasing ticket, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	var ticketResp struct {
+		Data domain.Ticket `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &ticketResp); err != nil {
+		t.Fatalf("decode ticket response: %v", err)
+	}
+	if ticketResp.Data.QRToken == nil {
+		t.Fatalf("expected qr_token on free issued ticket")
+	}
+
+	// 5. Kiosk scans QR: first scan -> 200 OK, second scan -> 409 Conflict (already_checked_in).
+	scanBody := mustMarshal(t, map[string]any{
+		"qr_token": *ticketResp.Data.QRToken,
+		"event_id": eventID.String(),
+	})
+
+	reqScan1 := httptest.NewRequest(http.MethodPost, "/api/v1/checkin/scan", bytes.NewReader(scanBody))
+	reqScan1.Header.Set("Authorization", "Bearer "+kioskToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, reqScan1)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on first scan, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	reqScan2 := httptest.NewRequest(http.MethodPost, "/api/v1/checkin/scan", bytes.NewReader(scanBody))
+	reqScan2.Header.Set("Authorization", "Bearer "+kioskToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, reqScan2)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on second scan, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	var errResp map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil {
+		t.Fatalf("decode conflict response: %v", err)
+	}
+	if errResp["error"] != "already_checked_in" {
+		t.Fatalf("expected error=already_checked_in, got %q", errResp["error"])
+	}
+
+	// Public key was fetched once and cached locally across all authenticated requests.
+	if keyFetches.Load() != 1 {
+		t.Fatalf("expected 1 public-key HTTP fetch, got %d", keyFetches.Load())
+	}
+}

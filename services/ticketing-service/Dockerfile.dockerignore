@@ -1,0 +1,10 @@
+*
+!proto/payment.proto
+!services/ticketing-service/go.mod
+!services/ticketing-service/go.sum
+!services/ticketing-service/cmd
+!services/ticketing-service/internal
+**/.env
+**/.env.*
+**/bin
+**/coverage.out

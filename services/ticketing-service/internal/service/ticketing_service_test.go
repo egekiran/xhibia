@@ -1,0 +1,668 @@
+package service_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/egekiran/xhibia/services/ticketing-service/internal/auth"
+	"github.com/egekiran/xhibia/services/ticketing-service/internal/domain"
+	"github.com/egekiran/xhibia/services/ticketing-service/internal/grpcclient"
+	"github.com/egekiran/xhibia/services/ticketing-service/internal/pb/paymentv1"
+	"github.com/egekiran/xhibia/services/ticketing-service/internal/repository"
+	"github.com/egekiran/xhibia/services/ticketing-service/internal/service"
+	"github.com/google/uuid"
+)
+
+type memoryTicketStore struct {
+	mu          sync.Mutex
+	ticketTypes map[uuid.UUID]domain.TicketType
+	tickets     map[uuid.UUID]domain.Ticket
+	byIdem      map[string]uuid.UUID
+	byQR        map[string]uuid.UUID
+}
+
+func newMemoryTicketStore() *memoryTicketStore {
+	return &memoryTicketStore{
+		ticketTypes: make(map[uuid.UUID]domain.TicketType),
+		tickets:     make(map[uuid.UUID]domain.Ticket),
+		byIdem:      make(map[string]uuid.UUID),
+		byQR:        make(map[string]uuid.UUID),
+	}
+}
+
+func (m *memoryTicketStore) CreateTicketType(_ context.Context, tt domain.TicketType) (domain.TicketType, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if tt.ID == uuid.Nil {
+		tt.ID = uuid.New()
+	}
+	now := time.Now().UTC()
+	tt.CreatedAt = now
+	tt.UpdatedAt = now
+	tt.Remaining = tt.Quota - tt.SoldCount
+	m.ticketTypes[tt.ID] = tt
+	return tt, nil
+}
+
+func (m *memoryTicketStore) ListActiveTicketTypes(_ context.Context, eventID uuid.UUID) ([]domain.TicketType, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]domain.TicketType, 0)
+	for _, tt := range m.ticketTypes {
+		if tt.EventID == eventID && tt.IsActive {
+			tt.Remaining = tt.Quota - tt.SoldCount
+			out = append(out, tt)
+		}
+	}
+	return out, nil
+}
+
+func (m *memoryTicketStore) ReserveAndCreateTicket(_ context.Context, params repository.ReserveTicketParams) (repository.ReserveTicketResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if id, ok := m.byIdem[params.IdempotencyKey]; ok {
+		existing := m.tickets[id]
+		if existing.UserID != params.UserID {
+			return repository.ReserveTicketResult{}, domain.ErrIdempotencyConflict
+		}
+		return repository.ReserveTicketResult{Ticket: existing, AlreadyExists: true}, nil
+	}
+
+	tt, ok := m.ticketTypes[params.TicketTypeID]
+	if !ok || tt.EventID != params.EventID {
+		return repository.ReserveTicketResult{}, domain.ErrNotFound
+	}
+	if !tt.IsActive {
+		return repository.ReserveTicketResult{}, domain.ErrTicketInactive
+	}
+	if tt.SoldCount >= tt.Quota {
+		return repository.ReserveTicketResult{}, domain.ErrSoldOut
+	}
+
+	tt.SoldCount++
+	tt.Remaining = tt.Quota - tt.SoldCount
+	m.ticketTypes[tt.ID] = tt
+
+	ticketID := uuid.New()
+	status := domain.TicketStatusPendingPayment
+	var qrToken *string
+	if tt.PriceMinor == 0 {
+		tok, err := params.GenerateQR(ticketID, params.EventID)
+		if err != nil {
+			return repository.ReserveTicketResult{}, err
+		}
+		status = domain.TicketStatusIssued
+		qrToken = &tok
+		m.byQR[tok] = ticketID
+	}
+
+	now := time.Now().UTC()
+	ticket := domain.Ticket{
+		ID:             ticketID,
+		EventID:        params.EventID,
+		TicketTypeID:   tt.ID,
+		TicketTypeName: tt.Name,
+		UserID:         params.UserID,
+		IdempotencyKey: params.IdempotencyKey,
+		AttendeeName:   params.AttendeeName,
+		AttendeeEmail:  params.AttendeeEmail,
+		Status:         status,
+		QRToken:        qrToken,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}
+	m.tickets[ticket.ID] = ticket
+	m.byIdem[params.IdempotencyKey] = ticket.ID
+
+	return repository.ReserveTicketResult{Ticket: ticket, TicketType: tt}, nil
+}
+
+func (m *memoryTicketStore) SetPaymentID(_ context.Context, ticketID, paymentID uuid.UUID) (domain.Ticket, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	t, ok := m.tickets[ticketID]
+	if !ok {
+		return domain.Ticket{}, domain.ErrNotFound
+	}
+	t.PaymentID = &paymentID
+	m.tickets[ticketID] = t
+	return t, nil
+}
+
+func (m *memoryTicketStore) GetTicketByID(_ context.Context, ticketID uuid.UUID) (domain.Ticket, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	t, ok := m.tickets[ticketID]
+	if !ok {
+		return domain.Ticket{}, domain.ErrNotFound
+	}
+	return t, nil
+}
+
+func (m *memoryTicketStore) ListUserTickets(_ context.Context, userID uuid.UUID) ([]domain.Ticket, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]domain.Ticket, 0)
+	for _, t := range m.tickets {
+		if t.UserID == userID {
+			out = append(out, t)
+		}
+	}
+	return out, nil
+}
+
+func (m *memoryTicketStore) MarkTicketIssued(_ context.Context, ticketID uuid.UUID, generateQR func(ticketID, eventID uuid.UUID) (string, error)) (domain.Ticket, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	t, ok := m.tickets[ticketID]
+	if !ok {
+		return domain.Ticket{}, false, domain.ErrNotFound
+	}
+	if t.Status == domain.TicketStatusIssued {
+		return t, false, nil
+	}
+	if t.Status != domain.TicketStatusPendingPayment {
+		return domain.Ticket{}, false, domain.ErrInvalidState
+	}
+	tok, err := generateQR(t.ID, t.EventID)
+	if err != nil {
+		return domain.Ticket{}, false, err
+	}
+	t.Status = domain.TicketStatusIssued
+	t.QRToken = &tok
+	m.tickets[ticketID] = t
+	m.byQR[tok] = ticketID
+	return t, true, nil
+}
+
+func (m *memoryTicketStore) CancelTicketAndReleaseQuota(_ context.Context, ticketID uuid.UUID) (domain.Ticket, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	t, ok := m.tickets[ticketID]
+	if !ok {
+		return domain.Ticket{}, domain.ErrNotFound
+	}
+	if t.Status == domain.TicketStatusCancelled {
+		return t, nil
+	}
+	if t.Status != domain.TicketStatusPendingPayment {
+		return domain.Ticket{}, domain.ErrInvalidState
+	}
+	tt := m.ticketTypes[t.TicketTypeID]
+	if tt.SoldCount > 0 {
+		tt.SoldCount--
+		tt.Remaining = tt.Quota - tt.SoldCount
+		m.ticketTypes[tt.ID] = tt
+	}
+	t.Status = domain.TicketStatusCancelled
+	m.tickets[ticketID] = t
+	return t, nil
+}
+
+func (m *memoryTicketStore) CheckInByQRToken(_ context.Context, qrToken string, eventID uuid.UUID) (domain.CheckinBadge, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	id, ok := m.byQR[qrToken]
+	if !ok {
+		return domain.CheckinBadge{}, domain.ErrNotFound
+	}
+	t := m.tickets[id]
+	if t.EventID != eventID {
+		return domain.CheckinBadge{}, domain.ErrNotFound
+	}
+	if t.Status == domain.TicketStatusCheckedIn {
+		return domain.CheckinBadge{}, domain.ErrAlreadyCheckedIn
+	}
+	if t.Status != domain.TicketStatusIssued {
+		return domain.CheckinBadge{}, domain.ErrInvalidState
+	}
+	now := time.Now().UTC()
+	t.Status = domain.TicketStatusCheckedIn
+	t.CheckedInAt = &now
+	m.tickets[id] = t
+	return domain.CheckinBadge{
+		TicketID:       t.ID,
+		EventID:        t.EventID,
+		AttendeeName:   t.AttendeeName,
+		AttendeeEmail:  t.AttendeeEmail,
+		TicketTypeName: t.TicketTypeName,
+		CheckedInAt:    now,
+	}, nil
+}
+
+type memoryCheckinStore struct {
+	mu    sync.Mutex
+	locks map[string]bool
+	done  map[string]bool
+}
+
+func newMemoryCheckinStore() *memoryCheckinStore {
+	return &memoryCheckinStore{
+		locks: make(map[string]bool),
+		done:  make(map[string]bool),
+	}
+}
+
+func (s *memoryCheckinStore) IsCheckedIn(_ context.Context, qrToken string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.done[qrToken], nil
+}
+
+func (s *memoryCheckinStore) AcquireScanLock(_ context.Context, qrToken string, _ time.Duration) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.locks[qrToken] {
+		return false, nil
+	}
+	s.locks[qrToken] = true
+	return true, nil
+}
+
+func (s *memoryCheckinStore) ReleaseScanLock(_ context.Context, qrToken string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.locks, qrToken)
+	return nil
+}
+
+func (s *memoryCheckinStore) MarkCheckedIn(_ context.Context, qrToken string, _ time.Duration) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.done[qrToken] = true
+	return nil
+}
+
+type publishedMessage struct {
+	routingKey string
+	payload    any
+}
+
+type spyPublisher struct {
+	mu       sync.Mutex
+	messages []publishedMessage
+}
+
+func (p *spyPublisher) Publish(_ context.Context, routingKey string, payload any) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.messages = append(p.messages, publishedMessage{routingKey: routingKey, payload: payload})
+	return nil
+}
+
+func (p *spyPublisher) countByRoutingKey(key string) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := 0
+	for _, msg := range p.messages {
+		if msg.routingKey == key {
+			n++
+		}
+	}
+	return n
+}
+
+type stubPaymentGateway struct {
+	mu           sync.Mutex
+	statuses     map[uuid.UUID]paymentv1.PaymentStatus
+	failCreate   bool
+	createCalls  int
+	getCalls     int
+}
+
+func newStubPaymentGateway() *stubPaymentGateway {
+	return &stubPaymentGateway{
+		statuses: make(map[uuid.UUID]paymentv1.PaymentStatus),
+	}
+}
+
+func (g *stubPaymentGateway) CreatePaymentIntent(_ context.Context, _ grpcclient.PaymentIntentInput) (grpcclient.PaymentResult, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.createCalls++
+	if g.failCreate {
+		return grpcclient.PaymentResult{}, errors.New("rpc unavailable")
+	}
+	id := uuid.New()
+	g.statuses[id] = paymentv1.PaymentStatus_PENDING
+	return grpcclient.PaymentResult{
+		PaymentID: id,
+		Status:    paymentv1.PaymentStatus_PENDING,
+	}, nil
+}
+
+func (g *stubPaymentGateway) GetPaymentStatus(_ context.Context, paymentID uuid.UUID) (grpcclient.PaymentResult, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.getCalls++
+	status, ok := g.statuses[paymentID]
+	if !ok {
+		return grpcclient.PaymentResult{}, errors.New("not found")
+	}
+	return grpcclient.PaymentResult{
+		PaymentID: paymentID,
+		Status:    status,
+	}, nil
+}
+
+func (g *stubPaymentGateway) setStatus(paymentID uuid.UUID, st paymentv1.PaymentStatus) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.statuses[paymentID] = st
+}
+
+func TestConcurrentQuotaEnforcementPreventsOverselling(t *testing.T) {
+	ctx := context.Background()
+	store := newMemoryTicketStore()
+	pub := &spyPublisher{}
+	svc := service.NewTicketingService(store, newStubPaymentGateway(), pub, newMemoryCheckinStore(), "test-secret", nil)
+
+	eventID := uuid.New()
+	admin := &auth.Claims{UserID: uuid.New(), Email: "admin@xhibia.test", Role: domain.RoleSuperAdmin}
+
+	tt, err := svc.CreateTicketType(ctx, admin, service.CreateTicketTypeInput{
+		EventID:    eventID,
+		Name:       "Limited Free Pass",
+		PriceMinor: 0,
+		Currency:   "TRY",
+		Quota:      5,
+	})
+	if err != nil {
+		t.Fatalf("CreateTicketType failed: %v", err)
+	}
+
+	const workers = 20
+	var succeeded atomic.Int32
+	var soldOut atomic.Int32
+	var wg sync.WaitGroup
+	wg.Add(workers)
+
+	for i := range workers {
+		go func(idx int) {
+			defer wg.Done()
+			buyer := &auth.Claims{UserID: uuid.New(), Email: fmt.Sprintf("u%d@test.dev", idx), Role: domain.RoleVisitor}
+			_, buyErr := svc.PurchaseTicket(ctx, buyer, service.PurchaseTicketInput{
+				EventID:        eventID,
+				TicketTypeID:   tt.ID,
+				AttendeeName:   fmt.Sprintf("Buyer %d", idx),
+				AttendeeEmail:  fmt.Sprintf("u%d@test.dev", idx),
+				IdempotencyKey: fmt.Sprintf("idem-concurrent-%d", idx),
+			})
+			switch {
+			case buyErr == nil:
+				succeeded.Add(1)
+			case errors.Is(buyErr, domain.ErrSoldOut):
+				soldOut.Add(1)
+			default:
+				t.Errorf("unexpected purchase error: %v", buyErr)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	if succeeded.Load() != 5 {
+		t.Fatalf("expected exactly 5 tickets issued, got %d", succeeded.Load())
+	}
+	if soldOut.Load() != 15 {
+		t.Fatalf("expected 15 ErrSoldOut responses, got %d", soldOut.Load())
+	}
+	if pub.countByRoutingKey(service.RoutingKeyTicketIssued) != 5 {
+		t.Fatalf("expected 5 ticket.issued events published, got %d", pub.countByRoutingKey(service.RoutingKeyTicketIssued))
+	}
+}
+
+func TestFreeTicketPurchasePublishesEventAndIsIdempotent(t *testing.T) {
+	ctx := context.Background()
+	store := newMemoryTicketStore()
+	pub := &spyPublisher{}
+	svc := service.NewTicketingService(store, newStubPaymentGateway(), pub, newMemoryCheckinStore(), "test-secret", nil)
+
+	eventID := uuid.New()
+	admin := &auth.Claims{UserID: uuid.New(), Email: "admin@xhibia.test", Role: domain.RoleSuperAdmin}
+	tt, err := svc.CreateTicketType(ctx, admin, service.CreateTicketTypeInput{
+		EventID:    eventID,
+		Name:       "Visitor Pass",
+		PriceMinor: 0,
+		Currency:   "USD",
+		Quota:      10,
+	})
+	if err != nil {
+		t.Fatalf("CreateTicketType failed: %v", err)
+	}
+
+	buyer := &auth.Claims{UserID: uuid.New(), Email: "visitor@xhibia.test", Role: domain.RoleVisitor}
+	req := service.PurchaseTicketInput{
+		EventID:        eventID,
+		TicketTypeID:   tt.ID,
+		AttendeeName:   "Ada Lovelace",
+		AttendeeEmail:  "ada@xhibia.test",
+		IdempotencyKey: "free-idem-1",
+	}
+
+	first, err := svc.PurchaseTicket(ctx, buyer, req)
+	if err != nil {
+		t.Fatalf("first purchase failed: %v", err)
+	}
+	if first.Status != domain.TicketStatusIssued || first.QRToken == nil || *first.QRToken == "" {
+		t.Fatalf("expected issued ticket with QR token, got status=%s qr=%v", first.Status, first.QRToken)
+	}
+	if first.PaymentID != nil {
+		t.Fatalf("expected nil payment_id for free ticket")
+	}
+
+	// Idempotent retry returns the same ticket without re-publishing or consuming extra quota.
+	second, err := svc.PurchaseTicket(ctx, buyer, req)
+	if err != nil {
+		t.Fatalf("idempotent retry failed: %v", err)
+	}
+	if second.ID != first.ID {
+		t.Fatalf("expected same ticket ID %s, got %s", first.ID, second.ID)
+	}
+	if pub.countByRoutingKey(service.RoutingKeyTicketIssued) != 1 {
+		t.Fatalf("expected 1 ticket.issued publish, got %d", pub.countByRoutingKey(service.RoutingKeyTicketIssued))
+	}
+}
+
+func TestPaidTicketFlowFinalizePaidFailedAndCompensation(t *testing.T) {
+	ctx := context.Background()
+	store := newMemoryTicketStore()
+	pay := newStubPaymentGateway()
+	pub := &spyPublisher{}
+	svc := service.NewTicketingService(store, pay, pub, newMemoryCheckinStore(), "test-secret", nil)
+
+	eventID := uuid.New()
+	admin := &auth.Claims{UserID: uuid.New(), Email: "admin@xhibia.test", Role: domain.RoleSuperAdmin}
+	tt, err := svc.CreateTicketType(ctx, admin, service.CreateTicketTypeInput{
+		EventID:    eventID,
+		Name:       "VIP Pass",
+		PriceMinor: 50000,
+		Currency:   "TRY",
+		Quota:      2,
+	})
+	if err != nil {
+		t.Fatalf("CreateTicketType failed: %v", err)
+	}
+
+	buyer := &auth.Claims{UserID: uuid.New(), Email: "vip@xhibia.test", Role: domain.RoleVisitor}
+
+	// 1. Purchase paid ticket -> pending_payment + payment_id.
+	t1, err := svc.PurchaseTicket(ctx, buyer, service.PurchaseTicketInput{
+		EventID:        eventID,
+		TicketTypeID:   tt.ID,
+		AttendeeName:   "VIP One",
+		AttendeeEmail:  "vip1@xhibia.test",
+		IdempotencyKey: "paid-1",
+	})
+	if err != nil {
+		t.Fatalf("paid purchase 1 failed: %v", err)
+	}
+	if t1.Status != domain.TicketStatusPendingPayment || t1.PaymentID == nil || t1.QRToken != nil {
+		t.Fatalf("expected pending_payment with payment_id and no qr_token")
+	}
+
+	// Finalize while payment still PENDING -> ErrPaymentPending.
+	if _, err := svc.FinalizeTicket(ctx, buyer, t1.ID); !errors.Is(err, domain.ErrPaymentPending) {
+		t.Fatalf("expected ErrPaymentPending, got %v", err)
+	}
+
+	// Mark PAID and finalize -> issued + QR + RabbitMQ publish.
+	pay.setStatus(*t1.PaymentID, paymentv1.PaymentStatus_PAID)
+	issued, err := svc.FinalizeTicket(ctx, buyer, t1.ID)
+	if err != nil {
+		t.Fatalf("finalize PAID failed: %v", err)
+	}
+	if issued.Status != domain.TicketStatusIssued || issued.QRToken == nil {
+		t.Fatalf("expected issued ticket with QR token")
+	}
+	if pub.countByRoutingKey(service.RoutingKeyTicketIssued) != 1 {
+		t.Fatalf("expected 1 ticket.issued event, got %d", pub.countByRoutingKey(service.RoutingKeyTicketIssued))
+	}
+
+	// 2. Second paid ticket -> payment FAILS -> cancelled & quota released!
+	t2, err := svc.PurchaseTicket(ctx, buyer, service.PurchaseTicketInput{
+		EventID:        eventID,
+		TicketTypeID:   tt.ID,
+		AttendeeName:   "VIP Two",
+		AttendeeEmail:  "vip2@xhibia.test",
+		IdempotencyKey: "paid-2",
+	})
+	if err != nil {
+		t.Fatalf("paid purchase 2 failed: %v", err)
+	}
+	pay.setStatus(*t2.PaymentID, paymentv1.PaymentStatus_FAILED)
+	cancelled, err := svc.FinalizeTicket(ctx, buyer, t2.ID)
+	if err != nil {
+		t.Fatalf("finalize FAILED failed: %v", err)
+	}
+	if cancelled.Status != domain.TicketStatusCancelled {
+		t.Fatalf("expected cancelled status, got %s", cancelled.Status)
+	}
+
+	// Verify quota was restored (remaining should be 1 out of 2).
+	types, err := svc.ListActiveTicketTypes(ctx, eventID)
+	if err != nil {
+		t.Fatalf("ListActiveTicketTypes failed: %v", err)
+	}
+	if len(types) != 1 || types[0].Remaining != 1 {
+		t.Fatalf("expected remaining_quota=1 after failed payment release, got %+v", types)
+	}
+
+	// 3. Payment gRPC failure triggers compensating quota release.
+	pay.failCreate = true
+	if _, err := svc.PurchaseTicket(ctx, buyer, service.PurchaseTicketInput{
+		EventID:        eventID,
+		TicketTypeID:   tt.ID,
+		AttendeeName:   "VIP Three",
+		AttendeeEmail:  "vip3@xhibia.test",
+		IdempotencyKey: "paid-3",
+	}); !errors.Is(err, domain.ErrPaymentUpstream) {
+		t.Fatalf("expected ErrPaymentUpstream, got %v", err)
+	}
+	types, err = svc.ListActiveTicketTypes(ctx, eventID)
+	if err != nil {
+		t.Fatalf("ListActiveTicketTypes failed: %v", err)
+	}
+	if types[0].Remaining != 1 {
+		t.Fatalf("expected remaining_quota=1 after gRPC failure compensation, got %d", types[0].Remaining)
+	}
+}
+
+func TestKioskCheckInDoubleScanProtection(t *testing.T) {
+	ctx := context.Background()
+	store := newMemoryTicketStore()
+	checkin := newMemoryCheckinStore()
+	pub := &spyPublisher{}
+	svc := service.NewTicketingService(store, newStubPaymentGateway(), pub, checkin, "test-secret", nil)
+
+	eventID := uuid.New()
+	admin := &auth.Claims{UserID: uuid.New(), Email: "admin@xhibia.test", Role: domain.RoleSuperAdmin}
+	tt, err := svc.CreateTicketType(ctx, admin, service.CreateTicketTypeInput{
+		EventID:    eventID,
+		Name:       "General Admission",
+		PriceMinor: 0,
+		Currency:   "TRY",
+		Quota:      10,
+	})
+	if err != nil {
+		t.Fatalf("CreateTicketType failed: %v", err)
+	}
+
+	buyer := &auth.Claims{UserID: uuid.New(), Email: "attendee@xhibia.test", Role: domain.RoleVisitor}
+	ticket, err := svc.PurchaseTicket(ctx, buyer, service.PurchaseTicketInput{
+		EventID:        eventID,
+		TicketTypeID:   tt.ID,
+		AttendeeName:   "Grace Hopper",
+		AttendeeEmail:  "grace@xhibia.test",
+		IdempotencyKey: "checkin-1",
+	})
+	if err != nil {
+		t.Fatalf("PurchaseTicket failed: %v", err)
+	}
+
+	kiosk := &auth.Claims{UserID: uuid.New(), Email: "gate1@xhibia.test", Role: domain.RoleKiosk, EventID: &eventID}
+
+	// Sequential double-scan: first succeeds, second returns ErrAlreadyCheckedIn.
+	badge, err := svc.ScanCheckIn(ctx, kiosk, service.CheckinScanInput{
+		QRToken: *ticket.QRToken,
+		EventID: eventID,
+	})
+	if err != nil {
+		t.Fatalf("first scan failed: %v", err)
+	}
+	if badge.TicketID != ticket.ID || badge.AttendeeName != "Grace Hopper" || badge.TicketTypeName != "General Admission" {
+		t.Fatalf("unexpected badge payload: %+v", badge)
+	}
+
+	if _, err := svc.ScanCheckIn(ctx, kiosk, service.CheckinScanInput{
+		QRToken: *ticket.QRToken,
+		EventID: eventID,
+	}); !errors.Is(err, domain.ErrAlreadyCheckedIn) {
+		t.Fatalf("expected ErrAlreadyCheckedIn on second scan, got %v", err)
+	}
+
+	// Concurrent 10-way scan on a fresh ticket: exactly 1 succeeds, 9 get ErrAlreadyCheckedIn.
+	ticket2, err := svc.PurchaseTicket(ctx, buyer, service.PurchaseTicketInput{
+		EventID:        eventID,
+		TicketTypeID:   tt.ID,
+		AttendeeName:   "Alan Turing",
+		AttendeeEmail:  "alan@xhibia.test",
+		IdempotencyKey: "checkin-2",
+	})
+	if err != nil {
+		t.Fatalf("PurchaseTicket 2 failed: %v", err)
+	}
+
+	const scanners = 10
+	var okCount atomic.Int32
+	var conflictCount atomic.Int32
+	var wg sync.WaitGroup
+	wg.Add(scanners)
+	for range scanners {
+		go func() {
+			defer wg.Done()
+			_, scanErr := svc.ScanCheckIn(ctx, kiosk, service.CheckinScanInput{
+				QRToken: *ticket2.QRToken,
+				EventID: eventID,
+			})
+			switch {
+			case scanErr == nil:
+				okCount.Add(1)
+			case errors.Is(scanErr, domain.ErrAlreadyCheckedIn):
+				conflictCount.Add(1)
+			default:
+				t.Errorf("unexpected scan error: %v", scanErr)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if okCount.Load() != 1 || conflictCount.Load() != scanners-1 {
+		t.Fatalf("expected 1 success and %d conflicts, got ok=%d conflict=%d", scanners-1, okCount.Load(), conflictCount.Load())
+	}
+}

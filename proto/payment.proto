@@ -1,0 +1,48 @@
+syntax = "proto3";
+
+package xhibia.payment.v1;
+
+option go_package = "github.com/egekiran/xhibia/services/ticketing-service/internal/pb/paymentv1;paymentv1";
+
+enum PaymentStatus {
+  PAYMENT_STATUS_UNSPECIFIED = 0;
+  PENDING = 1;
+  PAID = 2;
+  FAILED = 3;
+  REFUNDED = 4;
+}
+
+service PaymentService {
+  rpc CreatePaymentIntent(CreatePaymentIntentRequest) returns (PaymentResponse);
+  rpc ConfirmPayment(ConfirmPaymentRequest) returns (PaymentResponse);
+  rpc GetPaymentStatus(GetPaymentStatusRequest) returns (PaymentResponse);
+}
+
+message CreatePaymentIntentRequest {
+  string idempotency_key = 1;
+  string event_id = 2;
+  string order_id = 3;
+  string user_id = 4;
+  int64 amount_minor = 5;
+  string currency = 6;
+}
+
+message ConfirmPaymentRequest {
+  string payment_id = 1;
+  string card_last4 = 2;
+}
+
+message GetPaymentStatusRequest {
+  string payment_id = 1;
+}
+
+message PaymentResponse {
+  string payment_id = 1;
+  string order_id = 2;
+  string event_id = 3;
+  int64 amount_minor = 4;
+  string currency = 5;
+  PaymentStatus status = 6;
+  string failure_reason = 7;
+  string created_at = 8;
+}

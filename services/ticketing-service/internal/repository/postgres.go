@@ -1,0 +1,588 @@
+package repository
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/egekiran/xhibia/services/ticketing-service/internal/domain"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+type ReserveTicketParams struct {
+	EventID        uuid.UUID
+	TicketTypeID   uuid.UUID
+	UserID         uuid.UUID
+	IdempotencyKey string
+	AttendeeName   string
+	AttendeeEmail  string
+	GenerateQR     func(ticketID, eventID uuid.UUID) (string, error)
+}
+
+type ReserveTicketResult struct {
+	Ticket        domain.Ticket
+	TicketType    domain.TicketType
+	AlreadyExists bool
+}
+
+type PostgresTicketRepository struct {
+	pool *pgxpool.Pool
+}
+
+func NewPostgresTicketRepository(pool *pgxpool.Pool) *PostgresTicketRepository {
+	return &PostgresTicketRepository{pool: pool}
+}
+
+func (r *PostgresTicketRepository) Ping(ctx context.Context) error {
+	return r.pool.Ping(ctx)
+}
+
+func (r *PostgresTicketRepository) CreateTicketType(ctx context.Context, tt domain.TicketType) (domain.TicketType, error) {
+	if tt.ID == uuid.Nil {
+		tt.ID = uuid.New()
+	}
+
+	row := r.pool.QueryRow(ctx, `
+		INSERT INTO ticket_types (id, event_id, name, price_minor, currency, quota, sold_count, is_active)
+		VALUES ($1, $2, $3, $4, $5, $6, 0, $7)
+		RETURNING id, event_id, name, price_minor, currency, quota, sold_count, is_active, created_at, updated_at
+	`, tt.ID, tt.EventID, tt.Name, tt.PriceMinor, tt.Currency, tt.Quota, tt.IsActive)
+
+	created, err := scanTicketType(row)
+	if err != nil {
+		return domain.TicketType{}, fmt.Errorf("insert ticket type: %w", err)
+	}
+	return created, nil
+}
+
+func (r *PostgresTicketRepository) ListActiveTicketTypes(ctx context.Context, eventID uuid.UUID) ([]domain.TicketType, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT id, event_id, name, price_minor, currency, quota, sold_count, is_active, created_at, updated_at
+		FROM ticket_types
+		WHERE event_id = $1 AND is_active = TRUE
+		ORDER BY price_minor ASC, created_at ASC
+	`, eventID)
+	if err != nil {
+		return nil, fmt.Errorf("list active ticket types: %w", err)
+	}
+	defer rows.Close()
+
+	types := make([]domain.TicketType, 0)
+	for rows.Next() {
+		tt, scanErr := scanTicketType(rows)
+		if scanErr != nil {
+			return nil, fmt.Errorf("scan ticket type: %w", scanErr)
+		}
+		types = append(types, tt)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate ticket types: %w", err)
+	}
+	return types, nil
+}
+
+// ReserveAndCreateTicket atomically locks the ticket_type row with SELECT ... FOR UPDATE,
+// verifies remaining quota, increments sold_count, and creates either an issued free ticket
+// or a pending_payment paid ticket inside a single ACID transaction.
+func (r *PostgresTicketRepository) ReserveAndCreateTicket(ctx context.Context, params ReserveTicketParams) (ReserveTicketResult, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return ReserveTicketResult{}, fmt.Errorf("begin reserve ticket tx: %w", err)
+	}
+	defer rollbackTx(ctx, tx)
+
+	// Idempotency check first inside transaction.
+	existing, err := getTicketByIdempotencyKeyTx(ctx, tx, params.IdempotencyKey)
+	if err == nil {
+		if existing.UserID != params.UserID {
+			return ReserveTicketResult{}, domain.ErrIdempotencyConflict
+		}
+		if commitErr := tx.Commit(ctx); commitErr != nil {
+			return ReserveTicketResult{}, fmt.Errorf("commit idempotent ticket lookup: %w", commitErr)
+		}
+		return ReserveTicketResult{Ticket: existing, AlreadyExists: true}, nil
+	}
+	if !errors.Is(err, domain.ErrNotFound) {
+		return ReserveTicketResult{}, err
+	}
+
+	// Lock ticket type row to prevent overselling under concurrent requests.
+	row := tx.QueryRow(ctx, `
+		SELECT id, event_id, name, price_minor, currency, quota, sold_count, is_active, created_at, updated_at
+		FROM ticket_types
+		WHERE id = $1 AND event_id = $2
+		FOR UPDATE
+	`, params.TicketTypeID, params.EventID)
+
+	tt, err := scanTicketType(row)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ReserveTicketResult{}, domain.ErrNotFound
+		}
+		return ReserveTicketResult{}, fmt.Errorf("lock ticket type: %w", err)
+	}
+
+	if !tt.IsActive {
+		return ReserveTicketResult{}, domain.ErrTicketInactive
+	}
+	if tt.SoldCount >= tt.Quota {
+		return ReserveTicketResult{}, domain.ErrSoldOut
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE ticket_types
+		SET sold_count = sold_count + 1, updated_at = NOW()
+		WHERE id = $1
+	`, tt.ID); err != nil {
+		return ReserveTicketResult{}, fmt.Errorf("increment sold_count: %w", err)
+	}
+	tt.SoldCount++
+	tt.Remaining = tt.Quota - tt.SoldCount
+
+	ticketID := uuid.New()
+	status := domain.TicketStatusPendingPayment
+	var qrToken *string
+
+	if tt.PriceMinor == 0 {
+		token, qrErr := params.GenerateQR(ticketID, params.EventID)
+		if qrErr != nil {
+			return ReserveTicketResult{}, fmt.Errorf("generate qr token: %w", qrErr)
+		}
+		status = domain.TicketStatusIssued
+		qrToken = &token
+	}
+
+	insertRow := tx.QueryRow(ctx, `
+		INSERT INTO tickets (
+			id, event_id, ticket_type_id, user_id, idempotency_key,
+			attendee_name, attendee_email, payment_id, status, qr_token
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, $8, $9)
+		RETURNING id, event_id, ticket_type_id, user_id, idempotency_key,
+		          attendee_name, attendee_email, payment_id, status, qr_token,
+		          checked_in_at, created_at, updated_at
+	`, ticketID, params.EventID, params.TicketTypeID, params.UserID, params.IdempotencyKey,
+		params.AttendeeName, params.AttendeeEmail, string(status), qrToken)
+
+	ticket, err := scanTicket(insertRow)
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			// Concurrent request won the unique idempotency_key race.
+			if rbErr := tx.Rollback(ctx); rbErr != nil && !errors.Is(rbErr, pgx.ErrTxClosed) {
+				return ReserveTicketResult{}, fmt.Errorf("rollback after unique conflict: %w", rbErr)
+			}
+			fetched, fetchErr := r.GetTicketByIdempotencyKey(ctx, params.IdempotencyKey)
+			if fetchErr != nil {
+				return ReserveTicketResult{}, fetchErr
+			}
+			if fetched.UserID != params.UserID {
+				return ReserveTicketResult{}, domain.ErrIdempotencyConflict
+			}
+			return ReserveTicketResult{Ticket: fetched, AlreadyExists: true}, nil
+		}
+		return ReserveTicketResult{}, fmt.Errorf("insert ticket: %w", err)
+	}
+	ticket.TicketTypeName = tt.Name
+
+	if err := tx.Commit(ctx); err != nil {
+		return ReserveTicketResult{}, fmt.Errorf("commit reserve ticket tx: %w", err)
+	}
+
+	return ReserveTicketResult{
+		Ticket:        ticket,
+		TicketType:    tt,
+		AlreadyExists: false,
+	}, nil
+}
+
+func (r *PostgresTicketRepository) SetPaymentID(ctx context.Context, ticketID, paymentID uuid.UUID) (domain.Ticket, error) {
+	row := r.pool.QueryRow(ctx, `
+		UPDATE tickets t
+		SET payment_id = $2, updated_at = NOW()
+		FROM ticket_types tt
+		WHERE t.id = $1 AND t.ticket_type_id = tt.id
+		RETURNING t.id, t.event_id, t.ticket_type_id, tt.name, t.user_id, t.idempotency_key,
+		          t.attendee_name, t.attendee_email, t.payment_id, t.status, t.qr_token,
+		          t.checked_in_at, t.created_at, t.updated_at
+	`, ticketID, paymentID)
+
+	ticket, err := scanTicketWithTypeName(row)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.Ticket{}, domain.ErrNotFound
+		}
+		return domain.Ticket{}, fmt.Errorf("update ticket payment_id: %w", err)
+	}
+	return ticket, nil
+}
+
+func (r *PostgresTicketRepository) GetTicketByID(ctx context.Context, ticketID uuid.UUID) (domain.Ticket, error) {
+	row := r.pool.QueryRow(ctx, `
+		SELECT t.id, t.event_id, t.ticket_type_id, tt.name, t.user_id, t.idempotency_key,
+		       t.attendee_name, t.attendee_email, t.payment_id, t.status, t.qr_token,
+		       t.checked_in_at, t.created_at, t.updated_at
+		FROM tickets t
+		JOIN ticket_types tt ON tt.id = t.ticket_type_id
+		WHERE t.id = $1
+	`, ticketID)
+
+	ticket, err := scanTicketWithTypeName(row)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.Ticket{}, domain.ErrNotFound
+		}
+		return domain.Ticket{}, fmt.Errorf("get ticket by id: %w", err)
+	}
+	return ticket, nil
+}
+
+func (r *PostgresTicketRepository) GetTicketByIdempotencyKey(ctx context.Context, key string) (domain.Ticket, error) {
+	row := r.pool.QueryRow(ctx, `
+		SELECT t.id, t.event_id, t.ticket_type_id, tt.name, t.user_id, t.idempotency_key,
+		       t.attendee_name, t.attendee_email, t.payment_id, t.status, t.qr_token,
+		       t.checked_in_at, t.created_at, t.updated_at
+		FROM tickets t
+		JOIN ticket_types tt ON tt.id = t.ticket_type_id
+		WHERE t.idempotency_key = $1
+	`, key)
+
+	ticket, err := scanTicketWithTypeName(row)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.Ticket{}, domain.ErrNotFound
+		}
+		return domain.Ticket{}, fmt.Errorf("get ticket by idempotency key: %w", err)
+	}
+	return ticket, nil
+}
+
+func (r *PostgresTicketRepository) ListUserTickets(ctx context.Context, userID uuid.UUID) ([]domain.Ticket, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT t.id, t.event_id, t.ticket_type_id, tt.name, t.user_id, t.idempotency_key,
+		       t.attendee_name, t.attendee_email, t.payment_id, t.status, t.qr_token,
+		       t.checked_in_at, t.created_at, t.updated_at
+		FROM tickets t
+		JOIN ticket_types tt ON tt.id = t.ticket_type_id
+		WHERE t.user_id = $1
+		ORDER BY t.created_at DESC
+	`, userID)
+	if err != nil {
+		return nil, fmt.Errorf("list user tickets: %w", err)
+	}
+	defer rows.Close()
+
+	tickets := make([]domain.Ticket, 0)
+	for rows.Next() {
+		ticket, scanErr := scanTicketWithTypeName(rows)
+		if scanErr != nil {
+			return nil, fmt.Errorf("scan user ticket: %w", scanErr)
+		}
+		tickets = append(tickets, ticket)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate user tickets: %w", err)
+	}
+	return tickets, nil
+}
+
+// MarkTicketIssued transitions a pending_payment ticket to issued and assigns its QR token atomically.
+func (r *PostgresTicketRepository) MarkTicketIssued(
+	ctx context.Context,
+	ticketID uuid.UUID,
+	generateQR func(ticketID, eventID uuid.UUID) (string, error),
+) (domain.Ticket, bool, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return domain.Ticket{}, false, fmt.Errorf("begin mark issued tx: %w", err)
+	}
+	defer rollbackTx(ctx, tx)
+
+	row := tx.QueryRow(ctx, `
+		SELECT t.id, t.event_id, t.ticket_type_id, tt.name, t.user_id, t.idempotency_key,
+		       t.attendee_name, t.attendee_email, t.payment_id, t.status, t.qr_token,
+		       t.checked_in_at, t.created_at, t.updated_at
+		FROM tickets t
+		JOIN ticket_types tt ON tt.id = t.ticket_type_id
+		WHERE t.id = $1
+		FOR UPDATE OF t
+	`, ticketID)
+
+	ticket, err := scanTicketWithTypeName(row)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.Ticket{}, false, domain.ErrNotFound
+		}
+		return domain.Ticket{}, false, fmt.Errorf("lock ticket for issuance: %w", err)
+	}
+
+	if ticket.Status == domain.TicketStatusIssued {
+		if commitErr := tx.Commit(ctx); commitErr != nil {
+			return domain.Ticket{}, false, fmt.Errorf("commit idempotent issued tx: %w", commitErr)
+		}
+		return ticket, false, nil
+	}
+
+	if ticket.Status != domain.TicketStatusPendingPayment {
+		return domain.Ticket{}, false, domain.ErrInvalidState
+	}
+
+	qrToken, err := generateQR(ticket.ID, ticket.EventID)
+	if err != nil {
+		return domain.Ticket{}, false, fmt.Errorf("generate qr token: %w", err)
+	}
+
+	updatedRow := tx.QueryRow(ctx, `
+		UPDATE tickets
+		SET status = $2, qr_token = $3, updated_at = NOW()
+		WHERE id = $1
+		RETURNING id, event_id, ticket_type_id, user_id, idempotency_key,
+		          attendee_name, attendee_email, payment_id, status, qr_token,
+		          checked_in_at, created_at, updated_at
+	`, ticket.ID, string(domain.TicketStatusIssued), qrToken)
+
+	updated, err := scanTicket(updatedRow)
+	if err != nil {
+		return domain.Ticket{}, false, fmt.Errorf("update ticket to issued: %w", err)
+	}
+	updated.TicketTypeName = ticket.TicketTypeName
+
+	if err := tx.Commit(ctx); err != nil {
+		return domain.Ticket{}, false, fmt.Errorf("commit mark issued tx: %w", err)
+	}
+
+	return updated, true, nil
+}
+
+// CancelTicketAndReleaseQuota transitions a pending_payment ticket to cancelled and decrements sold_count atomically.
+func (r *PostgresTicketRepository) CancelTicketAndReleaseQuota(ctx context.Context, ticketID uuid.UUID) (domain.Ticket, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return domain.Ticket{}, fmt.Errorf("begin cancel ticket tx: %w", err)
+	}
+	defer rollbackTx(ctx, tx)
+
+	row := tx.QueryRow(ctx, `
+		SELECT t.id, t.event_id, t.ticket_type_id, tt.name, t.user_id, t.idempotency_key,
+		       t.attendee_name, t.attendee_email, t.payment_id, t.status, t.qr_token,
+		       t.checked_in_at, t.created_at, t.updated_at
+		FROM tickets t
+		JOIN ticket_types tt ON tt.id = t.ticket_type_id
+		WHERE t.id = $1
+		FOR UPDATE OF t
+	`, ticketID)
+
+	ticket, err := scanTicketWithTypeName(row)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.Ticket{}, domain.ErrNotFound
+		}
+		return domain.Ticket{}, fmt.Errorf("lock ticket for cancellation: %w", err)
+	}
+
+	if ticket.Status == domain.TicketStatusCancelled {
+		if commitErr := tx.Commit(ctx); commitErr != nil {
+			return domain.Ticket{}, fmt.Errorf("commit idempotent cancel tx: %w", commitErr)
+		}
+		return ticket, nil
+	}
+
+	if ticket.Status != domain.TicketStatusPendingPayment {
+		return domain.Ticket{}, domain.ErrInvalidState
+	}
+
+	// Lock ticket_type row and decrement sold_count safely.
+	if _, err := tx.Exec(ctx, `
+		UPDATE ticket_types
+		SET sold_count = GREATEST(0, sold_count - 1), updated_at = NOW()
+		WHERE id = $1
+	`, ticket.TicketTypeID); err != nil {
+		return domain.Ticket{}, fmt.Errorf("release ticket quota: %w", err)
+	}
+
+	updatedRow := tx.QueryRow(ctx, `
+		UPDATE tickets
+		SET status = $2, updated_at = NOW()
+		WHERE id = $1
+		RETURNING id, event_id, ticket_type_id, user_id, idempotency_key,
+		          attendee_name, attendee_email, payment_id, status, qr_token,
+		          checked_in_at, created_at, updated_at
+	`, ticket.ID, string(domain.TicketStatusCancelled))
+
+	updated, err := scanTicket(updatedRow)
+	if err != nil {
+		return domain.Ticket{}, fmt.Errorf("update ticket to cancelled: %w", err)
+	}
+	updated.TicketTypeName = ticket.TicketTypeName
+
+	if err := tx.Commit(ctx); err != nil {
+		return domain.Ticket{}, fmt.Errorf("commit cancel ticket tx: %w", err)
+	}
+	return updated, nil
+}
+
+// CheckInByQRToken locks the ticket row, verifies event ownership and issued status,
+// and atomically transitions it to checked_in.
+func (r *PostgresTicketRepository) CheckInByQRToken(ctx context.Context, qrToken string, eventID uuid.UUID) (domain.CheckinBadge, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return domain.CheckinBadge{}, fmt.Errorf("begin checkin tx: %w", err)
+	}
+	defer rollbackTx(ctx, tx)
+
+	row := tx.QueryRow(ctx, `
+		SELECT t.id, t.event_id, t.ticket_type_id, tt.name, t.user_id, t.idempotency_key,
+		       t.attendee_name, t.attendee_email, t.payment_id, t.status, t.qr_token,
+		       t.checked_in_at, t.created_at, t.updated_at
+		FROM tickets t
+		JOIN ticket_types tt ON tt.id = t.ticket_type_id
+		WHERE t.qr_token = $1
+		FOR UPDATE OF t
+	`, qrToken)
+
+	ticket, err := scanTicketWithTypeName(row)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.CheckinBadge{}, domain.ErrNotFound
+		}
+		return domain.CheckinBadge{}, fmt.Errorf("lock ticket for checkin: %w", err)
+	}
+
+	if ticket.EventID != eventID {
+		return domain.CheckinBadge{}, domain.ErrNotFound
+	}
+
+	if ticket.Status == domain.TicketStatusCheckedIn {
+		return domain.CheckinBadge{}, domain.ErrAlreadyCheckedIn
+	}
+
+	if ticket.Status != domain.TicketStatusIssued {
+		return domain.CheckinBadge{}, domain.ErrInvalidState
+	}
+
+	var checkedInAt time.Time
+	if err := tx.QueryRow(ctx, `
+		UPDATE tickets
+		SET status = $2, checked_in_at = NOW(), updated_at = NOW()
+		WHERE id = $1
+		RETURNING checked_in_at
+	`, ticket.ID, string(domain.TicketStatusCheckedIn)).Scan(&checkedInAt); err != nil {
+		return domain.CheckinBadge{}, fmt.Errorf("update ticket checked_in: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return domain.CheckinBadge{}, fmt.Errorf("commit checkin tx: %w", err)
+	}
+
+	return domain.CheckinBadge{
+		TicketID:       ticket.ID,
+		EventID:        ticket.EventID,
+		AttendeeName:   ticket.AttendeeName,
+		AttendeeEmail:  ticket.AttendeeEmail,
+		TicketTypeName: ticket.TicketTypeName,
+		CheckedInAt:    checkedInAt.UTC(),
+	}, nil
+}
+
+func getTicketByIdempotencyKeyTx(ctx context.Context, tx pgx.Tx, key string) (domain.Ticket, error) {
+	row := tx.QueryRow(ctx, `
+		SELECT t.id, t.event_id, t.ticket_type_id, tt.name, t.user_id, t.idempotency_key,
+		       t.attendee_name, t.attendee_email, t.payment_id, t.status, t.qr_token,
+		       t.checked_in_at, t.created_at, t.updated_at
+		FROM tickets t
+		JOIN ticket_types tt ON tt.id = t.ticket_type_id
+		WHERE t.idempotency_key = $1
+	`, key)
+
+	ticket, err := scanTicketWithTypeName(row)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.Ticket{}, domain.ErrNotFound
+		}
+		return domain.Ticket{}, fmt.Errorf("lookup idempotency key: %w", err)
+	}
+	return ticket, nil
+}
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanTicketType(row rowScanner) (domain.TicketType, error) {
+	var tt domain.TicketType
+	if err := row.Scan(
+		&tt.ID,
+		&tt.EventID,
+		&tt.Name,
+		&tt.PriceMinor,
+		&tt.Currency,
+		&tt.Quota,
+		&tt.SoldCount,
+		&tt.IsActive,
+		&tt.CreatedAt,
+		&tt.UpdatedAt,
+	); err != nil {
+		return domain.TicketType{}, err
+	}
+	tt.Remaining = max(0, tt.Quota-tt.SoldCount)
+	return tt, nil
+}
+
+func scanTicket(row rowScanner) (domain.Ticket, error) {
+	var t domain.Ticket
+	var status string
+	if err := row.Scan(
+		&t.ID,
+		&t.EventID,
+		&t.TicketTypeID,
+		&t.UserID,
+		&t.IdempotencyKey,
+		&t.AttendeeName,
+		&t.AttendeeEmail,
+		&t.PaymentID,
+		&status,
+		&t.QRToken,
+		&t.CheckedInAt,
+		&t.CreatedAt,
+		&t.UpdatedAt,
+	); err != nil {
+		return domain.Ticket{}, err
+	}
+	t.Status = domain.TicketStatus(status)
+	return t, nil
+}
+
+func scanTicketWithTypeName(row rowScanner) (domain.Ticket, error) {
+	var t domain.Ticket
+	var status string
+	if err := row.Scan(
+		&t.ID,
+		&t.EventID,
+		&t.TicketTypeID,
+		&t.TicketTypeName,
+		&t.UserID,
+		&t.IdempotencyKey,
+		&t.AttendeeName,
+		&t.AttendeeEmail,
+		&t.PaymentID,
+		&status,
+		&t.QRToken,
+		&t.CheckedInAt,
+		&t.CreatedAt,
+		&t.UpdatedAt,
+	); err != nil {
+		return domain.Ticket{}, err
+	}
+	t.Status = domain.TicketStatus(status)
+	return t, nil
+}
+
+func rollbackTx(ctx context.Context, tx pgx.Tx) {
+	if err := tx.Rollback(ctx); err != nil && !errors.Is(err, pgx.ErrTxClosed) {
+		return
+	}
+}

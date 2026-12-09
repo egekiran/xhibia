@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.ruff_cache/
+.env
+.env.*
+!.env.example
+app/grpc/generated/*_pb2.py
+app/grpc/generated/*_pb2.pyi
+app/grpc/generated/*_pb2_grpc.py
