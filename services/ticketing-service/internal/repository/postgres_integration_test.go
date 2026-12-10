@@ -45,6 +45,8 @@ func TestPostgresQuotaLockingAndRedisCheckInIntegration(t *testing.T) {
 	repo := repository.NewPostgresTicketRepository(pool)
 
 	eventID := uuid.New()
+	section := "VIP Lounge"
+	badgeLabel := "VIP"
 	tt, err := repo.CreateTicketType(ctx, domain.TicketType{
 		EventID:    eventID,
 		Name:       "Postgres FOR UPDATE Pass",
@@ -52,9 +54,15 @@ func TestPostgresQuotaLockingAndRedisCheckInIntegration(t *testing.T) {
 		Currency:   "TRY",
 		Quota:      5,
 		IsActive:   true,
+		Section:    &section,
+		Perks:      []string{"Priority Entry", "Lounge Access"},
+		BadgeLabel: &badgeLabel,
 	})
 	if err != nil {
 		t.Fatalf("CreateTicketType failed: %v", err)
+	}
+	if tt.Section == nil || *tt.Section != section || tt.BadgeLabel == nil || *tt.BadgeLabel != badgeLabel || len(tt.Perks) != 2 {
+		t.Fatalf("expected persisted segment metadata, got %+v", tt)
 	}
 
 	// 15 concurrent goroutines competing for 5 real PostgreSQL rows locked via SELECT ... FOR UPDATE.
@@ -129,8 +137,8 @@ func TestPostgresQuotaLockingAndRedisCheckInIntegration(t *testing.T) {
 		if err != nil {
 			t.Fatalf("first postgres CheckInByQRToken failed: %v", err)
 		}
-		if badge.EventID != eventID {
-			t.Fatalf("unexpected badge event_id: %s", badge.EventID)
+		if badge.EventID != eventID || badge.BadgeLabel == nil || *badge.BadgeLabel != badgeLabel || badge.Section == nil || *badge.Section != section || len(badge.Perks) != 2 {
+			t.Fatalf("unexpected badge metadata: %+v", badge)
 		}
 		if _, err := repo.CheckInByQRToken(ctx, qr, eventID); !errors.Is(err, domain.ErrAlreadyCheckedIn) {
 			t.Fatalf("expected ErrAlreadyCheckedIn on second postgres check-in, got %v", err)

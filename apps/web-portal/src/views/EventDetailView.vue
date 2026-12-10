@@ -231,11 +231,36 @@ watch(slug, loadEventDetail)
                 :key="tt.id"
                 class="flex flex-col gap-4 rounded-lg border border-slate-200 bg-white p-5 sm:flex-row sm:items-center sm:justify-between"
               >
-                <div>
-                  <h2 class="text-base font-semibold text-slate-900">{{ tt.name }}</h2>
-                  <p class="mt-1 text-sm text-slate-500">
+                <div class="space-y-1.5">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <h2 class="text-base font-semibold text-slate-900">{{ tt.name }}</h2>
+                    <span
+                      class="rounded bg-slate-900 px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wide text-white"
+                    >
+                      {{ tt.badge_label || tt.name }}
+                    </span>
+                    <span
+                      v-if="tt.section"
+                      class="rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-xs font-medium text-slate-700"
+                    >
+                      {{ tt.section }}
+                    </span>
+                  </div>
+                  <p class="text-sm text-slate-500">
                     {{ tt.remaining_quota }} of {{ tt.quota }} remaining
                   </p>
+                  <ul
+                    v-if="tt.perks && tt.perks.length > 0"
+                    class="flex flex-wrap gap-1.5 pt-1"
+                  >
+                    <li
+                      v-for="perk in tt.perks"
+                      :key="perk"
+                      class="rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-xs text-slate-700"
+                    >
+                      {{ perk }}
+                    </li>
+                  </ul>
                 </div>
 
                 <div class="flex items-center justify-between gap-4 sm:justify-end">

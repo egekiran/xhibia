@@ -44,6 +44,9 @@ type TicketType struct {
 	SoldCount  int       `json:"sold_count"`
 	Remaining  int       `json:"remaining_quota"`
 	IsActive   bool      `json:"is_active"`
+	Section    *string   `json:"section"`
+	Perks      []string  `json:"perks"`
+	BadgeLabel *string   `json:"badge_label"`
 	CreatedAt  time.Time `json:"created_at"`
 	UpdatedAt  time.Time `json:"updated_at"`
 }
@@ -53,6 +56,9 @@ type Ticket struct {
 	EventID        uuid.UUID    `json:"event_id"`
 	TicketTypeID   uuid.UUID    `json:"ticket_type_id"`
 	TicketTypeName string       `json:"ticket_type_name,omitempty"`
+	Section        *string      `json:"section"`
+	Perks          []string     `json:"perks"`
+	BadgeLabel     *string      `json:"badge_label"`
 	UserID         uuid.UUID    `json:"user_id"`
 	IdempotencyKey string       `json:"idempotency_key"`
 	AttendeeName   string       `json:"attendee_name"`
@@ -71,6 +77,9 @@ type CheckinBadge struct {
 	AttendeeName   string    `json:"attendee_name"`
 	AttendeeEmail  string    `json:"attendee_email"`
 	TicketTypeName string    `json:"ticket_type_name"`
+	Section        *string   `json:"section"`
+	Perks          []string  `json:"perks"`
+	BadgeLabel     *string   `json:"badge_label"`
 	CheckedInAt    time.Time `json:"checked_in_at"`
 }
 
@@ -80,6 +89,9 @@ type TicketIssuedEvent struct {
 	EventID        uuid.UUID `json:"event_id"`
 	TicketTypeID   uuid.UUID `json:"ticket_type_id"`
 	TicketTypeName string    `json:"ticket_type_name"`
+	Section        *string   `json:"section"`
+	Perks          []string  `json:"perks"`
+	BadgeLabel     *string   `json:"badge_label"`
 	UserID         uuid.UUID `json:"user_id"`
 	AttendeeName   string    `json:"attendee_name"`
 	AttendeeEmail  string    `json:"attendee_email"`

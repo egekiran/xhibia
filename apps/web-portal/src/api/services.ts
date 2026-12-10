@@ -65,6 +65,9 @@ export interface CreateTicketTypePayload {
   currency: string
   quota: number
   is_active?: boolean
+  section?: string | null
+  perks?: string[]
+  badge_label?: string | null
 }
 
 export interface PurchaseTicketPayload {

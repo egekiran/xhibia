@@ -56,48 +56,64 @@ export async function generateVisitorBadgePdf(
 
   // Dark utilitarian header band
   doc.setFillColor(15, 23, 42)
-  doc.rect(4, 14, pageWidth - 8, 22, 'F')
+  doc.rect(4, 14, pageWidth - 8, 21, 'F')
 
   doc.setTextColor(148, 163, 184)
   doc.setFont('helvetica', 'bold')
   doc.setFontSize(7.5)
-  doc.text('XHIBIA EXHIBITION PASS', pageWidth / 2, 20.5, { align: 'center' })
+  doc.text('XHIBIA ADMISSION PASS', pageWidth / 2, 20, { align: 'center' })
 
   doc.setTextColor(255, 255, 255)
   doc.setFont('helvetica', 'bold')
-  doc.setFontSize(11.5)
+  doc.setFontSize(11)
   const wrappedTitle = doc.splitTextToSize(eventTitle.toUpperCase(), pageWidth - 18) as string[]
-  doc.text(wrappedTitle.slice(0, 2), pageWidth / 2, 27, { align: 'center' })
+  doc.text(wrappedTitle.slice(0, 2), pageWidth / 2, 26.5, { align: 'center' })
 
-  // Ticket type badge pill
-  const ticketTypeLabel = (badge.ticket_type_name || 'VISITOR').toUpperCase()
-  doc.setFillColor(241, 245, 249)
-  doc.setDrawColor(15, 23, 42)
-  doc.setLineWidth(0.5)
-  doc.roundedRect(14, 41, pageWidth - 28, 10, 2, 2, 'FD')
+  // High-contrast uppercase badge role banner (thermal-printer friendly)
+  const primaryLabel = (badge.badge_label || badge.ticket_type_name || 'VISITOR').trim().toUpperCase()
+  doc.setFillColor(15, 23, 42)
+  doc.rect(10, 38, pageWidth - 20, 11, 'F')
 
-  doc.setTextColor(15, 23, 42)
+  doc.setTextColor(255, 255, 255)
   doc.setFont('helvetica', 'bold')
-  doc.setFontSize(9.5)
-  doc.text(ticketTypeLabel, pageWidth / 2, 47.4, { align: 'center' })
+  const bannerFontSize = primaryLabel.length > 18 ? 10.5 : 13
+  doc.setFontSize(bannerFontSize)
+  doc.text(primaryLabel.slice(0, 28), pageWidth / 2, 45.2, { align: 'center' })
+
+  // Optional Section / Zone bar clearly below badge banner
+  const sectionText = badge.section?.trim()
+  if (sectionText) {
+    doc.setFillColor(255, 255, 255)
+    doc.setDrawColor(15, 23, 42)
+    doc.setLineWidth(0.55)
+    doc.rect(10, 51, pageWidth - 20, 7.2, 'FD')
+
+    doc.setTextColor(15, 23, 42)
+    doc.setFont('helvetica', 'bold')
+    doc.setFontSize(8.5)
+    doc.text(`SECTION: ${sectionText.toUpperCase().slice(0, 30)}`, pageWidth / 2, 55.8, {
+      align: 'center',
+    })
+  }
 
   // Attendee name (large bold)
+  const nameStartY = sectionText ? 66.5 : 61
   doc.setTextColor(15, 23, 42)
   doc.setFont('helvetica', 'bold')
-  doc.setFontSize(18)
+  doc.setFontSize(17)
   const wrappedName = doc.splitTextToSize(badge.attendee_name, pageWidth - 18) as string[]
   const nameLines = wrappedName.slice(0, 2)
-  doc.text(nameLines, pageWidth / 2, 62, { align: 'center' })
+  doc.text(nameLines, pageWidth / 2, nameStartY, { align: 'center' })
 
   // Attendee email
-  const emailY = 62 + nameLines.length * 7 + 1.5
+  const emailY = nameStartY + nameLines.length * 6.5 + 1.5
   doc.setTextColor(71, 85, 105)
   doc.setFont('helvetica', 'normal')
   doc.setFontSize(8.5)
   doc.text(badge.attendee_email, pageWidth / 2, emailY, { align: 'center' })
 
   // Divider line
-  const dividerY = Math.max(emailY + 5, 79)
+  const dividerY = Math.max(emailY + 4, sectionText ? 83 : 78)
   doc.setDrawColor(226, 232, 240)
   doc.setLineWidth(0.35)
   doc.line(12, dividerY, pageWidth - 12, dividerY)
@@ -112,9 +128,9 @@ export async function generateVisitorBadgePdf(
     },
   })
 
-  const qrSize = 38
+  const qrSize = sectionText ? 34 : 37
   const qrX = (pageWidth - qrSize) / 2
-  const qrY = dividerY + 4
+  const qrY = dividerY + 3.5
   doc.addImage(qrDataUrl, 'PNG', qrX, qrY, qrSize, qrSize)
 
   // Footer metadata

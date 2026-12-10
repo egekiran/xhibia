@@ -52,8 +52,13 @@ export interface CheckinBadge {
   attendee_name: string
   attendee_email: string
   ticket_type_name: string
+  section: string | null
+  perks: string[]
+  badge_label: string | null
   checked_in_at: string
 }
+
+export type CheckinResponse = CheckinBadge
 
 export interface GeneratedBadgePdf {
   bytes: Uint8Array

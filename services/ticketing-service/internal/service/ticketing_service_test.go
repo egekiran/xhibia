@@ -103,11 +103,16 @@ func (m *memoryTicketStore) ReserveAndCreateTicket(_ context.Context, params rep
 	}
 
 	now := time.Now().UTC()
+	perks := make([]string, len(tt.Perks))
+	copy(perks, tt.Perks)
 	ticket := domain.Ticket{
 		ID:             ticketID,
 		EventID:        params.EventID,
 		TicketTypeID:   tt.ID,
 		TicketTypeName: tt.Name,
+		Section:        tt.Section,
+		Perks:          perks,
+		BadgeLabel:     tt.BadgeLabel,
 		UserID:         params.UserID,
 		IdempotencyKey: params.IdempotencyKey,
 		AttendeeName:   params.AttendeeName,
@@ -232,6 +237,9 @@ func (m *memoryTicketStore) CheckInByQRToken(_ context.Context, qrToken string, 
 		AttendeeName:   t.AttendeeName,
 		AttendeeEmail:  t.AttendeeEmail,
 		TicketTypeName: t.TicketTypeName,
+		Section:        t.Section,
+		Perks:          t.Perks,
+		BadgeLabel:     t.BadgeLabel,
 		CheckedInAt:    now,
 	}, nil
 }
@@ -306,6 +314,17 @@ func (p *spyPublisher) countByRoutingKey(key string) int {
 		}
 	}
 	return n
+}
+
+func (p *spyPublisher) lastByRoutingKey(key string) (any, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for i := len(p.messages) - 1; i >= 0; i-- {
+		if p.messages[i].routingKey == key {
+			return p.messages[i].payload, true
+		}
+	}
+	return nil, false
 }
 
 type stubPaymentGateway struct {
@@ -664,5 +683,126 @@ func TestKioskCheckInDoubleScanProtection(t *testing.T) {
 
 	if okCount.Load() != 1 || conflictCount.Load() != scanners-1 {
 		t.Fatalf("expected 1 success and %d conflicts, got ok=%d conflict=%d", scanners-1, okCount.Load(), conflictCount.Load())
+	}
+}
+
+func strPtr(s string) *string { return &s }
+
+func TestTicketTypeSegmentMetadataValidationAndPropagation(t *testing.T) {
+	ctx := context.Background()
+	store := newMemoryTicketStore()
+	pub := &spyPublisher{}
+	svc := service.NewTicketingService(store, newStubPaymentGateway(), pub, newMemoryCheckinStore(), "test-secret", nil)
+
+	eventID := uuid.New()
+	admin := &auth.Claims{UserID: uuid.New(), Email: "admin@xhibia.test", Role: domain.RoleSuperAdmin}
+
+	// Reject > 10 perks.
+	tooManyPerks := make([]string, 11)
+	for i := range tooManyPerks {
+		tooManyPerks[i] = fmt.Sprintf("Perk %d", i+1)
+	}
+	if _, err := svc.CreateTicketType(ctx, admin, service.CreateTicketTypeInput{
+		EventID:    eventID,
+		Name:       "Too Many Perks",
+		PriceMinor: 0,
+		Currency:   "USD",
+		Quota:      10,
+		Perks:      tooManyPerks,
+	}); !errors.Is(err, domain.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for >10 perks, got %v", err)
+	}
+
+	// Reject blank perk entry.
+	if _, err := svc.CreateTicketType(ctx, admin, service.CreateTicketTypeInput{
+		EventID:    eventID,
+		Name:       "Blank Perk",
+		PriceMinor: 0,
+		Currency:   "USD",
+		Quota:      10,
+		Perks:      []string{"Fast Track", "   "},
+	}); !errors.Is(err, domain.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for blank perk, got %v", err)
+	}
+
+	// Reject badge_label > 50 chars.
+	longLabel := "123456789012345678901234567890123456789012345678901"
+	if _, err := svc.CreateTicketType(ctx, admin, service.CreateTicketTypeInput{
+		EventID:    eventID,
+		Name:       "Long Label",
+		PriceMinor: 0,
+		Currency:   "USD",
+		Quota:      10,
+		BadgeLabel: &longLabel,
+	}); !errors.Is(err, domain.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for badge_label > 50 chars, got %v", err)
+	}
+
+	// Valid creation trims metadata and propagates to tickets, RabbitMQ event, and check-in badge.
+	tt, err := svc.CreateTicketType(ctx, admin, service.CreateTicketTypeInput{
+		EventID:    eventID,
+		Name:       "VIP Front Row",
+		PriceMinor: 0,
+		Currency:   "TRY",
+		Quota:      5,
+		Section:    strPtr("  Front Stage  "),
+		Perks:      []string{" VIP Lounge ", "Priority Entry"},
+		BadgeLabel: strPtr("  VIP  "),
+	})
+	if err != nil {
+		t.Fatalf("CreateTicketType failed: %v", err)
+	}
+	if tt.Section == nil || *tt.Section != "Front Stage" {
+		t.Fatalf("expected trimmed section 'Front Stage', got %v", tt.Section)
+	}
+	if tt.BadgeLabel == nil || *tt.BadgeLabel != "VIP" {
+		t.Fatalf("expected trimmed badge_label 'VIP', got %v", tt.BadgeLabel)
+	}
+	if len(tt.Perks) != 2 || tt.Perks[0] != "VIP Lounge" || tt.Perks[1] != "Priority Entry" {
+		t.Fatalf("unexpected perks: %#v", tt.Perks)
+	}
+
+	buyer := &auth.Claims{UserID: uuid.New(), Email: "vip@xhibia.test", Role: domain.RoleVisitor}
+	ticket, err := svc.PurchaseTicket(ctx, buyer, service.PurchaseTicketInput{
+		EventID:        eventID,
+		TicketTypeID:   tt.ID,
+		AttendeeName:   "Linus Torvalds",
+		AttendeeEmail:  "linus@xhibia.test",
+		IdempotencyKey: "vip-meta-1",
+	})
+	if err != nil {
+		t.Fatalf("PurchaseTicket failed: %v", err)
+	}
+	if ticket.Section == nil || *ticket.Section != "Front Stage" || ticket.BadgeLabel == nil || *ticket.BadgeLabel != "VIP" {
+		t.Fatalf("expected ticket metadata propagated, got %+v", ticket)
+	}
+
+	rawEvent, ok := pub.lastByRoutingKey(service.RoutingKeyTicketIssued)
+	if !ok {
+		t.Fatalf("expected ticket.issued event to be published")
+	}
+	issuedEvt, ok := rawEvent.(domain.TicketIssuedEvent)
+	if !ok {
+		t.Fatalf("expected domain.TicketIssuedEvent payload, got %T", rawEvent)
+	}
+	if issuedEvt.TicketTypeName != "VIP Front Row" ||
+		issuedEvt.Section == nil || *issuedEvt.Section != "Front Stage" ||
+		issuedEvt.BadgeLabel == nil || *issuedEvt.BadgeLabel != "VIP" ||
+		len(issuedEvt.Perks) != 2 {
+		t.Fatalf("unexpected ticket.issued metadata: %+v", issuedEvt)
+	}
+
+	kiosk := &auth.Claims{UserID: uuid.New(), Email: "kiosk@xhibia.test", Role: domain.RoleKiosk, EventID: &eventID}
+	badge, err := svc.ScanCheckIn(ctx, kiosk, service.CheckinScanInput{
+		QRToken: *ticket.QRToken,
+		EventID: eventID,
+	})
+	if err != nil {
+		t.Fatalf("ScanCheckIn failed: %v", err)
+	}
+	if badge.Section == nil || *badge.Section != "Front Stage" ||
+		badge.BadgeLabel == nil || *badge.BadgeLabel != "VIP" ||
+		len(badge.Perks) != 2 {
+		t.Fatalf("unexpected checkin badge metadata: %+v", badge)
 	}
 }

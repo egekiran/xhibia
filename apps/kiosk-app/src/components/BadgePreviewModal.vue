@@ -163,13 +163,27 @@ function handleNextVisitor(): void {
               </p>
 
               <p class="mt-3 text-xs font-medium uppercase tracking-wider text-slate-500">
-                Pass Type
+                Badge Label &amp; Tier
               </p>
-              <span
-                class="mt-1 inline-flex rounded-md border border-slate-300 bg-white px-2.5 py-0.5 text-xs font-semibold uppercase text-slate-900"
+              <div class="mt-1 flex flex-wrap items-center gap-1.5">
+                <span
+                  class="inline-flex rounded-md bg-slate-900 px-2.5 py-0.5 text-xs font-bold uppercase tracking-wide text-white"
+                >
+                  {{ badge.badge_label || badge.ticket_type_name }}
+                </span>
+                <span
+                  v-if="badge.section"
+                  class="inline-flex rounded-md border border-slate-300 bg-white px-2 py-0.5 text-xs font-semibold text-slate-800"
+                >
+                  {{ badge.section }}
+                </span>
+              </div>
+              <p
+                v-if="badge.badge_label && badge.badge_label !== badge.ticket_type_name"
+                class="mt-1 text-xs text-slate-600"
               >
                 {{ badge.ticket_type_name }}
-              </span>
+              </p>
             </div>
 
             <div class="rounded-lg border border-slate-200 bg-white p-3.5 text-xs text-slate-600">

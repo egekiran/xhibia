@@ -88,12 +88,15 @@ func (h *Handler) Health(w http.ResponseWriter, r *http.Request) {
 }
 
 type createTicketTypeRequest struct {
-	EventID    string `json:"event_id"`
-	Name       string `json:"name"`
-	PriceMinor int64  `json:"price_minor"`
-	Currency   string `json:"currency"`
-	Quota      int    `json:"quota"`
-	IsActive   *bool  `json:"is_active"`
+	EventID    string   `json:"event_id"`
+	Name       string   `json:"name"`
+	PriceMinor int64    `json:"price_minor"`
+	Currency   string   `json:"currency"`
+	Quota      int      `json:"quota"`
+	IsActive   *bool    `json:"is_active"`
+	Section    *string  `json:"section"`
+	Perks      []string `json:"perks"`
+	BadgeLabel *string  `json:"badge_label"`
 }
 
 func (h *Handler) CreateTicketType(w http.ResponseWriter, r *http.Request) {
@@ -122,6 +125,9 @@ func (h *Handler) CreateTicketType(w http.ResponseWriter, r *http.Request) {
 		Currency:   req.Currency,
 		Quota:      req.Quota,
 		IsActive:   req.IsActive,
+		Section:    req.Section,
+		Perks:      req.Perks,
+		BadgeLabel: req.BadgeLabel,
 	})
 	if err != nil {
 		h.handleDomainError(w, err)

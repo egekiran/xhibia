@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/egekiran/xhibia/services/ticketing-service/internal/auth"
 	"github.com/egekiran/xhibia/services/ticketing-service/internal/domain"
@@ -27,6 +28,11 @@ const (
 
 	checkinLockTTL = 10 * time.Second
 	checkinDoneTTL = 24 * time.Hour
+
+	maxSectionLength    = 100
+	maxBadgeLabelLength = 50
+	maxPerksCount       = 10
+	maxPerkLength       = 120
 )
 
 type TicketStore interface {
@@ -74,6 +80,9 @@ type CreateTicketTypeInput struct {
 	Currency   string
 	Quota      int
 	IsActive   *bool
+	Section    *string
+	Perks      []string
+	BadgeLabel *string
 }
 
 type PurchaseTicketInput struct {
@@ -144,6 +153,21 @@ func (s *TicketingService) CreateTicketType(ctx context.Context, claims *auth.Cl
 		isActive = *input.IsActive
 	}
 
+	section, err := normalizeOptionalString(input.Section, maxSectionLength)
+	if err != nil {
+		return domain.TicketType{}, err
+	}
+
+	badgeLabel, err := normalizeOptionalString(input.BadgeLabel, maxBadgeLabelLength)
+	if err != nil {
+		return domain.TicketType{}, err
+	}
+
+	perks, err := normalizePerks(input.Perks)
+	if err != nil {
+		return domain.TicketType{}, err
+	}
+
 	return s.repo.CreateTicketType(ctx, domain.TicketType{
 		ID:         uuid.New(),
 		EventID:    input.EventID,
@@ -152,6 +176,9 @@ func (s *TicketingService) CreateTicketType(ctx context.Context, claims *auth.Cl
 		Currency:   currency,
 		Quota:      input.Quota,
 		IsActive:   isActive,
+		Section:    section,
+		Perks:      perks,
+		BadgeLabel: badgeLabel,
 	})
 }
 
@@ -344,6 +371,9 @@ func (s *TicketingService) ScanCheckIn(ctx context.Context, claims *auth.Claims,
 		"attendee_name":    badge.AttendeeName,
 		"attendee_email":   badge.AttendeeEmail,
 		"ticket_type_name": badge.TicketTypeName,
+		"section":          badge.Section,
+		"perks":            badge.Perks,
+		"badge_label":      badge.BadgeLabel,
 		"checked_in_at":    badge.CheckedInAt,
 	}); pubErr != nil {
 		s.logger.Error("failed to publish checkin.recorded event", "ticket_id", badge.TicketID, "error", pubErr)
@@ -374,12 +404,20 @@ func (s *TicketingService) publishTicketIssued(ctx context.Context, ticket domai
 		qrToken = *ticket.QRToken
 	}
 
+	perks := ticket.Perks
+	if perks == nil {
+		perks = []string{}
+	}
+
 	event := domain.TicketIssuedEvent{
 		EventType:      RoutingKeyTicketIssued,
 		TicketID:       ticket.ID,
 		EventID:        ticket.EventID,
 		TicketTypeID:   ticket.TicketTypeID,
 		TicketTypeName: ticket.TicketTypeName,
+		Section:        ticket.Section,
+		Perks:          perks,
+		BadgeLabel:     ticket.BadgeLabel,
 		UserID:         ticket.UserID,
 		AttendeeName:   ticket.AttendeeName,
 		AttendeeEmail:  ticket.AttendeeEmail,
@@ -403,4 +441,36 @@ func canManageTicket(ticket domain.Ticket, claims *auth.Claims) bool {
 		return claims.EventID == nil || *claims.EventID == ticket.EventID
 	}
 	return ticket.UserID == claims.UserID
+}
+
+func normalizeOptionalString(raw *string, maxLen int) (*string, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	trimmed := strings.TrimSpace(*raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	if utf8.RuneCountInString(trimmed) > maxLen {
+		return nil, domain.ErrInvalidInput
+	}
+	return &trimmed, nil
+}
+
+func normalizePerks(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return []string{}, nil
+	}
+	if len(raw) > maxPerksCount {
+		return nil, domain.ErrInvalidInput
+	}
+	normalized := make([]string, 0, len(raw))
+	for _, item := range raw {
+		trimmed := strings.TrimSpace(item)
+		if trimmed == "" || utf8.RuneCountInString(trimmed) > maxPerkLength {
+			return nil, domain.ErrInvalidInput
+		}
+		normalized = append(normalized, trimmed)
+	}
+	return normalized, nil
 }

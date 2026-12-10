@@ -41,9 +41,18 @@ class TicketMailer:
 
         issued_at_str = ticket.issued_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
 
+        section_plain = f"Section: {ticket.section}\n" if ticket.section else ""
+        badge_plain = f"Badge: {ticket.display_badge_label}\n"
+        perks_plain = (
+            f"Perks: {', '.join(ticket.perks)}\n" if ticket.perks else ""
+        )
+
         plain_body = (
             f"Hello {ticket.attendee_name},\n\n"
             f"Your ticket ({ticket.ticket_type_name}) has been issued.\n"
+            f"{badge_plain}"
+            f"{section_plain}"
+            f"{perks_plain}"
             f"Ticket ID: {ticket.ticket_id}\n"
             f"Event ID: {ticket.event_id}\n"
             f"Issued At: {issued_at_str}\n\n"
@@ -55,8 +64,27 @@ class TicketMailer:
 
         safe_name = html.escape(ticket.attendee_name)
         safe_type = html.escape(ticket.ticket_type_name)
+        safe_badge = html.escape(ticket.display_badge_label)
         safe_ticket_id = html.escape(str(ticket.ticket_id))
         safe_event_id = html.escape(str(ticket.event_id))
+        section_row = (
+            f"""
+          <tr>
+            <td style="padding: 6px 0; color: #64748b;">Section</td>
+            <td style="padding: 6px 0; font-weight: 600;">{html.escape(ticket.section)}</td>
+          </tr>"""
+            if ticket.section
+            else ""
+        )
+        perks_row = (
+            f"""
+          <tr>
+            <td style="padding: 6px 0; color: #64748b;">Perks</td>
+            <td style="padding: 6px 0;">{html.escape(', '.join(ticket.perks))}</td>
+          </tr>"""
+            if ticket.perks
+            else ""
+        )
 
         html_body = f"""<!DOCTYPE html>
 <html lang="en">
@@ -78,6 +106,10 @@ class TicketMailer:
             <td style="padding: 6px 0; color: #64748b;">Ticket Type</td>
             <td style="padding: 6px 0; font-weight: 600;">{safe_type}</td>
           </tr>
+          <tr>
+            <td style="padding: 6px 0; color: #64748b;">Badge</td>
+            <td style="padding: 6px 0; font-weight: 600;">{safe_badge}</td>
+          </tr>{section_row}{perks_row}
           <tr>
             <td style="padding: 6px 0; color: #64748b;">Ticket ID</td>
             <td style="padding: 6px 0; font-family: monospace;">{safe_ticket_id}</td>

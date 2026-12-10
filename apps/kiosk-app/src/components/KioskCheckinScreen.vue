@@ -22,7 +22,7 @@ import { kioskApi } from '@/api/kioskApi'
 import BadgePreviewModal from '@/components/BadgePreviewModal.vue'
 import WebcamScanner from '@/components/WebcamScanner.vue'
 import { useKioskStore } from '@/stores/kiosk'
-import type { ScanResult } from '@/types/kiosk'
+import type { CheckinBadge, ScanResult } from '@/types/kiosk'
 import { generateVisitorBadgePdf } from '@/utils/badgePdf'
 
 const store = useKioskStore()
@@ -43,6 +43,10 @@ const approvedCount = computed(
 const blockedCount = computed(
   () => store.scanHistory.filter((item) => item.status !== 'success').length,
 )
+
+function getBadgeRoleLabel(badge: CheckinBadge): string {
+  return (badge.badge_label || badge.ticket_type_name || 'Visitor').trim()
+}
 
 function revokeResultPdf(result: ScanResult): void {
   if (result.kind === 'success' && result.pdf) {
@@ -116,11 +120,12 @@ async function processQrToken(rawToken: string): Promise<void> {
       scannedAt,
     }
 
+    const roleLabel = getBadgeRoleLabel(badge)
     store.recordScan({
       qrToken: token,
       status: 'success',
       label: badge.attendee_name,
-      detail: badge.ticket_type_name,
+      detail: badge.section ? `${roleLabel} · ${badge.section}` : roleLabel,
       timestamp: scannedAt,
     })
 
@@ -390,11 +395,19 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
-            <span
-              class="inline-flex items-center rounded-lg border border-white/30 bg-emerald-700 px-4 py-2 text-sm font-bold uppercase tracking-wide text-white"
-            >
-              {{ scanResult.badge.ticket_type_name }}
-            </span>
+            <div class="flex flex-wrap items-center gap-2">
+              <span
+                class="inline-flex items-center rounded-lg border border-white/40 bg-slate-950/80 px-4 py-2 text-sm font-extrabold uppercase tracking-wider text-white"
+              >
+                {{ getBadgeRoleLabel(scanResult.badge) }}
+              </span>
+              <span
+                v-if="scanResult.badge.section"
+                class="inline-flex items-center rounded-lg border border-white/40 bg-emerald-700 px-3.5 py-2 text-sm font-bold tracking-wide text-white"
+              >
+                {{ scanResult.badge.section }}
+              </span>
+            </div>
           </div>
 
           <div class="mt-6 rounded-lg bg-white/10 p-5 backdrop-blur-xs">
@@ -405,9 +418,25 @@ onBeforeUnmount(() => {
               {{ scanResult.badge.attendee_name }}
             </p>
             <p class="mt-2 text-sm text-emerald-100">
-              {{ scanResult.badge.attendee_email }} · Checked in at
+              {{ scanResult.badge.ticket_type_name }}
+              <template v-if="scanResult.badge.section">
+                · Section: {{ scanResult.badge.section }}
+              </template>
+              · {{ scanResult.badge.attendee_email }} · Checked in at
               {{ formatTime(scanResult.badge.checked_in_at) }}
             </p>
+            <div
+              v-if="scanResult.badge.perks && scanResult.badge.perks.length > 0"
+              class="mt-3 flex flex-wrap gap-1.5"
+            >
+              <span
+                v-for="perk in scanResult.badge.perks"
+                :key="perk"
+                class="rounded-md bg-white/15 px-2.5 py-0.5 text-xs font-medium text-white"
+              >
+                {{ perk }}
+              </span>
+            </div>
           </div>
 
           <div class="mt-6">
@@ -446,14 +475,38 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
-            <span
-              class="inline-flex items-center rounded-lg border border-emerald-700 bg-white px-3.5 py-1.5 text-sm font-bold uppercase tracking-wide text-emerald-900"
-            >
-              {{ scanResult.badge.ticket_type_name }}
-            </span>
+            <div class="flex flex-wrap items-center gap-2">
+              <span
+                class="inline-flex items-center rounded-lg bg-slate-900 px-3.5 py-1.5 text-sm font-extrabold uppercase tracking-wider text-white"
+              >
+                {{ getBadgeRoleLabel(scanResult.badge) }}
+              </span>
+              <span
+                v-if="scanResult.badge.section"
+                class="inline-flex items-center rounded-lg border border-emerald-700 bg-white px-3.5 py-1.5 text-sm font-bold tracking-wide text-emerald-900"
+              >
+                {{ scanResult.badge.section }}
+              </span>
+            </div>
           </div>
 
-          <dl class="mt-6 grid gap-4 rounded-lg border border-emerald-200 bg-white p-4 sm:grid-cols-3">
+          <dl class="mt-6 grid gap-4 rounded-lg border border-emerald-200 bg-white p-4 sm:grid-cols-2 lg:grid-cols-4">
+            <div>
+              <dt class="text-xs font-medium uppercase tracking-wider text-slate-500">
+                Ticket Tier
+              </dt>
+              <dd class="mt-1 text-sm font-semibold text-slate-900">
+                {{ scanResult.badge.ticket_type_name }}
+              </dd>
+            </div>
+            <div>
+              <dt class="text-xs font-medium uppercase tracking-wider text-slate-500">
+                Section / Zone
+              </dt>
+              <dd class="mt-1 text-sm font-medium text-slate-900">
+                {{ scanResult.badge.section || '—' }}
+              </dd>
+            </div>
             <div>
               <dt class="text-xs font-medium uppercase tracking-wider text-slate-500">
                 Email
@@ -470,15 +523,23 @@ onBeforeUnmount(() => {
                 {{ formatDateTime(scanResult.badge.checked_in_at) }}
               </dd>
             </div>
-            <div>
-              <dt class="text-xs font-medium uppercase tracking-wider text-slate-500">
-                Ticket Reference
-              </dt>
-              <dd class="mt-1 truncate font-mono text-xs text-slate-700">
-                {{ scanResult.badge.ticket_id }}
-              </dd>
-            </div>
           </dl>
+
+          <div
+            v-if="scanResult.badge.perks && scanResult.badge.perks.length > 0"
+            class="mt-3 flex flex-wrap items-center gap-1.5"
+          >
+            <span class="text-xs font-semibold uppercase tracking-wider text-emerald-800">
+              Perks:
+            </span>
+            <span
+              v-for="perk in scanResult.badge.perks"
+              :key="perk"
+              class="rounded-md border border-emerald-200 bg-white px-2 py-0.5 text-xs font-medium text-emerald-900"
+            >
+              {{ perk }}
+            </span>
+          </div>
 
           <div class="mt-6 flex flex-wrap items-center gap-3">
             <button

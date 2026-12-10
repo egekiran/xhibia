@@ -38,7 +38,7 @@ class TicketPdfGenerator:
         pdf.roundRect(card_x, card_y, card_w, card_h, 6, stroke=1, fill=1)
 
         # Header band.
-        header_h = 22 * mm
+        header_h = 20 * mm
         header_y = card_y + card_h - header_h
         pdf.setFillColor(colors.HexColor("#0F172A"))
         pdf.roundRect(card_x, header_y, card_w, header_h, 6, stroke=0, fill=1)
@@ -46,41 +46,68 @@ class TicketPdfGenerator:
 
         pdf.setFillColor(colors.white)
         pdf.setFont("Helvetica-Bold", 16)
-        pdf.drawString(card_x + 10 * mm, header_y + 9 * mm, "XHIBIA")
+        pdf.drawString(card_x + 10 * mm, header_y + 7.5 * mm, "XHIBIA")
         pdf.setFont("Helvetica", 9)
         pdf.setFillColor(colors.HexColor("#94A3B8"))
         pdf.drawRightString(
             card_x + card_w - 10 * mm,
-            header_y + 10 * mm,
+            header_y + 8.5 * mm,
             "ADMISSION PASS // SCAN AT GATE",
         )
 
-        # Left column: attendee and ticket metadata.
+        # Divider between details and QR section.
+        divider_x = card_x + card_w - 64 * mm
         left_x = card_x + 10 * mm
-        cursor_y = header_y - 12 * mm
+        left_max_w = (divider_x - 6 * mm) - left_x
+
+        # Prominent uppercase badge pill/banner (badge_label -> fallback to ticket_type_name).
+        badge_text = ticket.display_badge_label.upper()[:32]
+        pill_h = 8.5 * mm
+        pill_y = header_y - 12.5 * mm
+        pdf.setFont("Helvetica-Bold", 11)
+        badge_text_w = pdf.stringWidth(badge_text, "Helvetica-Bold", 11)
+        pill_w = min(left_max_w, max(24 * mm, badge_text_w + 10 * mm))
 
         pdf.setFillColor(colors.HexColor("#0F172A"))
-        pdf.setFont("Helvetica-Bold", 14)
-        pdf.drawString(left_x, cursor_y, ticket.ticket_type_name[:42])
+        pdf.roundRect(left_x, pill_y, pill_w, pill_h, 3, stroke=0, fill=1)
+        pdf.setFillColor(colors.white)
+        pdf.drawString(left_x + 5 * mm, pill_y + 2.6 * mm, badge_text)
 
-        cursor_y -= 10 * mm
+        # Secondary tier name and optional section line.
+        meta_parts: list[str] = []
+        if ticket.badge_label and ticket.badge_label.lower() != ticket.ticket_type_name.lower():
+            meta_parts.append(ticket.ticket_type_name[:34])
+        if ticket.section:
+            meta_parts.append(f"SECTION: {ticket.section[:36]}")
+
+        cursor_y = pill_y - 5.5 * mm
+        if meta_parts:
+            pdf.setFillColor(colors.HexColor("#334155"))
+            pdf.setFont("Helvetica-Bold", 8.5)
+            pdf.drawString(left_x, cursor_y, "  |  ".join(meta_parts)[:64])
+            cursor_y -= 11 * mm
+        else:
+            cursor_y -= 5 * mm
+
         self._draw_field(pdf, left_x, cursor_y, "ATTENDEE", ticket.attendee_name[:44])
 
-        cursor_y -= 14 * mm
+        cursor_y -= 12 * mm
         self._draw_field(pdf, left_x, cursor_y, "EMAIL", str(ticket.attendee_email)[:46])
 
-        cursor_y -= 14 * mm
+        cursor_y -= 12 * mm
         self._draw_field(pdf, left_x, cursor_y, "TICKET ID", str(ticket.ticket_id))
 
-        cursor_y -= 14 * mm
+        cursor_y -= 12 * mm
         self._draw_field(pdf, left_x, cursor_y, "EVENT ID", str(ticket.event_id))
 
-        cursor_y -= 14 * mm
+        cursor_y -= 12 * mm
         issued_label = ticket.issued_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
         self._draw_field(pdf, left_x, cursor_y, "ISSUED AT", issued_label)
 
-        # Divider between details and QR section.
-        divider_x = card_x + card_w - 64 * mm
+        if ticket.perks:
+            cursor_y -= 11 * mm
+            self._draw_perks(pdf, left_x, cursor_y, left_max_w, ticket.perks)
+
         pdf.setStrokeColor(colors.HexColor("#E2E8F0"))
         pdf.setDash(3, 3)
         pdf.line(divider_x, card_y + 8 * mm, divider_x, header_y - 6 * mm)
@@ -128,11 +155,55 @@ class TicketPdfGenerator:
     ) -> None:
         pdf.setFillColor(colors.HexColor("#64748B"))
         pdf.setFont("Helvetica-Bold", 7)
-        pdf.drawString(x, y + 4 * mm, label)
+        pdf.drawString(x, y + 3.8 * mm, label)
 
         pdf.setFillColor(colors.HexColor("#0F172A"))
-        pdf.setFont("Helvetica", 10)
+        pdf.setFont("Helvetica", 9.5)
         pdf.drawString(x, y, value)
+
+    @staticmethod
+    def _draw_perks(
+        pdf: canvas.Canvas,
+        x: float,
+        y: float,
+        max_width: float,
+        perks: list[str],
+    ) -> None:
+        pdf.setFillColor(colors.HexColor("#64748B"))
+        pdf.setFont("Helvetica-Bold", 7)
+        pdf.drawString(x, y + 3.8 * mm, "INCLUDED PERKS")
+
+        pdf.setFillColor(colors.HexColor("#0F172A"))
+        pdf.setFont("Helvetica", 8)
+
+        lines: list[str] = []
+        current = ""
+        for idx, perk in enumerate(perks):
+            segment = f"• {perk}"
+            candidate = f"{current}   {segment}" if current else segment
+            if pdf.stringWidth(candidate, "Helvetica", 8) <= max_width:
+                current = candidate
+            else:
+                if current:
+                    lines.append(current)
+                if len(lines) == 1:
+                    remaining = len(perks) - idx
+                    if pdf.stringWidth(segment, "Helvetica", 8) <= max_width:
+                        current = segment
+                    else:
+                        current = f"+{remaining} more"
+                        break
+                else:
+                    remaining = len(perks) - idx
+                    lines[-1] = f"{lines[-1]}  (+{remaining} more)"
+                    current = ""
+                    break
+
+        if current and len(lines) < 2:
+            lines.append(current)
+
+        for row_idx, line in enumerate(lines[:2]):
+            pdf.drawString(x, y - (row_idx * 4.2 * mm), line)
 
     @staticmethod
     def _render_qr_png(qr_token: str) -> BytesIO:

@@ -103,6 +103,9 @@ export interface TicketType {
   sold_count: number
   remaining_quota: number
   is_active: boolean
+  section: string | null
+  perks: string[]
+  badge_label: string | null
   created_at: string
   updated_at: string
 }
@@ -114,6 +117,9 @@ export interface Ticket {
   event_id: string
   ticket_type_id: string
   ticket_type_name?: string
+  section?: string | null
+  perks?: string[]
+  badge_label?: string | null
   user_id: string
   idempotency_key: string
   attendee_name: string

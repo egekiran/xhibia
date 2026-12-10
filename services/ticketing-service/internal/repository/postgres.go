@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -46,11 +47,20 @@ func (r *PostgresTicketRepository) CreateTicketType(ctx context.Context, tt doma
 		tt.ID = uuid.New()
 	}
 
+	perks := tt.Perks
+	if perks == nil {
+		perks = []string{}
+	}
+	perksJSON, err := json.Marshal(perks)
+	if err != nil {
+		return domain.TicketType{}, fmt.Errorf("marshal ticket type perks: %w", err)
+	}
+
 	row := r.pool.QueryRow(ctx, `
-		INSERT INTO ticket_types (id, event_id, name, price_minor, currency, quota, sold_count, is_active)
-		VALUES ($1, $2, $3, $4, $5, $6, 0, $7)
-		RETURNING id, event_id, name, price_minor, currency, quota, sold_count, is_active, created_at, updated_at
-	`, tt.ID, tt.EventID, tt.Name, tt.PriceMinor, tt.Currency, tt.Quota, tt.IsActive)
+		INSERT INTO ticket_types (id, event_id, name, price_minor, currency, quota, sold_count, is_active, section, perks, badge_label)
+		VALUES ($1, $2, $3, $4, $5, $6, 0, $7, $8, $9::jsonb, $10)
+		RETURNING id, event_id, name, price_minor, currency, quota, sold_count, is_active, section, perks, badge_label, created_at, updated_at
+	`, tt.ID, tt.EventID, tt.Name, tt.PriceMinor, tt.Currency, tt.Quota, tt.IsActive, tt.Section, perksJSON, tt.BadgeLabel)
 
 	created, err := scanTicketType(row)
 	if err != nil {
@@ -61,7 +71,7 @@ func (r *PostgresTicketRepository) CreateTicketType(ctx context.Context, tt doma
 
 func (r *PostgresTicketRepository) ListActiveTicketTypes(ctx context.Context, eventID uuid.UUID) ([]domain.TicketType, error) {
 	rows, err := r.pool.Query(ctx, `
-		SELECT id, event_id, name, price_minor, currency, quota, sold_count, is_active, created_at, updated_at
+		SELECT id, event_id, name, price_minor, currency, quota, sold_count, is_active, section, perks, badge_label, created_at, updated_at
 		FROM ticket_types
 		WHERE event_id = $1 AND is_active = TRUE
 		ORDER BY price_minor ASC, created_at ASC
@@ -112,7 +122,7 @@ func (r *PostgresTicketRepository) ReserveAndCreateTicket(ctx context.Context, p
 
 	// Lock ticket type row to prevent overselling under concurrent requests.
 	row := tx.QueryRow(ctx, `
-		SELECT id, event_id, name, price_minor, currency, quota, sold_count, is_active, created_at, updated_at
+		SELECT id, event_id, name, price_minor, currency, quota, sold_count, is_active, section, perks, badge_label, created_at, updated_at
 		FROM ticket_types
 		WHERE id = $1 AND event_id = $2
 		FOR UPDATE
@@ -188,6 +198,9 @@ func (r *PostgresTicketRepository) ReserveAndCreateTicket(ctx context.Context, p
 		return ReserveTicketResult{}, fmt.Errorf("insert ticket: %w", err)
 	}
 	ticket.TicketTypeName = tt.Name
+	ticket.Section = tt.Section
+	ticket.Perks = tt.Perks
+	ticket.BadgeLabel = tt.BadgeLabel
 
 	if err := tx.Commit(ctx); err != nil {
 		return ReserveTicketResult{}, fmt.Errorf("commit reserve ticket tx: %w", err)
@@ -206,12 +219,12 @@ func (r *PostgresTicketRepository) SetPaymentID(ctx context.Context, ticketID, p
 		SET payment_id = $2, updated_at = NOW()
 		FROM ticket_types tt
 		WHERE t.id = $1 AND t.ticket_type_id = tt.id
-		RETURNING t.id, t.event_id, t.ticket_type_id, tt.name, t.user_id, t.idempotency_key,
-		          t.attendee_name, t.attendee_email, t.payment_id, t.status, t.qr_token,
-		          t.checked_in_at, t.created_at, t.updated_at
+		RETURNING t.id, t.event_id, t.ticket_type_id, tt.name, tt.section, tt.perks, tt.badge_label,
+		          t.user_id, t.idempotency_key, t.attendee_name, t.attendee_email, t.payment_id,
+		          t.status, t.qr_token, t.checked_in_at, t.created_at, t.updated_at
 	`, ticketID, paymentID)
 
-	ticket, err := scanTicketWithTypeName(row)
+	ticket, err := scanTicketWithTypeMetadata(row)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return domain.Ticket{}, domain.ErrNotFound
@@ -223,15 +236,15 @@ func (r *PostgresTicketRepository) SetPaymentID(ctx context.Context, ticketID, p
 
 func (r *PostgresTicketRepository) GetTicketByID(ctx context.Context, ticketID uuid.UUID) (domain.Ticket, error) {
 	row := r.pool.QueryRow(ctx, `
-		SELECT t.id, t.event_id, t.ticket_type_id, tt.name, t.user_id, t.idempotency_key,
-		       t.attendee_name, t.attendee_email, t.payment_id, t.status, t.qr_token,
-		       t.checked_in_at, t.created_at, t.updated_at
+		SELECT t.id, t.event_id, t.ticket_type_id, tt.name, tt.section, tt.perks, tt.badge_label,
+		       t.user_id, t.idempotency_key, t.attendee_name, t.attendee_email, t.payment_id,
+		       t.status, t.qr_token, t.checked_in_at, t.created_at, t.updated_at
 		FROM tickets t
 		JOIN ticket_types tt ON tt.id = t.ticket_type_id
 		WHERE t.id = $1
 	`, ticketID)
 
-	ticket, err := scanTicketWithTypeName(row)
+	ticket, err := scanTicketWithTypeMetadata(row)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return domain.Ticket{}, domain.ErrNotFound
@@ -243,15 +256,15 @@ func (r *PostgresTicketRepository) GetTicketByID(ctx context.Context, ticketID u
 
 func (r *PostgresTicketRepository) GetTicketByIdempotencyKey(ctx context.Context, key string) (domain.Ticket, error) {
 	row := r.pool.QueryRow(ctx, `
-		SELECT t.id, t.event_id, t.ticket_type_id, tt.name, t.user_id, t.idempotency_key,
-		       t.attendee_name, t.attendee_email, t.payment_id, t.status, t.qr_token,
-		       t.checked_in_at, t.created_at, t.updated_at
+		SELECT t.id, t.event_id, t.ticket_type_id, tt.name, tt.section, tt.perks, tt.badge_label,
+		       t.user_id, t.idempotency_key, t.attendee_name, t.attendee_email, t.payment_id,
+		       t.status, t.qr_token, t.checked_in_at, t.created_at, t.updated_at
 		FROM tickets t
 		JOIN ticket_types tt ON tt.id = t.ticket_type_id
 		WHERE t.idempotency_key = $1
 	`, key)
 
-	ticket, err := scanTicketWithTypeName(row)
+	ticket, err := scanTicketWithTypeMetadata(row)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return domain.Ticket{}, domain.ErrNotFound
@@ -263,9 +276,9 @@ func (r *PostgresTicketRepository) GetTicketByIdempotencyKey(ctx context.Context
 
 func (r *PostgresTicketRepository) ListUserTickets(ctx context.Context, userID uuid.UUID) ([]domain.Ticket, error) {
 	rows, err := r.pool.Query(ctx, `
-		SELECT t.id, t.event_id, t.ticket_type_id, tt.name, t.user_id, t.idempotency_key,
-		       t.attendee_name, t.attendee_email, t.payment_id, t.status, t.qr_token,
-		       t.checked_in_at, t.created_at, t.updated_at
+		SELECT t.id, t.event_id, t.ticket_type_id, tt.name, tt.section, tt.perks, tt.badge_label,
+		       t.user_id, t.idempotency_key, t.attendee_name, t.attendee_email, t.payment_id,
+		       t.status, t.qr_token, t.checked_in_at, t.created_at, t.updated_at
 		FROM tickets t
 		JOIN ticket_types tt ON tt.id = t.ticket_type_id
 		WHERE t.user_id = $1
@@ -278,7 +291,7 @@ func (r *PostgresTicketRepository) ListUserTickets(ctx context.Context, userID u
 
 	tickets := make([]domain.Ticket, 0)
 	for rows.Next() {
-		ticket, scanErr := scanTicketWithTypeName(rows)
+		ticket, scanErr := scanTicketWithTypeMetadata(rows)
 		if scanErr != nil {
 			return nil, fmt.Errorf("scan user ticket: %w", scanErr)
 		}
@@ -303,16 +316,16 @@ func (r *PostgresTicketRepository) MarkTicketIssued(
 	defer rollbackTx(ctx, tx)
 
 	row := tx.QueryRow(ctx, `
-		SELECT t.id, t.event_id, t.ticket_type_id, tt.name, t.user_id, t.idempotency_key,
-		       t.attendee_name, t.attendee_email, t.payment_id, t.status, t.qr_token,
-		       t.checked_in_at, t.created_at, t.updated_at
+		SELECT t.id, t.event_id, t.ticket_type_id, tt.name, tt.section, tt.perks, tt.badge_label,
+		       t.user_id, t.idempotency_key, t.attendee_name, t.attendee_email, t.payment_id,
+		       t.status, t.qr_token, t.checked_in_at, t.created_at, t.updated_at
 		FROM tickets t
 		JOIN ticket_types tt ON tt.id = t.ticket_type_id
 		WHERE t.id = $1
 		FOR UPDATE OF t
 	`, ticketID)
 
-	ticket, err := scanTicketWithTypeName(row)
+	ticket, err := scanTicketWithTypeMetadata(row)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return domain.Ticket{}, false, domain.ErrNotFound
@@ -350,6 +363,9 @@ func (r *PostgresTicketRepository) MarkTicketIssued(
 		return domain.Ticket{}, false, fmt.Errorf("update ticket to issued: %w", err)
 	}
 	updated.TicketTypeName = ticket.TicketTypeName
+	updated.Section = ticket.Section
+	updated.Perks = ticket.Perks
+	updated.BadgeLabel = ticket.BadgeLabel
 
 	if err := tx.Commit(ctx); err != nil {
 		return domain.Ticket{}, false, fmt.Errorf("commit mark issued tx: %w", err)
@@ -367,16 +383,16 @@ func (r *PostgresTicketRepository) CancelTicketAndReleaseQuota(ctx context.Conte
 	defer rollbackTx(ctx, tx)
 
 	row := tx.QueryRow(ctx, `
-		SELECT t.id, t.event_id, t.ticket_type_id, tt.name, t.user_id, t.idempotency_key,
-		       t.attendee_name, t.attendee_email, t.payment_id, t.status, t.qr_token,
-		       t.checked_in_at, t.created_at, t.updated_at
+		SELECT t.id, t.event_id, t.ticket_type_id, tt.name, tt.section, tt.perks, tt.badge_label,
+		       t.user_id, t.idempotency_key, t.attendee_name, t.attendee_email, t.payment_id,
+		       t.status, t.qr_token, t.checked_in_at, t.created_at, t.updated_at
 		FROM tickets t
 		JOIN ticket_types tt ON tt.id = t.ticket_type_id
 		WHERE t.id = $1
 		FOR UPDATE OF t
 	`, ticketID)
 
-	ticket, err := scanTicketWithTypeName(row)
+	ticket, err := scanTicketWithTypeMetadata(row)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return domain.Ticket{}, domain.ErrNotFound
@@ -418,6 +434,9 @@ func (r *PostgresTicketRepository) CancelTicketAndReleaseQuota(ctx context.Conte
 		return domain.Ticket{}, fmt.Errorf("update ticket to cancelled: %w", err)
 	}
 	updated.TicketTypeName = ticket.TicketTypeName
+	updated.Section = ticket.Section
+	updated.Perks = ticket.Perks
+	updated.BadgeLabel = ticket.BadgeLabel
 
 	if err := tx.Commit(ctx); err != nil {
 		return domain.Ticket{}, fmt.Errorf("commit cancel ticket tx: %w", err)
@@ -435,16 +454,16 @@ func (r *PostgresTicketRepository) CheckInByQRToken(ctx context.Context, qrToken
 	defer rollbackTx(ctx, tx)
 
 	row := tx.QueryRow(ctx, `
-		SELECT t.id, t.event_id, t.ticket_type_id, tt.name, t.user_id, t.idempotency_key,
-		       t.attendee_name, t.attendee_email, t.payment_id, t.status, t.qr_token,
-		       t.checked_in_at, t.created_at, t.updated_at
+		SELECT t.id, t.event_id, t.ticket_type_id, tt.name, tt.section, tt.perks, tt.badge_label,
+		       t.user_id, t.idempotency_key, t.attendee_name, t.attendee_email, t.payment_id,
+		       t.status, t.qr_token, t.checked_in_at, t.created_at, t.updated_at
 		FROM tickets t
 		JOIN ticket_types tt ON tt.id = t.ticket_type_id
 		WHERE t.qr_token = $1
 		FOR UPDATE OF t
 	`, qrToken)
 
-	ticket, err := scanTicketWithTypeName(row)
+	ticket, err := scanTicketWithTypeMetadata(row)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return domain.CheckinBadge{}, domain.ErrNotFound
@@ -478,27 +497,35 @@ func (r *PostgresTicketRepository) CheckInByQRToken(ctx context.Context, qrToken
 		return domain.CheckinBadge{}, fmt.Errorf("commit checkin tx: %w", err)
 	}
 
+	perks := ticket.Perks
+	if perks == nil {
+		perks = []string{}
+	}
+
 	return domain.CheckinBadge{
 		TicketID:       ticket.ID,
 		EventID:        ticket.EventID,
 		AttendeeName:   ticket.AttendeeName,
 		AttendeeEmail:  ticket.AttendeeEmail,
 		TicketTypeName: ticket.TicketTypeName,
+		Section:        ticket.Section,
+		Perks:          perks,
+		BadgeLabel:     ticket.BadgeLabel,
 		CheckedInAt:    checkedInAt.UTC(),
 	}, nil
 }
 
 func getTicketByIdempotencyKeyTx(ctx context.Context, tx pgx.Tx, key string) (domain.Ticket, error) {
 	row := tx.QueryRow(ctx, `
-		SELECT t.id, t.event_id, t.ticket_type_id, tt.name, t.user_id, t.idempotency_key,
-		       t.attendee_name, t.attendee_email, t.payment_id, t.status, t.qr_token,
-		       t.checked_in_at, t.created_at, t.updated_at
+		SELECT t.id, t.event_id, t.ticket_type_id, tt.name, tt.section, tt.perks, tt.badge_label,
+		       t.user_id, t.idempotency_key, t.attendee_name, t.attendee_email, t.payment_id,
+		       t.status, t.qr_token, t.checked_in_at, t.created_at, t.updated_at
 		FROM tickets t
 		JOIN ticket_types tt ON tt.id = t.ticket_type_id
 		WHERE t.idempotency_key = $1
 	`, key)
 
-	ticket, err := scanTicketWithTypeName(row)
+	ticket, err := scanTicketWithTypeMetadata(row)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return domain.Ticket{}, domain.ErrNotFound
@@ -512,8 +539,23 @@ type rowScanner interface {
 	Scan(dest ...any) error
 }
 
+func decodePerksJSON(raw []byte) ([]string, error) {
+	if len(raw) == 0 {
+		return []string{}, nil
+	}
+	var perks []string
+	if err := json.Unmarshal(raw, &perks); err != nil {
+		return nil, fmt.Errorf("unmarshal perks jsonb: %w", err)
+	}
+	if perks == nil {
+		return []string{}, nil
+	}
+	return perks, nil
+}
+
 func scanTicketType(row rowScanner) (domain.TicketType, error) {
 	var tt domain.TicketType
+	var rawPerks []byte
 	if err := row.Scan(
 		&tt.ID,
 		&tt.EventID,
@@ -523,11 +565,19 @@ func scanTicketType(row rowScanner) (domain.TicketType, error) {
 		&tt.Quota,
 		&tt.SoldCount,
 		&tt.IsActive,
+		&tt.Section,
+		&rawPerks,
+		&tt.BadgeLabel,
 		&tt.CreatedAt,
 		&tt.UpdatedAt,
 	); err != nil {
 		return domain.TicketType{}, err
 	}
+	perks, err := decodePerksJSON(rawPerks)
+	if err != nil {
+		return domain.TicketType{}, err
+	}
+	tt.Perks = perks
 	tt.Remaining = max(0, tt.Quota-tt.SoldCount)
 	return tt, nil
 }
@@ -553,17 +603,22 @@ func scanTicket(row rowScanner) (domain.Ticket, error) {
 		return domain.Ticket{}, err
 	}
 	t.Status = domain.TicketStatus(status)
+	t.Perks = []string{}
 	return t, nil
 }
 
-func scanTicketWithTypeName(row rowScanner) (domain.Ticket, error) {
+func scanTicketWithTypeMetadata(row rowScanner) (domain.Ticket, error) {
 	var t domain.Ticket
 	var status string
+	var rawPerks []byte
 	if err := row.Scan(
 		&t.ID,
 		&t.EventID,
 		&t.TicketTypeID,
 		&t.TicketTypeName,
+		&t.Section,
+		&rawPerks,
+		&t.BadgeLabel,
 		&t.UserID,
 		&t.IdempotencyKey,
 		&t.AttendeeName,
@@ -577,6 +632,11 @@ func scanTicketWithTypeName(row rowScanner) (domain.Ticket, error) {
 	); err != nil {
 		return domain.Ticket{}, err
 	}
+	perks, err := decodePerksJSON(rawPerks)
+	if err != nil {
+		return domain.Ticket{}, err
+	}
+	t.Perks = perks
 	t.Status = domain.TicketStatus(status)
 	return t, nil
 }

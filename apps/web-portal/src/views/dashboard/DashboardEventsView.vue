@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue'
-import { Check, Copy, KeyRound, Pencil, Plus, Ticket } from 'lucide-vue-next'
+import { Check, Copy, KeyRound, Pencil, Plus, Ticket, X } from 'lucide-vue-next'
 import { extractApiErrorMessage } from '@/api/client'
 import { eventsApi, ticketingApi } from '@/api/services'
 import BaseModal from '@/components/BaseModal.vue'
@@ -105,13 +105,27 @@ function openEditEventModal(event: EventItem): void {
 }
 
 // Create Ticket Type Modal
+const BADGE_LABEL_PRESETS = ['Visitor', 'VIP', 'Exhibitor', 'Staff', 'Press', 'Student'] as const
+const MAX_PERKS = 10
 const ticketTypeModalEvent = ref<EventItem | null>(null)
 const savingTicketType = ref(false)
-const ticketTypeForm = reactive({
+const perkDraft = ref('')
+const ticketTypeForm = reactive<{
+  name: string
+  price_major: string
+  currency: string
+  quota: number
+  badge_label: string
+  section: string
+  perks: string[]
+}>({
   name: '',
   price_major: '0',
   currency: 'TRY',
   quota: 100,
+  badge_label: '',
+  section: '',
+  perks: [],
 })
 
 // Generate API Key Modal
@@ -218,10 +232,30 @@ function openTicketTypeModal(event: EventItem): void {
   ticketTypeForm.price_major = '0'
   ticketTypeForm.currency = 'TRY'
   ticketTypeForm.quota = 100
+  ticketTypeForm.badge_label = ''
+  ticketTypeForm.section = ''
+  ticketTypeForm.perks = []
+  perkDraft.value = ''
+}
+
+function addPerkTag(): void {
+  const value = perkDraft.value.trim()
+  if (!value || ticketTypeForm.perks.length >= MAX_PERKS) return
+  if (!ticketTypeForm.perks.includes(value)) {
+    ticketTypeForm.perks.push(value)
+  }
+  perkDraft.value = ''
+}
+
+function removePerkTag(index: number): void {
+  ticketTypeForm.perks.splice(index, 1)
 }
 
 async function handleCreateTicketType(): Promise<void> {
   if (!ticketTypeModalEvent.value) return
+  if (perkDraft.value.trim() && ticketTypeForm.perks.length < MAX_PERKS) {
+    addPerkTag()
+  }
   savingTicketType.value = true
   errorMessage.value = null
   feedbackMessage.value = null
@@ -233,6 +267,9 @@ async function handleCreateTicketType(): Promise<void> {
       price_minor: Number.isFinite(priceMinor) && priceMinor >= 0 ? priceMinor : 0,
       currency: ticketTypeForm.currency.toUpperCase(),
       quota: Number(ticketTypeForm.quota),
+      badge_label: ticketTypeForm.badge_label.trim() || null,
+      section: ticketTypeForm.section.trim() || null,
+      perks: [...ticketTypeForm.perks],
     })
     const target = ticketTypeModalEvent.value
     ticketTypeModalEvent.value = null
@@ -436,15 +473,37 @@ onMounted(loadEvents)
         <div
           v-for="tt in selectedEventTicketTypes"
           :key="tt.id"
-          class="flex items-center justify-between rounded-md border border-slate-200 p-3 text-sm"
+          class="flex items-start justify-between gap-3 rounded-md border border-slate-200 p-3 text-sm"
         >
-          <div>
-            <p class="font-medium text-slate-900">{{ tt.name }}</p>
+          <div class="space-y-1">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <p class="font-medium text-slate-900">{{ tt.name }}</p>
+              <span
+                class="rounded bg-slate-900 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-white"
+              >
+                {{ tt.badge_label || tt.name }}
+              </span>
+              <span
+                v-if="tt.section"
+                class="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[11px] font-medium text-slate-700"
+              >
+                {{ tt.section }}
+              </span>
+            </div>
             <p class="text-xs text-slate-500">
               Sold {{ tt.sold_count }} / {{ tt.quota }} ({{ tt.remaining_quota }} left)
             </p>
+            <div v-if="tt.perks && tt.perks.length > 0" class="flex flex-wrap gap-1 pt-0.5">
+              <span
+                v-for="perk in tt.perks"
+                :key="perk"
+                class="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] text-slate-600"
+              >
+                {{ perk }}
+              </span>
+            </div>
           </div>
-          <span class="font-semibold text-slate-900">
+          <span class="shrink-0 font-semibold text-slate-900">
             {{ formatMoney(tt.price_minor, tt.currency) }}
           </span>
         </div>
@@ -628,6 +687,7 @@ onMounted(loadEvents)
     <BaseModal
       :open="ticketTypeModalEvent !== null"
       :title="`Add Ticket Tier — ${ticketTypeModalEvent?.title ?? ''}`"
+      max-width-class="max-w-xl"
       @close="ticketTypeModalEvent = null"
     >
       <form class="space-y-4" @submit.prevent="handleCreateTicketType">
@@ -680,6 +740,106 @@ onMounted(loadEvents)
               required
               class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
             />
+          </div>
+        </div>
+
+        <div class="grid gap-3 sm:grid-cols-2">
+          <div>
+            <label for="tt-badge-label" class="block text-sm font-medium text-slate-700">
+              Badge Label (optional)
+            </label>
+            <input
+              id="tt-badge-label"
+              v-model="ticketTypeForm.badge_label"
+              type="text"
+              maxlength="50"
+              placeholder="Defaults to tier name"
+              class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
+            />
+            <div class="mt-2 flex flex-wrap gap-1.5">
+              <button
+                v-for="preset in BADGE_LABEL_PRESETS"
+                :key="preset"
+                type="button"
+                :class="[
+                  'rounded-md border px-2 py-0.5 text-xs font-medium transition-colors',
+                  ticketTypeForm.badge_label === preset
+                    ? 'border-slate-900 bg-slate-900 text-white'
+                    : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-slate-400',
+                ]"
+                @click="ticketTypeForm.badge_label = preset"
+              >
+                {{ preset }}
+              </button>
+            </div>
+          </div>
+
+          <div>
+            <label for="tt-section" class="block text-sm font-medium text-slate-700">
+              Section / Zone (optional)
+            </label>
+            <input
+              id="tt-section"
+              v-model="ticketTypeForm.section"
+              type="text"
+              maxlength="100"
+              placeholder="Block A, Front Stage, VIP Lounge..."
+              class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
+            />
+            <p class="mt-1 text-[11px] text-slate-500">
+              Printed on passes and kiosk check-in banners when set.
+            </p>
+          </div>
+        </div>
+
+        <div class="rounded-md border border-slate-200 bg-slate-50/70 p-3">
+          <div class="flex items-center justify-between gap-2">
+            <label for="tt-perk-input" class="text-xs font-semibold uppercase tracking-wide text-slate-700">
+              Perks (optional)
+            </label>
+            <span class="text-[11px] text-slate-500">
+              {{ ticketTypeForm.perks.length }} / {{ MAX_PERKS }}
+            </span>
+          </div>
+
+          <div class="mt-2 flex gap-2">
+            <input
+              id="tt-perk-input"
+              v-model="perkDraft"
+              type="text"
+              maxlength="120"
+              :disabled="ticketTypeForm.perks.length >= MAX_PERKS"
+              placeholder="e.g. Priority Entry, VIP Lounge Access"
+              class="block flex-1 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm focus:border-slate-900 focus:outline-none disabled:bg-slate-100"
+              @keydown.enter.prevent="addPerkTag"
+            />
+            <button
+              type="button"
+              :disabled="!perkDraft.trim() || ticketTypeForm.perks.length >= MAX_PERKS"
+              class="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50"
+              @click="addPerkTag"
+            >
+              <Plus class="h-3.5 w-3.5" />
+              <span>Add</span>
+            </button>
+          </div>
+
+          <div v-if="ticketTypeForm.perks.length > 0" class="mt-2.5 flex flex-wrap gap-1.5">
+            <span
+              v-for="(perk, idx) in ticketTypeForm.perks"
+              :key="`${perk}-${idx}`"
+              class="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-xs text-slate-700"
+            >
+              <span>{{ perk }}</span>
+              <button
+                type="button"
+                :aria-label="`Remove perk ${perk}`"
+                class="text-slate-400 hover:text-rose-600"
+                @click="removePerkTag(idx)"
+              >
+                <X class="h-3 w-3" />
+              </button>
+            </span>
           </div>
         </div>
 

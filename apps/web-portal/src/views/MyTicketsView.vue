@@ -71,16 +71,39 @@ onMounted(loadTickets)
         :key="ticket.id"
         class="flex flex-col gap-4 rounded-lg border border-slate-200 bg-white p-5 sm:flex-row sm:items-center sm:justify-between"
       >
-        <div class="space-y-1">
+        <div class="space-y-1.5">
           <div class="flex flex-wrap items-center gap-2">
             <h2 class="text-base font-semibold text-slate-900">
               {{ ticket.ticket_type_name || 'Event Pass' }}
             </h2>
+            <span
+              class="rounded bg-slate-900 px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wide text-white"
+            >
+              {{ ticket.badge_label || ticket.ticket_type_name || 'Event Pass' }}
+            </span>
+            <span
+              v-if="ticket.section"
+              class="rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-xs font-medium text-slate-700"
+            >
+              {{ ticket.section }}
+            </span>
             <StatusBadge :status="ticket.status" />
           </div>
           <p class="text-sm text-slate-600">
             {{ ticket.attendee_name }} · {{ ticket.attendee_email }}
           </p>
+          <ul
+            v-if="ticket.perks && ticket.perks.length > 0"
+            class="flex flex-wrap gap-1.5 pt-0.5"
+          >
+            <li
+              v-for="perk in ticket.perks"
+              :key="perk"
+              class="rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-xs text-slate-700"
+            >
+              {{ perk }}
+            </li>
+          </ul>
           <p class="text-xs text-slate-400">
             Issued {{ formatDateTime(ticket.created_at) }}
             <template v-if="ticket.checked_in_at">
@@ -111,7 +134,20 @@ onMounted(loadTickets)
       @close="selectedTicket = null"
     >
       <div v-if="selectedTicket" class="flex flex-col items-center text-center">
-        <StatusBadge :status="selectedTicket.status" />
+        <div class="flex flex-wrap items-center justify-center gap-1.5">
+          <span
+            class="rounded bg-slate-900 px-2.5 py-0.5 text-xs font-semibold uppercase tracking-wide text-white"
+          >
+            {{ selectedTicket.badge_label || selectedTicket.ticket_type_name || 'Event Pass' }}
+          </span>
+          <span
+            v-if="selectedTicket.section"
+            class="rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-xs font-medium text-slate-700"
+          >
+            {{ selectedTicket.section }}
+          </span>
+          <StatusBadge :status="selectedTicket.status" />
+        </div>
         <p class="mt-2 text-sm font-medium text-slate-900">{{ selectedTicket.attendee_name }}</p>
         <p class="text-xs text-slate-500">{{ selectedTicket.attendee_email }}</p>
 

@@ -126,6 +126,9 @@ func (r *simpleRepo) ReserveAndCreateTicket(_ context.Context, params repository
 		EventID:        params.EventID,
 		TicketTypeID:   tt.ID,
 		TicketTypeName: tt.Name,
+		Section:        tt.Section,
+		Perks:          tt.Perks,
+		BadgeLabel:     tt.BadgeLabel,
 		UserID:         params.UserID,
 		IdempotencyKey: params.IdempotencyKey,
 		AttendeeName:   params.AttendeeName,
@@ -184,6 +187,9 @@ func (r *simpleRepo) CheckInByQRToken(_ context.Context, qr string, eventID uuid
 		AttendeeName:   t.AttendeeName,
 		AttendeeEmail:  t.AttendeeEmail,
 		TicketTypeName: t.TicketTypeName,
+		Section:        t.Section,
+		Perks:          t.Perks,
+		BadgeLabel:     t.BadgeLabel,
 		CheckedInAt:    now,
 	}, nil
 }
@@ -282,6 +288,9 @@ func TestHTTPHandlersHealthRBACAndKioskDoubleScan(t *testing.T) {
 		"price_minor": 0,
 		"currency":    "TRY",
 		"quota":       5,
+		"section":     "Front Stage",
+		"perks":       []string{"Fast Track", "Lounge Access"},
+		"badge_label": "VIP",
 	})
 
 	reqForbidden := httptest.NewRequest(http.MethodPost, "/api/v1/tickets/types", bytes.NewReader(createBody))
@@ -306,12 +315,26 @@ func TestHTTPHandlersHealthRBACAndKioskDoubleScan(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &ttResp); err != nil {
 		t.Fatalf("decode ticket type response: %v", err)
 	}
+	if ttResp.Data.Section == nil || *ttResp.Data.Section != "Front Stage" ||
+		ttResp.Data.BadgeLabel == nil || *ttResp.Data.BadgeLabel != "VIP" ||
+		len(ttResp.Data.Perks) != 2 {
+		t.Fatalf("expected ticket type segment metadata in POST response, got %+v", ttResp.Data)
+	}
 
 	// 3. Public GET /api/v1/tickets/types?event_id=... works without JWT.
 	rec = httptest.NewRecorder()
 	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/tickets/types?event_id="+eventID.String(), nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 listing ticket types, got %d", rec.Code)
+	}
+	var listTTResp struct {
+		Data []domain.TicketType `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &listTTResp); err != nil {
+		t.Fatalf("decode list ticket types response: %v", err)
+	}
+	if len(listTTResp.Data) != 1 || listTTResp.Data[0].BadgeLabel == nil || *listTTResp.Data[0].BadgeLabel != "VIP" {
+		t.Fatalf("expected segment metadata in GET /tickets/types, got %+v", listTTResp.Data)
 	}
 
 	// 4. Visitor purchases free ticket -> 201 with QR token.
@@ -352,6 +375,17 @@ func TestHTTPHandlersHealthRBACAndKioskDoubleScan(t *testing.T) {
 	router.ServeHTTP(rec, reqScan1)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 on first scan, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var scanResp struct {
+		Data domain.CheckinBadge `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &scanResp); err != nil {
+		t.Fatalf("decode checkin badge response: %v", err)
+	}
+	if scanResp.Data.BadgeLabel == nil || *scanResp.Data.BadgeLabel != "VIP" ||
+		scanResp.Data.Section == nil || *scanResp.Data.Section != "Front Stage" ||
+		len(scanResp.Data.Perks) != 2 {
+		t.Fatalf("expected segment metadata in checkin scan response, got %+v", scanResp.Data)
 	}
 
 	reqScan2 := httptest.NewRequest(http.MethodPost, "/api/v1/checkin/scan", bytes.NewReader(scanBody))
