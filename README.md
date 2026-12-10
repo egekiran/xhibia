@@ -179,6 +179,16 @@ cd apps/web-portal && npm run build
 cd apps/kiosk-app && npm run build && (cd src-tauri && cargo test)
 ```
 
+### Load Testing & Benchmarks
+
+A k6 load testing suite (`ticket-spike.js` and `checkin-storm.js`) lives in [`infra/load-tests/`](infra/load-tests/README.md) and runs against the Docker Compose stack via `grafana/k6:0.55.0`.
+
+Recorded local smoke benchmarks (`--vus 10 --duration 15s`, reconciled 1:1 against Prometheus counters):
+- **Ticket Purchase Spike:** `2,650` tickets issued at `170.64 req/s`, `19.64ms` p95 latency, `0%` request failure.
+- **Kiosk Check-in Storm:** `100/100` atomic `200 OK` check-ins with `2,620` concurrent duplicates blocked (`409 Conflict` via Redis `SETNX`) at `5.94ms` p95 latency and `0` unexpected errors.
+
+See [`infra/load-tests/README.md`](infra/load-tests/README.md) for full run commands and Prometheus verification details.
+
 ---
 
 ## Repository Layout
@@ -192,6 +202,7 @@ xhibia/
 ├── proto/payment.proto             # Shared gRPC contract (Go client <-> Python server)
 ├── infra/
 │   ├── gateway/nginx.conf          # Nginx API Gateway & CORS configuration
+│   ├── load-tests/                 # k6 load tests (ticket spike & check-in storm)
 │   ├── monitoring/                 # Prometheus config + Grafana datasource & dashboards
 │   ├── postgres/init-databases.sql # Isolated DB + NOBYPASSRLS role bootstrap
 │   └── k8s/                        # Kustomize manifests + Ticketing HPA + Ingress
