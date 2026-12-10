@@ -158,6 +158,14 @@ function handleNextVisitor(): void {
               <p class="mt-0.5 text-base font-bold text-slate-900">
                 {{ badge.attendee_name }}
               </p>
+              <p
+                v-if="badge.attendee_company || badge.attendee_title"
+                class="text-xs font-medium text-slate-700"
+              >
+                <template v-if="badge.attendee_title">{{ badge.attendee_title }}</template>
+                <template v-if="badge.attendee_title && badge.attendee_company"> · </template>
+                <template v-if="badge.attendee_company">{{ badge.attendee_company }}</template>
+              </p>
               <p class="text-xs text-slate-600">
                 {{ badge.attendee_email }}
               </p>

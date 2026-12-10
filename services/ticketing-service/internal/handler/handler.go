@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/egekiran/xhibia/services/ticketing-service/internal/auth"
@@ -209,11 +210,13 @@ func (h *Handler) GetEventCapacity(w http.ResponseWriter, r *http.Request) {
 }
 
 type purchaseTicketRequest struct {
-	EventID        string `json:"event_id"`
-	TicketTypeID   string `json:"ticket_type_id"`
-	AttendeeName   string `json:"attendee_name"`
-	AttendeeEmail  string `json:"attendee_email"`
-	IdempotencyKey string `json:"idempotency_key"`
+	EventID         string  `json:"event_id"`
+	TicketTypeID    string  `json:"ticket_type_id"`
+	AttendeeName    string  `json:"attendee_name"`
+	AttendeeEmail   string  `json:"attendee_email"`
+	AttendeeCompany *string `json:"attendee_company"`
+	AttendeeTitle   *string `json:"attendee_title"`
+	IdempotencyKey  string  `json:"idempotency_key"`
 }
 
 func (h *Handler) PurchaseTicket(w http.ResponseWriter, r *http.Request) {
@@ -242,11 +245,13 @@ func (h *Handler) PurchaseTicket(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ticket, err := h.svc.PurchaseTicket(r.Context(), claims, service.PurchaseTicketInput{
-		EventID:        eventID,
-		TicketTypeID:   ticketTypeID,
-		AttendeeName:   req.AttendeeName,
-		AttendeeEmail:  req.AttendeeEmail,
-		IdempotencyKey: req.IdempotencyKey,
+		EventID:         eventID,
+		TicketTypeID:    ticketTypeID,
+		AttendeeName:    req.AttendeeName,
+		AttendeeEmail:   req.AttendeeEmail,
+		AttendeeCompany: req.AttendeeCompany,
+		AttendeeTitle:   req.AttendeeTitle,
+		IdempotencyKey:  req.IdempotencyKey,
 	})
 	if err != nil {
 		h.handleDomainError(w, err)
@@ -330,6 +335,149 @@ func (h *Handler) ScanCheckIn(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"data": badge})
 }
 
+type patchString struct {
+	Set   bool
+	Value *string
+}
+
+func (p *patchString) UnmarshalJSON(data []byte) error {
+	p.Set = true
+	if string(data) == "null" {
+		p.Value = nil
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(data, &s); err != nil {
+		return err
+	}
+	p.Value = &s
+	return nil
+}
+
+type updateDeskAttendeeRequest struct {
+	AttendeeName    patchString `json:"attendee_name"`
+	AttendeeCompany patchString `json:"attendee_company"`
+	AttendeeTitle   patchString `json:"attendee_title"`
+}
+
+type printDeskBadgeRequest struct {
+	MarkCheckedIn bool `json:"mark_checked_in"`
+}
+
+func (h *Handler) ListDeskAttendees(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.ClaimsFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "Unauthenticated.")
+		return
+	}
+
+	eventID, err := uuid.Parse(chi.URLParam(r, "event_id"))
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "invalid_input", "event_id path parameter must be a valid UUID.")
+		return
+	}
+
+	limit := 0
+	if rawLimit := r.URL.Query().Get("limit"); rawLimit != "" {
+		parsed, parseErr := strconv.Atoi(rawLimit)
+		if parseErr != nil || parsed <= 0 {
+			writeError(w, http.StatusUnprocessableEntity, "invalid_input", "limit query parameter must be a positive integer.")
+			return
+		}
+		limit = parsed
+	}
+
+	attendees, err := h.svc.ListDeskAttendees(r.Context(), claims, service.ListDeskAttendeesInput{
+		EventID: eventID,
+		Query:   r.URL.Query().Get("q"),
+		Status:  r.URL.Query().Get("status"),
+		Limit:   limit,
+	})
+	if err != nil {
+		h.handleDomainError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"data": attendees})
+}
+
+func (h *Handler) UpdateDeskAttendee(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.ClaimsFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "Unauthenticated.")
+		return
+	}
+
+	ticketID, err := uuid.Parse(chi.URLParam(r, "ticket_id"))
+	if err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "Ticket not found.")
+		return
+	}
+
+	var req updateDeskAttendeeRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+
+	if req.AttendeeName.Set && req.AttendeeName.Value == nil {
+		writeError(w, http.StatusUnprocessableEntity, "invalid_input", "attendee_name cannot be null.")
+		return
+	}
+
+	var nameVal string
+	if req.AttendeeName.Value != nil {
+		nameVal = *req.AttendeeName.Value
+	}
+
+	updated, err := h.svc.UpdateDeskAttendee(r.Context(), claims, service.UpdateDeskAttendeeInput{
+		TicketID:        ticketID,
+		SetName:         req.AttendeeName.Set,
+		AttendeeName:    nameVal,
+		SetCompany:      req.AttendeeCompany.Set,
+		AttendeeCompany: req.AttendeeCompany.Value,
+		SetTitle:        req.AttendeeTitle.Set,
+		AttendeeTitle:   req.AttendeeTitle.Value,
+	})
+	if err != nil {
+		h.handleDomainError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"data": updated})
+}
+
+func (h *Handler) PrintDeskBadge(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.ClaimsFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "Unauthenticated.")
+		return
+	}
+
+	ticketID, err := uuid.Parse(chi.URLParam(r, "ticket_id"))
+	if err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "Ticket not found.")
+		return
+	}
+
+	var req printDeskBadgeRequest
+	if err := decodeOptionalJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+
+	badge, err := h.svc.PrintDeskBadge(r.Context(), claims, service.PrintDeskBadgeInput{
+		TicketID:      ticketID,
+		MarkCheckedIn: req.MarkCheckedIn,
+	})
+	if err != nil {
+		h.handleDomainError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"data": badge})
+}
+
 func (h *Handler) handleDomainError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, domain.ErrInvalidInput):
@@ -370,6 +518,18 @@ func decodeJSON(r *http.Request, dst any) error {
 	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	return nil
+}
+
+func decodeOptionalJSON(r *http.Request, dst any) error {
+	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
 		return err
 	}
 	return nil

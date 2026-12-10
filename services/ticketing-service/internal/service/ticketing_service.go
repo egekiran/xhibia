@@ -29,10 +29,15 @@ const (
 	checkinLockTTL = 10 * time.Second
 	checkinDoneTTL = 24 * time.Hour
 
-	maxSectionLength    = 100
-	maxBadgeLabelLength = 50
-	maxPerksCount       = 10
-	maxPerkLength       = 120
+	maxSectionLength         = 100
+	maxBadgeLabelLength      = 50
+	maxPerksCount            = 10
+	maxPerkLength            = 120
+	maxAttendeeNameLength    = 255
+	maxAttendeeCompanyLength = 150
+	maxAttendeeTitleLength   = 120
+	defaultDeskLimit         = 50
+	maxDeskLimit             = 100
 )
 
 type TicketStore interface {
@@ -47,6 +52,9 @@ type TicketStore interface {
 	MarkTicketIssued(ctx context.Context, ticketID uuid.UUID, generateQR func(ticketID, eventID uuid.UUID) (string, error)) (domain.Ticket, bool, error)
 	CancelTicketAndReleaseQuota(ctx context.Context, ticketID uuid.UUID) (domain.Ticket, error)
 	CheckInByQRToken(ctx context.Context, qrToken string, eventID uuid.UUID) (domain.CheckinBadge, error)
+	ListDeskAttendees(ctx context.Context, params repository.ListDeskAttendeesParams) ([]domain.DeskAttendee, error)
+	UpdateDeskAttendee(ctx context.Context, params repository.UpdateDeskAttendeeParams) (domain.Ticket, error)
+	GetOrPrintDeskBadge(ctx context.Context, ticketID uuid.UUID, markCheckedIn bool) (domain.DeskBadge, bool, error)
 }
 
 type PaymentGateway interface {
@@ -91,11 +99,35 @@ type CreateTicketTypeInput struct {
 }
 
 type PurchaseTicketInput struct {
-	EventID        uuid.UUID
-	TicketTypeID   uuid.UUID
-	AttendeeName   string
-	AttendeeEmail  string
-	IdempotencyKey string
+	EventID         uuid.UUID
+	TicketTypeID    uuid.UUID
+	AttendeeName    string
+	AttendeeEmail   string
+	AttendeeCompany *string
+	AttendeeTitle   *string
+	IdempotencyKey  string
+}
+
+type ListDeskAttendeesInput struct {
+	EventID uuid.UUID
+	Query   string
+	Status  string
+	Limit   int
+}
+
+type UpdateDeskAttendeeInput struct {
+	TicketID        uuid.UUID
+	SetName         bool
+	AttendeeName    string
+	SetCompany      bool
+	AttendeeCompany *string
+	SetTitle        bool
+	AttendeeTitle   *string
+}
+
+type PrintDeskBadgeInput struct {
+	TicketID      uuid.UUID
+	MarkCheckedIn bool
 }
 
 type CheckinScanInput struct {
@@ -234,14 +266,25 @@ func (s *TicketingService) PurchaseTicket(ctx context.Context, claims *auth.Clai
 		return domain.Ticket{}, domain.ErrInvalidInput
 	}
 
+	company, err := normalizeOptionalString(input.AttendeeCompany, maxAttendeeCompanyLength)
+	if err != nil {
+		return domain.Ticket{}, err
+	}
+	title, err := normalizeOptionalString(input.AttendeeTitle, maxAttendeeTitleLength)
+	if err != nil {
+		return domain.Ticket{}, err
+	}
+
 	reserved, err := s.repo.ReserveAndCreateTicket(ctx, repository.ReserveTicketParams{
-		EventID:        input.EventID,
-		TicketTypeID:   input.TicketTypeID,
-		UserID:         claims.UserID,
-		IdempotencyKey: idemKey,
-		AttendeeName:   name,
-		AttendeeEmail:  email,
-		GenerateQR:     s.generateQRToken,
+		EventID:         input.EventID,
+		TicketTypeID:    input.TicketTypeID,
+		UserID:          claims.UserID,
+		IdempotencyKey:  idemKey,
+		AttendeeName:    name,
+		AttendeeEmail:   email,
+		AttendeeCompany: company,
+		AttendeeTitle:   title,
+		GenerateQR:      s.generateQRToken,
 	})
 	if err != nil {
 		return domain.Ticket{}, err
@@ -418,6 +461,151 @@ func (s *TicketingService) ScanCheckIn(ctx context.Context, claims *auth.Claims,
 	return badge, nil
 }
 
+func (s *TicketingService) ListDeskAttendees(ctx context.Context, claims *auth.Claims, input ListDeskAttendeesInput) ([]domain.DeskAttendee, error) {
+	if input.EventID == uuid.Nil {
+		return nil, domain.ErrInvalidInput
+	}
+	if !canOperateEventDesk(claims, input.EventID) {
+		return nil, domain.ErrForbidden
+	}
+
+	var statusFilter *domain.TicketStatus
+	if rawStatus := strings.ToLower(strings.TrimSpace(input.Status)); rawStatus != "" {
+		switch rawStatus {
+		case "valid", string(domain.TicketStatusIssued):
+			st := domain.TicketStatusIssued
+			statusFilter = &st
+		case string(domain.TicketStatusCheckedIn):
+			st := domain.TicketStatusCheckedIn
+			statusFilter = &st
+		case string(domain.TicketStatusCancelled):
+			st := domain.TicketStatusCancelled
+			statusFilter = &st
+		case string(domain.TicketStatusPendingPayment):
+			st := domain.TicketStatusPendingPayment
+			statusFilter = &st
+		default:
+			return nil, domain.ErrInvalidInput
+		}
+	}
+
+	limit := input.Limit
+	if limit <= 0 {
+		limit = defaultDeskLimit
+	}
+	if limit > maxDeskLimit {
+		limit = maxDeskLimit
+	}
+
+	return s.repo.ListDeskAttendees(ctx, repository.ListDeskAttendeesParams{
+		EventID: input.EventID,
+		Query:   strings.TrimSpace(input.Query),
+		Status:  statusFilter,
+		Limit:   limit,
+	})
+}
+
+func (s *TicketingService) UpdateDeskAttendee(ctx context.Context, claims *auth.Claims, input UpdateDeskAttendeeInput) (domain.Ticket, error) {
+	if input.TicketID == uuid.Nil {
+		return domain.Ticket{}, domain.ErrInvalidInput
+	}
+
+	existing, err := s.repo.GetTicketByID(ctx, input.TicketID)
+	if err != nil {
+		return domain.Ticket{}, err
+	}
+	if !canOperateEventDesk(claims, existing.EventID) {
+		return domain.Ticket{}, domain.ErrForbidden
+	}
+	if existing.Status == domain.TicketStatusCancelled {
+		return domain.Ticket{}, domain.ErrInvalidState
+	}
+
+	var nextName *string
+	if input.SetName {
+		trimmed := strings.TrimSpace(input.AttendeeName)
+		if trimmed == "" || utf8.RuneCountInString(trimmed) > maxAttendeeNameLength {
+			return domain.Ticket{}, domain.ErrInvalidInput
+		}
+		nextName = &trimmed
+	}
+
+	var nextCompany *string
+	if input.SetCompany {
+		normalized, normErr := normalizeOptionalString(input.AttendeeCompany, maxAttendeeCompanyLength)
+		if normErr != nil {
+			return domain.Ticket{}, normErr
+		}
+		nextCompany = normalized
+	}
+
+	var nextTitle *string
+	if input.SetTitle {
+		normalized, normErr := normalizeOptionalString(input.AttendeeTitle, maxAttendeeTitleLength)
+		if normErr != nil {
+			return domain.Ticket{}, normErr
+		}
+		nextTitle = normalized
+	}
+
+	return s.repo.UpdateDeskAttendee(ctx, repository.UpdateDeskAttendeeParams{
+		TicketID:        input.TicketID,
+		AttendeeName:    nextName,
+		SetCompany:      input.SetCompany,
+		AttendeeCompany: nextCompany,
+		SetTitle:        input.SetTitle,
+		AttendeeTitle:   nextTitle,
+	})
+}
+
+func (s *TicketingService) PrintDeskBadge(ctx context.Context, claims *auth.Claims, input PrintDeskBadgeInput) (domain.DeskBadge, error) {
+	if input.TicketID == uuid.Nil {
+		return domain.DeskBadge{}, domain.ErrInvalidInput
+	}
+
+	existing, err := s.repo.GetTicketByID(ctx, input.TicketID)
+	if err != nil {
+		return domain.DeskBadge{}, err
+	}
+	if !canOperateEventDesk(claims, existing.EventID) {
+		return domain.DeskBadge{}, domain.ErrForbidden
+	}
+
+	badge, markedNow, err := s.repo.GetOrPrintDeskBadge(ctx, input.TicketID, input.MarkCheckedIn)
+	if err != nil {
+		return domain.DeskBadge{}, err
+	}
+
+	// Keep Redis check-in marker consistent so subsequent kiosk scans detect duplicate entry.
+	if (markedNow || badge.Reprint) && badge.QRToken != nil && *badge.QRToken != "" {
+		if markErr := s.checkinStore.MarkCheckedIn(ctx, *badge.QRToken, checkinDoneTTL); markErr != nil {
+			s.logger.Warn("failed to set redis checkin marker after desk badge print", "ticket_id", badge.TicketID, "error", markErr)
+		}
+	}
+
+	if markedNow {
+		s.metrics.RecordCheckinScan(metrics.CheckinResultSuccess)
+		if pubErr := s.publisher.Publish(ctx, RoutingKeyCheckinRecorded, map[string]any{
+			"event_type":       RoutingKeyCheckinRecorded,
+			"ticket_id":        badge.TicketID,
+			"event_id":         badge.EventID,
+			"attendee_name":    badge.AttendeeName,
+			"attendee_email":   badge.AttendeeEmail,
+			"attendee_company": badge.AttendeeCompany,
+			"attendee_title":   badge.AttendeeTitle,
+			"ticket_type_name": badge.TicketTypeName,
+			"section":          badge.Section,
+			"perks":            badge.Perks,
+			"badge_label":      badge.BadgeLabel,
+			"checked_in_at":    badge.CheckedInAt,
+		}); pubErr != nil {
+			s.logger.Error("failed to publish checkin.recorded event from desk", "ticket_id", badge.TicketID, "error", pubErr)
+		}
+	}
+
+	return badge, nil
+}
+
 func (s *TicketingService) generateQRToken(ticketID, eventID uuid.UUID) (string, error) {
 	nonce := make([]byte, 16)
 	if _, err := rand.Read(nonce); err != nil {
@@ -477,6 +665,16 @@ func canManageTicket(ticket domain.Ticket, claims *auth.Claims) bool {
 		return claims.EventID == nil || *claims.EventID == ticket.EventID
 	}
 	return ticket.UserID == claims.UserID
+}
+
+func canOperateEventDesk(claims *auth.Claims, eventID uuid.UUID) bool {
+	if claims.Role == domain.RoleSuperAdmin {
+		return true
+	}
+	if claims.Role == domain.RoleOrganizer || claims.Role == domain.RoleKiosk {
+		return claims.EventID == nil || *claims.EventID == eventID
+	}
+	return false
 }
 
 func normalizeOptionalString(raw *string, maxLen int) (*string, error) {

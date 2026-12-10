@@ -81,6 +81,8 @@ export interface PurchaseTicketPayload {
   ticket_type_id: string
   attendee_name: string
   attendee_email: string
+  attendee_company?: string | null
+  attendee_title?: string | null
   idempotency_key: string
 }
 

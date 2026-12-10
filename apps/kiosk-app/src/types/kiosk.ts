@@ -51,6 +51,8 @@ export interface CheckinBadge {
   event_id: string
   attendee_name: string
   attendee_email: string
+  attendee_company: string | null
+  attendee_title: string | null
   ticket_type_name: string
   section: string | null
   perks: string[]

@@ -417,6 +417,20 @@ onBeforeUnmount(() => {
             <p class="mt-1 text-3xl font-bold tracking-tight text-white">
               {{ scanResult.badge.attendee_name }}
             </p>
+            <p
+              v-if="scanResult.badge.attendee_company || scanResult.badge.attendee_title"
+              class="mt-1 text-base font-medium text-emerald-50"
+            >
+              <template v-if="scanResult.badge.attendee_title">
+                {{ scanResult.badge.attendee_title }}
+              </template>
+              <template v-if="scanResult.badge.attendee_title && scanResult.badge.attendee_company">
+                ·
+              </template>
+              <template v-if="scanResult.badge.attendee_company">
+                {{ scanResult.badge.attendee_company }}
+              </template>
+            </p>
             <p class="mt-2 text-sm text-emerald-100">
               {{ scanResult.badge.ticket_type_name }}
               <template v-if="scanResult.badge.section">
@@ -472,6 +486,20 @@ onBeforeUnmount(() => {
                 <h3 class="text-3xl font-bold tracking-tight text-slate-900">
                   {{ scanResult.badge.attendee_name }}
                 </h3>
+                <p
+                  v-if="scanResult.badge.attendee_company || scanResult.badge.attendee_title"
+                  class="mt-0.5 text-sm font-medium text-slate-700"
+                >
+                  <template v-if="scanResult.badge.attendee_title">
+                    {{ scanResult.badge.attendee_title }}
+                  </template>
+                  <template v-if="scanResult.badge.attendee_title && scanResult.badge.attendee_company">
+                    ·
+                  </template>
+                  <template v-if="scanResult.badge.attendee_company">
+                    {{ scanResult.badge.attendee_company }}
+                  </template>
+                </p>
               </div>
             </div>
 

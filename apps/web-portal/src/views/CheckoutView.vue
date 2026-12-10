@@ -28,7 +28,11 @@ const errorMessage = ref<string | null>(null)
 const step = ref<Step>('attendee')
 const attendeeName = ref(auth.user?.name ?? '')
 const attendeeEmail = ref(auth.user?.email ?? '')
+const attendeeCompany = ref('')
+const attendeeTitle = ref('')
 const idempotencyKey = ref(crypto.randomUUID())
+
+const collectCompanyInfo = computed(() => event.value?.settings?.collect_company_info === true)
 
 const pendingTicket = ref<Ticket | null>(null)
 const issuedTicket = ref<Ticket | null>(null)
@@ -121,6 +125,8 @@ async function handleReserveOrPurchase(): Promise<void> {
       ticket_type_id: ticketType.value.id,
       attendee_name: attendeeName.value.trim(),
       attendee_email: attendeeEmail.value.trim(),
+      attendee_company: collectCompanyInfo.value ? attendeeCompany.value.trim() || null : null,
+      attendee_title: collectCompanyInfo.value ? attendeeTitle.value.trim() || null : null,
       idempotency_key: idempotencyKey.value,
     })
 
@@ -275,6 +281,39 @@ onMounted(loadCheckoutData)
           />
         </div>
 
+        <div v-if="collectCompanyInfo" class="grid gap-3 sm:grid-cols-2">
+          <div>
+            <label for="attendee-company" class="block text-sm font-medium text-slate-700">
+              Company / Organization (optional)
+            </label>
+            <input
+              id="attendee-company"
+              v-model="attendeeCompany"
+              name="attendee_company"
+              type="text"
+              autocomplete="organization"
+              maxlength="150"
+              placeholder="Acme Robotics"
+              class="mt-1 block w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-slate-900 focus:outline-none"
+            />
+          </div>
+          <div>
+            <label for="attendee-title" class="block text-sm font-medium text-slate-700">
+              Job Title (optional)
+            </label>
+            <input
+              id="attendee-title"
+              v-model="attendeeTitle"
+              name="attendee_title"
+              type="text"
+              autocomplete="organization-title"
+              maxlength="120"
+              placeholder="Product Manager"
+              class="mt-1 block w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-slate-900 focus:outline-none"
+            />
+          </div>
+        </div>
+
         <button
           type="submit"
           :disabled="submitting || purchaseUnavailableReason !== null"
@@ -322,6 +361,39 @@ onMounted(loadCheckoutData)
             class="mt-1 block w-full rounded-md border border-slate-300 bg-white px-3 py-2 font-mono text-sm tracking-widest text-slate-900 focus:border-slate-900 focus:outline-none"
             placeholder="4242"
           />
+        </div>
+
+        <div v-if="collectCompanyInfo" class="grid gap-3 sm:grid-cols-2">
+          <div>
+            <label for="attendee-company" class="block text-sm font-medium text-slate-700">
+              Company / Organization (optional)
+            </label>
+            <input
+              id="attendee-company"
+              v-model="attendeeCompany"
+              name="attendee_company"
+              type="text"
+              autocomplete="organization"
+              maxlength="150"
+              placeholder="Acme Robotics"
+              class="mt-1 block w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-slate-900 focus:outline-none"
+            />
+          </div>
+          <div>
+            <label for="attendee-title" class="block text-sm font-medium text-slate-700">
+              Job Title (optional)
+            </label>
+            <input
+              id="attendee-title"
+              v-model="attendeeTitle"
+              name="attendee_title"
+              type="text"
+              autocomplete="organization-title"
+              maxlength="120"
+              placeholder="Product Manager"
+              class="mt-1 block w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-slate-900 focus:outline-none"
+            />
+          </div>
         </div>
 
         <button

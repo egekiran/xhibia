@@ -135,6 +135,8 @@ export interface Ticket {
   idempotency_key: string
   attendee_name: string
   attendee_email: string
+  attendee_company?: string | null
+  attendee_title?: string | null
   payment_id: string | null
   status: TicketStatus
   qr_token: string | null

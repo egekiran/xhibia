@@ -62,35 +62,72 @@ type EventCapacity struct {
 }
 
 type Ticket struct {
-	ID             uuid.UUID    `json:"id"`
-	EventID        uuid.UUID    `json:"event_id"`
-	TicketTypeID   uuid.UUID    `json:"ticket_type_id"`
-	TicketTypeName string       `json:"ticket_type_name,omitempty"`
-	Section        *string      `json:"section"`
-	Perks          []string     `json:"perks"`
-	BadgeLabel     *string      `json:"badge_label"`
-	UserID         uuid.UUID    `json:"user_id"`
-	IdempotencyKey string       `json:"idempotency_key"`
-	AttendeeName   string       `json:"attendee_name"`
-	AttendeeEmail  string       `json:"attendee_email"`
-	PaymentID      *uuid.UUID   `json:"payment_id"`
-	Status         TicketStatus `json:"status"`
-	QRToken        *string      `json:"qr_token"`
-	CheckedInAt    *time.Time   `json:"checked_in_at"`
-	CreatedAt      time.Time    `json:"created_at"`
-	UpdatedAt      time.Time    `json:"updated_at"`
+	ID              uuid.UUID    `json:"id"`
+	EventID         uuid.UUID    `json:"event_id"`
+	TicketTypeID    uuid.UUID    `json:"ticket_type_id"`
+	TicketTypeName  string       `json:"ticket_type_name,omitempty"`
+	Section         *string      `json:"section"`
+	Perks           []string     `json:"perks"`
+	BadgeLabel      *string      `json:"badge_label"`
+	UserID          uuid.UUID    `json:"user_id"`
+	IdempotencyKey  string       `json:"idempotency_key"`
+	AttendeeName    string       `json:"attendee_name"`
+	AttendeeEmail   string       `json:"attendee_email"`
+	AttendeeCompany *string      `json:"attendee_company"`
+	AttendeeTitle   *string      `json:"attendee_title"`
+	PaymentID       *uuid.UUID   `json:"payment_id"`
+	Status          TicketStatus `json:"status"`
+	QRToken         *string      `json:"qr_token"`
+	CheckedInAt     *time.Time   `json:"checked_in_at"`
+	CreatedAt       time.Time    `json:"created_at"`
+	UpdatedAt       time.Time    `json:"updated_at"`
 }
 
 type CheckinBadge struct {
-	TicketID       uuid.UUID `json:"ticket_id"`
-	EventID        uuid.UUID `json:"event_id"`
-	AttendeeName   string    `json:"attendee_name"`
-	AttendeeEmail  string    `json:"attendee_email"`
-	TicketTypeName string    `json:"ticket_type_name"`
-	Section        *string   `json:"section"`
-	Perks          []string  `json:"perks"`
-	BadgeLabel     *string   `json:"badge_label"`
-	CheckedInAt    time.Time `json:"checked_in_at"`
+	TicketID        uuid.UUID `json:"ticket_id"`
+	EventID         uuid.UUID `json:"event_id"`
+	AttendeeName    string    `json:"attendee_name"`
+	AttendeeEmail   string    `json:"attendee_email"`
+	AttendeeCompany *string   `json:"attendee_company"`
+	AttendeeTitle   *string   `json:"attendee_title"`
+	TicketTypeName  string    `json:"ticket_type_name"`
+	Section         *string   `json:"section"`
+	Perks           []string  `json:"perks"`
+	BadgeLabel      *string   `json:"badge_label"`
+	CheckedInAt     time.Time `json:"checked_in_at"`
+}
+
+type DeskAttendee struct {
+	TicketID        uuid.UUID    `json:"ticket_id"`
+	EventID         uuid.UUID    `json:"event_id"`
+	TicketTypeID    uuid.UUID    `json:"ticket_type_id"`
+	AttendeeName    string       `json:"attendee_name"`
+	AttendeeEmail   string       `json:"attendee_email"`
+	AttendeeCompany *string      `json:"attendee_company"`
+	AttendeeTitle   *string      `json:"attendee_title"`
+	Status          TicketStatus `json:"status"`
+	CheckedInAt     *time.Time   `json:"checked_in_at"`
+	QRToken         *string      `json:"qr_token"`
+	TicketTypeName  string       `json:"ticket_type_name"`
+	BadgeLabel      *string      `json:"badge_label"`
+	Section         *string      `json:"section"`
+	CreatedAt       time.Time    `json:"created_at"`
+}
+
+type DeskBadge struct {
+	TicketID        uuid.UUID  `json:"ticket_id"`
+	EventID         uuid.UUID  `json:"event_id"`
+	AttendeeName    string     `json:"attendee_name"`
+	AttendeeEmail   string     `json:"attendee_email"`
+	AttendeeCompany *string    `json:"attendee_company"`
+	AttendeeTitle   *string    `json:"attendee_title"`
+	TicketTypeName  string     `json:"ticket_type_name"`
+	BadgeLabel      *string    `json:"badge_label"`
+	Section         *string    `json:"section"`
+	Perks           []string   `json:"perks"`
+	QRToken         *string    `json:"qr_token"`
+	CheckedInAt     *time.Time `json:"checked_in_at"`
+	Reprint         bool       `json:"reprint"`
 }
 
 type TicketIssuedEvent struct {

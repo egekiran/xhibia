@@ -228,4 +228,34 @@ func TestPostgresQuotaLockingAndRedisCheckInIntegration(t *testing.T) {
 	}); !errors.Is(err, domain.ErrEventCapacityReached) {
 		t.Fatalf("expected ErrEventCapacityReached, got %v", err)
 	}
+
+	// Verify Desk attendee search, profile edit, and badge print/reprint against real PostgreSQL.
+	updatedCompany := "Acme Postgres"
+	updatedTitle := "Architect"
+	attendees, err := repo.ListDeskAttendees(ctx, repository.ListDeskAttendeesParams{
+		EventID: capEventID,
+		Query:   "user 1",
+		Limit:   50,
+	})
+	if err != nil || len(attendees) != 1 {
+		t.Fatalf("expected 1 desk attendee from postgres, got len=%d err=%v", len(attendees), err)
+	}
+	edited, err := repo.UpdateDeskAttendee(ctx, repository.UpdateDeskAttendeeParams{
+		TicketID:        attendees[0].TicketID,
+		SetCompany:      true,
+		AttendeeCompany: &updatedCompany,
+		SetTitle:        true,
+		AttendeeTitle:   &updatedTitle,
+	})
+	if err != nil || edited.AttendeeCompany == nil || *edited.AttendeeCompany != updatedCompany {
+		t.Fatalf("UpdateDeskAttendee failed: %+v (%v)", edited, err)
+	}
+	badge1, marked1, err := repo.GetOrPrintDeskBadge(ctx, attendees[0].TicketID, true)
+	if err != nil || !marked1 || badge1.Reprint || badge1.CheckedInAt == nil {
+		t.Fatalf("expected first desk print to mark checked_in (reprint=false), got badge=%+v marked=%v err=%v", badge1, marked1, err)
+	}
+	badge2, marked2, err := repo.GetOrPrintDeskBadge(ctx, attendees[0].TicketID, true)
+	if err != nil || marked2 || !badge2.Reprint {
+		t.Fatalf("expected second desk print to return reprint=true, got badge=%+v marked=%v err=%v", badge2, marked2, err)
+	}
 }

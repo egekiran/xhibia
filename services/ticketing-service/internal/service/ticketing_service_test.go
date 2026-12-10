@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -173,21 +174,23 @@ func (m *memoryTicketStore) ReserveAndCreateTicket(_ context.Context, params rep
 	perks := make([]string, len(tt.Perks))
 	copy(perks, tt.Perks)
 	ticket := domain.Ticket{
-		ID:             ticketID,
-		EventID:        params.EventID,
-		TicketTypeID:   tt.ID,
-		TicketTypeName: tt.Name,
-		Section:        tt.Section,
-		Perks:          perks,
-		BadgeLabel:     tt.BadgeLabel,
-		UserID:         params.UserID,
-		IdempotencyKey: params.IdempotencyKey,
-		AttendeeName:   params.AttendeeName,
-		AttendeeEmail:  params.AttendeeEmail,
-		Status:         status,
-		QRToken:        qrToken,
-		CreatedAt:      now,
-		UpdatedAt:      now,
+		ID:              ticketID,
+		EventID:         params.EventID,
+		TicketTypeID:    tt.ID,
+		TicketTypeName:  tt.Name,
+		Section:         tt.Section,
+		Perks:           perks,
+		BadgeLabel:      tt.BadgeLabel,
+		UserID:          params.UserID,
+		IdempotencyKey:  params.IdempotencyKey,
+		AttendeeName:    params.AttendeeName,
+		AttendeeEmail:   params.AttendeeEmail,
+		AttendeeCompany: params.AttendeeCompany,
+		AttendeeTitle:   params.AttendeeTitle,
+		Status:          status,
+		QRToken:         qrToken,
+		CreatedAt:       now,
+		UpdatedAt:       now,
 	}
 	m.tickets[ticket.ID] = ticket
 	m.byIdem[params.IdempotencyKey] = ticket.ID
@@ -299,16 +302,123 @@ func (m *memoryTicketStore) CheckInByQRToken(_ context.Context, qrToken string, 
 	t.CheckedInAt = &now
 	m.tickets[id] = t
 	return domain.CheckinBadge{
-		TicketID:       t.ID,
-		EventID:        t.EventID,
-		AttendeeName:   t.AttendeeName,
-		AttendeeEmail:  t.AttendeeEmail,
-		TicketTypeName: t.TicketTypeName,
-		Section:        t.Section,
-		Perks:          t.Perks,
-		BadgeLabel:     t.BadgeLabel,
-		CheckedInAt:    now,
+		TicketID:        t.ID,
+		EventID:         t.EventID,
+		AttendeeName:    t.AttendeeName,
+		AttendeeEmail:   t.AttendeeEmail,
+		AttendeeCompany: t.AttendeeCompany,
+		AttendeeTitle:   t.AttendeeTitle,
+		TicketTypeName:  t.TicketTypeName,
+		Section:         t.Section,
+		Perks:           t.Perks,
+		BadgeLabel:      t.BadgeLabel,
+		CheckedInAt:     now,
 	}, nil
+}
+
+func (m *memoryTicketStore) ListDeskAttendees(_ context.Context, params repository.ListDeskAttendeesParams) ([]domain.DeskAttendee, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	q := strings.ToLower(strings.TrimSpace(params.Query))
+	out := make([]domain.DeskAttendee, 0)
+	for _, t := range m.tickets {
+		if t.EventID != params.EventID {
+			continue
+		}
+		if params.Status != nil && t.Status != *params.Status {
+			continue
+		}
+		if q != "" {
+			company := ""
+			if t.AttendeeCompany != nil {
+				company = *t.AttendeeCompany
+			}
+			if !strings.Contains(strings.ToLower(t.AttendeeName), q) &&
+				!strings.Contains(strings.ToLower(t.AttendeeEmail), q) &&
+				!strings.Contains(strings.ToLower(company), q) {
+				continue
+			}
+		}
+		out = append(out, domain.DeskAttendee{
+			TicketID:        t.ID,
+			EventID:         t.EventID,
+			TicketTypeID:    t.TicketTypeID,
+			AttendeeName:    t.AttendeeName,
+			AttendeeEmail:   t.AttendeeEmail,
+			AttendeeCompany: t.AttendeeCompany,
+			AttendeeTitle:   t.AttendeeTitle,
+			Status:          t.Status,
+			CheckedInAt:     t.CheckedInAt,
+			QRToken:         t.QRToken,
+			TicketTypeName:  t.TicketTypeName,
+			BadgeLabel:      t.BadgeLabel,
+			Section:         t.Section,
+			CreatedAt:       t.CreatedAt,
+		})
+		if params.Limit > 0 && len(out) >= params.Limit {
+			break
+		}
+	}
+	return out, nil
+}
+
+func (m *memoryTicketStore) UpdateDeskAttendee(_ context.Context, params repository.UpdateDeskAttendeeParams) (domain.Ticket, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	t, ok := m.tickets[params.TicketID]
+	if !ok {
+		return domain.Ticket{}, domain.ErrNotFound
+	}
+	if t.Status == domain.TicketStatusCancelled {
+		return domain.Ticket{}, domain.ErrInvalidState
+	}
+	if params.AttendeeName != nil {
+		t.AttendeeName = *params.AttendeeName
+	}
+	if params.SetCompany {
+		t.AttendeeCompany = params.AttendeeCompany
+	}
+	if params.SetTitle {
+		t.AttendeeTitle = params.AttendeeTitle
+	}
+	m.tickets[t.ID] = t
+	return t, nil
+}
+
+func (m *memoryTicketStore) GetOrPrintDeskBadge(_ context.Context, ticketID uuid.UUID, markCheckedIn bool) (domain.DeskBadge, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	t, ok := m.tickets[ticketID]
+	if !ok {
+		return domain.DeskBadge{}, false, domain.ErrNotFound
+	}
+	if t.Status != domain.TicketStatusIssued && t.Status != domain.TicketStatusCheckedIn {
+		return domain.DeskBadge{}, false, domain.ErrInvalidState
+	}
+	reprint := t.Status == domain.TicketStatusCheckedIn
+	markedNow := false
+	if t.Status == domain.TicketStatusIssued && markCheckedIn {
+		now := time.Now().UTC()
+		t.Status = domain.TicketStatusCheckedIn
+		t.CheckedInAt = &now
+		m.tickets[t.ID] = t
+		markedNow = true
+	}
+	return domain.DeskBadge{
+		TicketID:        t.ID,
+		EventID:         t.EventID,
+		AttendeeName:    t.AttendeeName,
+		AttendeeEmail:   t.AttendeeEmail,
+		AttendeeCompany: t.AttendeeCompany,
+		AttendeeTitle:   t.AttendeeTitle,
+		TicketTypeName:  t.TicketTypeName,
+		BadgeLabel:      t.BadgeLabel,
+		Section:         t.Section,
+		Perks:           t.Perks,
+		QRToken:         t.QRToken,
+		CheckedInAt:     t.CheckedInAt,
+		Reprint:         reprint,
+	}, markedNow, nil
 }
 
 type memoryCheckinStore struct {
@@ -1060,5 +1170,121 @@ func TestSalesWindowsPerUserLimitAndEventCapacity(t *testing.T) {
 		IdempotencyKey: "cap-seat-3-after-clear",
 	}); err != nil {
 		t.Fatalf("expected purchase after clearing capacity to succeed, got %v", err)
+	}
+}
+
+func TestDeskSearchAttendeeEditBadgeReprintAndRedisConsistency(t *testing.T) {
+	ctx := context.Background()
+	store := newMemoryTicketStore()
+	checkin := newMemoryCheckinStore()
+	pub := &spyPublisher{}
+	svc := service.NewTicketingService(store, newStubPaymentGateway(), pub, checkin, "test-secret", nil)
+
+	eventID := uuid.New()
+	otherEventID := uuid.New()
+	admin := &auth.Claims{UserID: uuid.New(), Email: "admin@xhibia.test", Role: domain.RoleSuperAdmin}
+	kiosk := &auth.Claims{UserID: uuid.New(), Email: "desk@xhibia.test", Role: domain.RoleKiosk, EventID: &eventID}
+	otherKiosk := &auth.Claims{UserID: uuid.New(), Email: "other@xhibia.test", Role: domain.RoleKiosk, EventID: &otherEventID}
+	buyer := &auth.Claims{UserID: uuid.New(), Email: "buyer@xhibia.test", Role: domain.RoleVisitor}
+
+	tt, err := svc.CreateTicketType(ctx, admin, service.CreateTicketTypeInput{
+		EventID:    eventID,
+		Name:       "Exhibitor VIP",
+		PriceMinor: 0,
+		Currency:   "TRY",
+		Quota:      10,
+		Section:    strPtr("VIP Hall"),
+		BadgeLabel: strPtr("VIP"),
+		Perks:      []string{"Lounge"},
+	})
+	if err != nil {
+		t.Fatalf("CreateTicketType failed: %v", err)
+	}
+
+	ticket, err := svc.PurchaseTicket(ctx, buyer, service.PurchaseTicketInput{
+		EventID:         eventID,
+		TicketTypeID:    tt.ID,
+		AttendeeName:    "Deniz Kaya",
+		AttendeeEmail:   "deniz@acme.io",
+		AttendeeCompany: strPtr("  Acme Robotics  "),
+		AttendeeTitle:   strPtr("  CTO  "),
+		IdempotencyKey:  "desk-test-1",
+	})
+	if err != nil {
+		t.Fatalf("PurchaseTicket failed: %v", err)
+	}
+	if ticket.AttendeeCompany == nil || *ticket.AttendeeCompany != "Acme Robotics" ||
+		ticket.AttendeeTitle == nil || *ticket.AttendeeTitle != "CTO" {
+		t.Fatalf("expected trimmed company/title on ticket, got %+v", ticket)
+	}
+
+	// Cross-event kiosk is forbidden.
+	if _, err := svc.ListDeskAttendees(ctx, otherKiosk, service.ListDeskAttendeesInput{EventID: eventID}); !errors.Is(err, domain.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden for other event kiosk, got %v", err)
+	}
+
+	// Search by company (case-insensitive) + status=valid alias.
+	found, err := svc.ListDeskAttendees(ctx, kiosk, service.ListDeskAttendeesInput{
+		EventID: eventID,
+		Query:   "robotics",
+		Status:  "valid",
+		Limit:   50,
+	})
+	if err != nil {
+		t.Fatalf("ListDeskAttendees failed: %v", err)
+	}
+	if len(found) != 1 || found[0].TicketID != ticket.ID || found[0].BadgeLabel == nil || *found[0].BadgeLabel != "VIP" {
+		t.Fatalf("unexpected desk search result: %+v", found)
+	}
+
+	// Update attendee name/company/title via desk endpoint.
+	updated, err := svc.UpdateDeskAttendee(ctx, kiosk, service.UpdateDeskAttendeeInput{
+		TicketID:        ticket.ID,
+		SetName:         true,
+		AttendeeName:    "Deniz Kaya-Demir",
+		SetCompany:      true,
+		AttendeeCompany: strPtr("Xhibia Labs"),
+		SetTitle:        true,
+		AttendeeTitle:   strPtr("VP Engineering"),
+	})
+	if err != nil {
+		t.Fatalf("UpdateDeskAttendee failed: %v", err)
+	}
+	if updated.AttendeeName != "Deniz Kaya-Demir" ||
+		updated.AttendeeCompany == nil || *updated.AttendeeCompany != "Xhibia Labs" ||
+		updated.AttendeeTitle == nil || *updated.AttendeeTitle != "VP Engineering" {
+		t.Fatalf("unexpected updated attendee: %+v", updated)
+	}
+
+	// Print badge with mark_checked_in=true -> reprint=false, marks checked_in & updates Redis.
+	badge1, err := svc.PrintDeskBadge(ctx, kiosk, service.PrintDeskBadgeInput{
+		TicketID:      ticket.ID,
+		MarkCheckedIn: true,
+	})
+	if err != nil {
+		t.Fatalf("first PrintDeskBadge failed: %v", err)
+	}
+	if badge1.Reprint || badge1.CheckedInAt == nil || badge1.AttendeeCompany == nil || *badge1.AttendeeCompany != "Xhibia Labs" {
+		t.Fatalf("unexpected first desk badge: %+v", badge1)
+	}
+
+	// Subsequent kiosk QR scan must detect duplicate entry via Redis / DB (409 ErrAlreadyCheckedIn).
+	if _, err := svc.ScanCheckIn(ctx, kiosk, service.CheckinScanInput{
+		QRToken: *ticket.QRToken,
+		EventID: eventID,
+	}); !errors.Is(err, domain.ErrAlreadyCheckedIn) {
+		t.Fatalf("expected ErrAlreadyCheckedIn on kiosk scan after desk check-in, got %v", err)
+	}
+
+	// Reprinting via desk succeeds with reprint=true (never 409).
+	badge2, err := svc.PrintDeskBadge(ctx, kiosk, service.PrintDeskBadgeInput{
+		TicketID:      ticket.ID,
+		MarkCheckedIn: true,
+	})
+	if err != nil {
+		t.Fatalf("reprint PrintDeskBadge failed: %v", err)
+	}
+	if !badge2.Reprint || badge2.CheckedInAt == nil {
+		t.Fatalf("expected reprint=true on second desk badge print, got %+v", badge2)
 	}
 }

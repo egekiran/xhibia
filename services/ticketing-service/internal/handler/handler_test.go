@@ -184,19 +184,21 @@ func (r *simpleRepo) ReserveAndCreateTicket(_ context.Context, params repository
 		return repository.ReserveTicketResult{}, err
 	}
 	t := domain.Ticket{
-		ID:             id,
-		EventID:        params.EventID,
-		TicketTypeID:   tt.ID,
-		TicketTypeName: tt.Name,
-		Section:        tt.Section,
-		Perks:          tt.Perks,
-		BadgeLabel:     tt.BadgeLabel,
-		UserID:         params.UserID,
-		IdempotencyKey: params.IdempotencyKey,
-		AttendeeName:   params.AttendeeName,
-		AttendeeEmail:  params.AttendeeEmail,
-		Status:         domain.TicketStatusIssued,
-		QRToken:        &tok,
+		ID:              id,
+		EventID:         params.EventID,
+		TicketTypeID:    tt.ID,
+		TicketTypeName:  tt.Name,
+		Section:         tt.Section,
+		Perks:           tt.Perks,
+		BadgeLabel:      tt.BadgeLabel,
+		UserID:          params.UserID,
+		IdempotencyKey:  params.IdempotencyKey,
+		AttendeeName:    params.AttendeeName,
+		AttendeeEmail:   params.AttendeeEmail,
+		AttendeeCompany: params.AttendeeCompany,
+		AttendeeTitle:   params.AttendeeTitle,
+		Status:          domain.TicketStatusIssued,
+		QRToken:         &tok,
 	}
 	r.tickets[id] = t
 	r.byQR[tok] = id
@@ -244,16 +246,117 @@ func (r *simpleRepo) CheckInByQRToken(_ context.Context, qr string, eventID uuid
 	t.CheckedInAt = &now
 	r.tickets[id] = t
 	return domain.CheckinBadge{
-		TicketID:       t.ID,
-		EventID:        t.EventID,
-		AttendeeName:   t.AttendeeName,
-		AttendeeEmail:  t.AttendeeEmail,
-		TicketTypeName: t.TicketTypeName,
-		Section:        t.Section,
-		Perks:          t.Perks,
-		BadgeLabel:     t.BadgeLabel,
-		CheckedInAt:    now,
+		TicketID:        t.ID,
+		EventID:         t.EventID,
+		AttendeeName:    t.AttendeeName,
+		AttendeeEmail:   t.AttendeeEmail,
+		AttendeeCompany: t.AttendeeCompany,
+		AttendeeTitle:   t.AttendeeTitle,
+		TicketTypeName:  t.TicketTypeName,
+		Section:         t.Section,
+		Perks:           t.Perks,
+		BadgeLabel:      t.BadgeLabel,
+		CheckedInAt:     now,
 	}, nil
+}
+func (r *simpleRepo) ListDeskAttendees(_ context.Context, params repository.ListDeskAttendeesParams) ([]domain.DeskAttendee, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	q := strings.ToLower(strings.TrimSpace(params.Query))
+	out := make([]domain.DeskAttendee, 0)
+	for _, t := range r.tickets {
+		if t.EventID != params.EventID {
+			continue
+		}
+		if params.Status != nil && t.Status != *params.Status {
+			continue
+		}
+		if q != "" {
+			company := ""
+			if t.AttendeeCompany != nil {
+				company = *t.AttendeeCompany
+			}
+			if !strings.Contains(strings.ToLower(t.AttendeeName), q) &&
+				!strings.Contains(strings.ToLower(t.AttendeeEmail), q) &&
+				!strings.Contains(strings.ToLower(company), q) {
+				continue
+			}
+		}
+		out = append(out, domain.DeskAttendee{
+			TicketID:        t.ID,
+			EventID:         t.EventID,
+			TicketTypeID:    t.TicketTypeID,
+			AttendeeName:    t.AttendeeName,
+			AttendeeEmail:   t.AttendeeEmail,
+			AttendeeCompany: t.AttendeeCompany,
+			AttendeeTitle:   t.AttendeeTitle,
+			Status:          t.Status,
+			CheckedInAt:     t.CheckedInAt,
+			QRToken:         t.QRToken,
+			TicketTypeName:  t.TicketTypeName,
+			BadgeLabel:      t.BadgeLabel,
+			Section:         t.Section,
+			CreatedAt:       t.CreatedAt,
+		})
+	}
+	return out, nil
+}
+func (r *simpleRepo) UpdateDeskAttendee(_ context.Context, params repository.UpdateDeskAttendeeParams) (domain.Ticket, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	t, ok := r.tickets[params.TicketID]
+	if !ok {
+		return domain.Ticket{}, domain.ErrNotFound
+	}
+	if t.Status == domain.TicketStatusCancelled {
+		return domain.Ticket{}, domain.ErrInvalidState
+	}
+	if params.AttendeeName != nil {
+		t.AttendeeName = *params.AttendeeName
+	}
+	if params.SetCompany {
+		t.AttendeeCompany = params.AttendeeCompany
+	}
+	if params.SetTitle {
+		t.AttendeeTitle = params.AttendeeTitle
+	}
+	r.tickets[t.ID] = t
+	return t, nil
+}
+func (r *simpleRepo) GetOrPrintDeskBadge(_ context.Context, ticketID uuid.UUID, markCheckedIn bool) (domain.DeskBadge, bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	t, ok := r.tickets[ticketID]
+	if !ok {
+		return domain.DeskBadge{}, false, domain.ErrNotFound
+	}
+	if t.Status != domain.TicketStatusIssued && t.Status != domain.TicketStatusCheckedIn {
+		return domain.DeskBadge{}, false, domain.ErrInvalidState
+	}
+	reprint := t.Status == domain.TicketStatusCheckedIn
+	markedNow := false
+	if t.Status == domain.TicketStatusIssued && markCheckedIn {
+		now := time.Now().UTC()
+		t.Status = domain.TicketStatusCheckedIn
+		t.CheckedInAt = &now
+		r.tickets[t.ID] = t
+		markedNow = true
+	}
+	return domain.DeskBadge{
+		TicketID:        t.ID,
+		EventID:         t.EventID,
+		AttendeeName:    t.AttendeeName,
+		AttendeeEmail:   t.AttendeeEmail,
+		AttendeeCompany: t.AttendeeCompany,
+		AttendeeTitle:   t.AttendeeTitle,
+		TicketTypeName:  t.TicketTypeName,
+		BadgeLabel:      t.BadgeLabel,
+		Section:         t.Section,
+		Perks:           t.Perks,
+		QRToken:         t.QRToken,
+		CheckedInAt:     t.CheckedInAt,
+		Reprint:         reprint,
+	}, markedNow, nil
 }
 
 func generateTestRSA(t *testing.T) (*rsa.PrivateKey, string) {
@@ -556,5 +659,55 @@ func TestHTTPHandlersHealthRBACAndKioskDoubleScan(t *testing.T) {
 	var futureErr map[string]string
 	if err := json.Unmarshal(rec.Body.Bytes(), &futureErr); err != nil || futureErr["error"] != "sales_not_started" {
 		t.Fatalf("expected error=sales_not_started, got %v (%v)", futureErr, err)
+	}
+
+	// 8. Desk API: RBAC (visitor -> 403), search, attendee update, and badge reprint.
+	reqDeskForbidden := httptest.NewRequest(http.MethodGet, "/api/v1/desk/events/"+eventID.String()+"/attendees", nil)
+	reqDeskForbidden.Header.Set("Authorization", "Bearer "+visitorToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, reqDeskForbidden)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for visitor accessing desk attendees, got %d", rec.Code)
+	}
+
+	reqDeskList := httptest.NewRequest(http.MethodGet, "/api/v1/desk/events/"+eventID.String()+"/attendees?q=jane&status=checked_in", nil)
+	reqDeskList.Header.Set("Authorization", "Bearer "+kioskToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, reqDeskList)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 listing desk attendees, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var deskListResp struct {
+		Data []domain.DeskAttendee `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &deskListResp); err != nil || len(deskListResp.Data) != 1 {
+		t.Fatalf("expected 1 desk attendee, got %+v (%v)", deskListResp.Data, err)
+	}
+
+	patchBody := mustMarshal(t, map[string]any{
+		"attendee_company": "Xhibia Corp",
+		"attendee_title":   "Director",
+	})
+	reqDeskPatch := httptest.NewRequest(http.MethodPatch, "/api/v1/desk/tickets/"+ticketResp.Data.ID.String()+"/attendee", bytes.NewReader(patchBody))
+	reqDeskPatch.Header.Set("Authorization", "Bearer "+kioskToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, reqDeskPatch)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 updating desk attendee, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	reqDeskBadge := httptest.NewRequest(http.MethodPost, "/api/v1/desk/tickets/"+ticketResp.Data.ID.String()+"/badge", bytes.NewReader([]byte(`{"mark_checked_in":true}`)))
+	reqDeskBadge.Header.Set("Authorization", "Bearer "+kioskToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, reqDeskBadge)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 reprinting desk badge, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var deskBadgeResp struct {
+		Data domain.DeskBadge `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &deskBadgeResp); err != nil || !deskBadgeResp.Data.Reprint ||
+		deskBadgeResp.Data.AttendeeCompany == nil || *deskBadgeResp.Data.AttendeeCompany != "Xhibia Corp" {
+		t.Fatalf("expected reprint=true with updated company, got %+v (%v)", deskBadgeResp.Data, err)
 	}
 }

@@ -97,23 +97,45 @@ export async function generateVisitorBadgePdf(
   }
 
   // Attendee name (large bold)
-  const nameStartY = sectionText ? 66.5 : 61
+  const companyText = badge.attendee_company?.trim() || ''
+  const titleText = badge.attendee_title?.trim() || ''
+  const hasOrgMeta = Boolean(companyText || titleText)
+
+  const nameStartY = sectionText ? 65 : 60
   doc.setTextColor(15, 23, 42)
   doc.setFont('helvetica', 'bold')
-  doc.setFontSize(17)
+  doc.setFontSize(hasOrgMeta ? 16 : 17)
   const wrappedName = doc.splitTextToSize(badge.attendee_name, pageWidth - 18) as string[]
   const nameLines = wrappedName.slice(0, 2)
   doc.text(nameLines, pageWidth / 2, nameStartY, { align: 'center' })
 
+  let cursorY = nameStartY + nameLines.length * (hasOrgMeta ? 6 : 6.5) + 1
+
+  // Optional Company / Organization & Job Title directly under attendee name
+  if (companyText) {
+    doc.setTextColor(30, 41, 59)
+    doc.setFont('helvetica', 'bold')
+    doc.setFontSize(9.5)
+    doc.text(companyText.slice(0, 40), pageWidth / 2, cursorY, { align: 'center' })
+    cursorY += 4.5
+  }
+
+  if (titleText) {
+    doc.setTextColor(71, 85, 105)
+    doc.setFont('helvetica', 'normal')
+    doc.setFontSize(8.5)
+    doc.text(titleText.slice(0, 42), pageWidth / 2, cursorY, { align: 'center' })
+    cursorY += 4.2
+  }
+
   // Attendee email
-  const emailY = nameStartY + nameLines.length * 6.5 + 1.5
-  doc.setTextColor(71, 85, 105)
+  doc.setTextColor(100, 116, 139)
   doc.setFont('helvetica', 'normal')
-  doc.setFontSize(8.5)
-  doc.text(badge.attendee_email, pageWidth / 2, emailY, { align: 'center' })
+  doc.setFontSize(8)
+  doc.text(badge.attendee_email, pageWidth / 2, cursorY, { align: 'center' })
 
   // Divider line
-  const dividerY = Math.max(emailY + 4, sectionText ? 83 : 78)
+  const dividerY = Math.max(cursorY + 3.5, sectionText ? 82 : 77)
   doc.setDrawColor(226, 232, 240)
   doc.setLineWidth(0.35)
   doc.line(12, dividerY, pageWidth - 12, dividerY)
@@ -128,9 +150,10 @@ export async function generateVisitorBadgePdf(
     },
   })
 
-  const qrSize = sectionText ? 34 : 37
+  const availableForQr = 123 - (dividerY + 3)
+  const qrSize = Math.max(26, Math.min(37, availableForQr))
   const qrX = (pageWidth - qrSize) / 2
-  const qrY = dividerY + 3.5
+  const qrY = dividerY + 3
   doc.addImage(qrDataUrl, 'PNG', qrX, qrY, qrSize, qrSize)
 
   // Footer metadata
