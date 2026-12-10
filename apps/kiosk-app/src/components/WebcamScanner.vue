@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { Html5Qrcode } from 'html5-qrcode'
 import { AlertCircle, CameraOff } from 'lucide-vue-next'
 
@@ -7,6 +8,8 @@ const emit = defineEmits<{
   scanned: [qrToken: string]
   close: []
 }>()
+
+const { t } = useI18n()
 
 const containerId = 'kiosk-webcam-reader'
 const cameraError = ref<string | null>(null)
@@ -57,8 +60,8 @@ onMounted(async () => {
   } catch (error) {
     cameraError.value =
       error instanceof Error
-        ? `Camera unavailable: ${error.message}`
-        : 'Camera unavailable or permission denied. Use the keyboard wedge scanner or paste input.'
+        ? t('webcam.unavailableWithReason', { reason: error.message })
+        : t('webcam.unavailableGeneric')
   } finally {
     isStarting.value = false
   }
@@ -72,8 +75,8 @@ onBeforeUnmount(() => {
 <template>
   <div class="rounded-xl border border-slate-200 bg-slate-50 p-4">
     <div class="mb-3 flex items-center justify-between">
-      <p class="text-xs font-semibold uppercase tracking-wider text-slate-700">
-        Webcam QR Reader
+      <p class="text-xs font-semibold text-slate-700">
+        {{ t('webcam.title') }}
       </p>
       <button
         type="button"
@@ -81,7 +84,7 @@ onBeforeUnmount(() => {
         @click="emit('close')"
       >
         <CameraOff class="h-3.5 w-3.5" />
-        Close Camera
+        {{ t('webcam.closeCamera') }}
       </button>
     </div>
 
@@ -95,7 +98,7 @@ onBeforeUnmount(() => {
     </div>
 
     <p v-else-if="isStarting" class="py-6 text-center text-xs text-slate-500">
-      Initializing camera feed...
+      {{ t('webcam.initializing') }}
     </p>
 
     <div

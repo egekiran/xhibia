@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import { useI18n } from 'vue-i18n'
 import {
   AlertCircle,
   Calendar,
@@ -13,10 +14,13 @@ import {
   ShieldCheck,
 } from 'lucide-vue-next'
 import { extractApiError } from '@/api/client'
+import KioskLanguageBar from '@/components/KioskLanguageBar.vue'
+import { getKioskIntlLocale } from '@/i18n'
 import { useKioskStore } from '@/stores/kiosk'
 import type { EventItem } from '@/types/kiosk'
 
 const store = useKioskStore()
+const { t } = useI18n()
 
 const email = ref('')
 const password = ref('')
@@ -38,7 +42,7 @@ function formatDateRange(startsAt: string, endsAt: string): string {
   if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
     return startsAt
   }
-  const formatter = new Intl.DateTimeFormat('en-US', {
+  const formatter = new Intl.DateTimeFormat(getKioskIntlLocale(), {
     month: 'short',
     day: 'numeric',
     year: 'numeric',
@@ -71,7 +75,7 @@ async function handleLogout(): Promise<void> {
 <template>
   <div class="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
     <header class="border-b border-slate-200 bg-white">
-      <div class="mx-auto flex max-w-5xl items-center justify-between px-6 py-4">
+      <div class="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-4 px-6 py-4">
         <div class="flex items-center gap-3">
           <div
             class="flex h-10 w-10 items-center justify-center rounded-lg bg-slate-900 text-white"
@@ -80,29 +84,33 @@ async function handleLogout(): Promise<void> {
           </div>
           <div>
             <p class="text-base font-semibold tracking-tight text-slate-900">
-              Xhibia Check-in Kiosk
+              {{ t('app.title') }}
             </p>
             <p class="text-xs text-slate-500">
-              Self-Service Terminal Setup
+              {{ t('app.setupSubtitle') }}
             </p>
           </div>
         </div>
 
-        <div v-if="store.isAuthenticated && store.user" class="flex items-center gap-3">
-          <div class="text-right">
-            <p class="text-sm font-medium text-slate-900">{{ store.user.name }}</p>
-            <p class="text-xs uppercase tracking-wider text-slate-500">
-              {{ store.user.role }}
-            </p>
+        <div class="flex flex-wrap items-center gap-3">
+          <KioskLanguageBar compact />
+
+          <div v-if="store.isAuthenticated && store.user" class="flex items-center gap-3">
+            <div class="text-end">
+              <p class="text-sm font-medium text-slate-900">{{ store.user.name }}</p>
+              <p class="text-xs font-medium text-slate-500">
+                {{ t(`roles.${store.user.role}`) }}
+              </p>
+            </div>
+            <button
+              type="button"
+              class="inline-flex min-h-10 items-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+              @click="handleLogout"
+            >
+              <LogOut class="h-4 w-4" />
+              {{ t('setup.signOut') }}
+            </button>
           </div>
-          <button
-            type="button"
-            class="inline-flex min-h-11 items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
-            @click="handleLogout"
-          >
-            <LogOut class="h-4 w-4" />
-            Sign Out
-          </button>
         </div>
       </div>
     </header>
@@ -118,15 +126,13 @@ async function handleLogout(): Promise<void> {
             class="mb-3 inline-flex items-center gap-2 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-700"
           >
             <ShieldCheck class="h-3.5 w-3.5" />
-            Authorized Operator Only
+            {{ t('setup.authorizedOnly') }}
           </div>
           <h1 class="text-2xl font-semibold tracking-tight text-slate-900">
-            Unlock Kiosk Terminal
+            {{ t('setup.unlockTitle') }}
           </h1>
           <p class="mt-1.5 text-sm text-slate-600">
-            Sign in with a <span class="font-medium text-slate-900">kiosk</span>,
-            <span class="font-medium text-slate-900">organizer</span>, or
-            <span class="font-medium text-slate-900">super_admin</span> account.
+            {{ t('setup.unlockSubtitle') }}
           </p>
         </div>
 
@@ -145,7 +151,7 @@ async function handleLogout(): Promise<void> {
               for="kiosk-email"
               class="mb-1.5 block text-sm font-medium text-slate-700"
             >
-              Operator Email
+              {{ t('setup.operatorEmail') }}
             </label>
             <input
               id="kiosk-email"
@@ -155,7 +161,7 @@ async function handleLogout(): Promise<void> {
               autocomplete="username"
               spellcheck="false"
               required
-              placeholder="kiosk@xhibia.local"
+              :placeholder="t('setup.emailPlaceholder')"
               class="block min-h-12 w-full rounded-lg border border-slate-300 bg-white px-3.5 text-base text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/10"
             />
           </div>
@@ -165,7 +171,7 @@ async function handleLogout(): Promise<void> {
               for="kiosk-password"
               class="mb-1.5 block text-sm font-medium text-slate-700"
             >
-              Password
+              {{ t('setup.password') }}
             </label>
             <div class="relative">
               <input
@@ -175,14 +181,14 @@ async function handleLogout(): Promise<void> {
                 :type="showPassword ? 'text' : 'password'"
                 autocomplete="current-password"
                 required
-                placeholder="Enter operator password"
-                class="block min-h-12 w-full rounded-lg border border-slate-300 bg-white pl-3.5 pr-12 text-base text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/10"
+                :placeholder="t('setup.passwordPlaceholder')"
+                class="block min-h-12 w-full rounded-lg border border-slate-300 bg-white ps-3.5 pe-12 text-base text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/10"
               />
               <button
                 type="button"
-                :aria-label="showPassword ? 'Hide password' : 'Show password'"
+                :aria-label="showPassword ? t('setup.hidePassword') : t('setup.showPassword')"
                 :aria-pressed="showPassword"
-                class="absolute inset-y-0 right-0 flex w-11 items-center justify-center text-slate-500 hover:text-slate-900 cursor-pointer"
+                class="absolute inset-y-0 end-0 flex w-11 items-center justify-center text-slate-500 hover:text-slate-900 cursor-pointer"
                 @click="showPassword = !showPassword"
               >
                 <EyeOff v-if="showPassword" class="h-5 w-5" />
@@ -196,7 +202,7 @@ async function handleLogout(): Promise<void> {
             :disabled="isSubmitting"
             class="mt-2 inline-flex min-h-12 w-full items-center justify-center gap-2 rounded-lg bg-slate-900 px-5 text-base font-semibold text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60 cursor-pointer"
           >
-            {{ isSubmitting ? 'Authenticating...' : 'Sign In & Configure Kiosk' }}
+            {{ isSubmitting ? t('setup.authenticating') : t('setup.signInAndConfigure') }}
           </button>
         </form>
       </section>
@@ -206,10 +212,10 @@ async function handleLogout(): Promise<void> {
         <div class="flex flex-wrap items-end justify-between gap-4">
           <div>
             <h1 class="text-2xl font-semibold tracking-tight text-slate-900">
-              Lock Terminal to an Event
+              {{ t('setup.lockTitle') }}
             </h1>
             <p class="mt-1 text-sm text-slate-600">
-              All QR scans on this kiosk will be validated strictly against the locked event.
+              {{ t('setup.lockSubtitle') }}
             </p>
           </div>
 
@@ -223,7 +229,7 @@ async function handleLogout(): Promise<void> {
               class="h-4 w-4"
               :class="{ 'animate-spin': store.isLoadingEvents }"
             />
-            Refresh Events
+            {{ t('setup.refreshEvents') }}
           </button>
         </div>
 
@@ -231,10 +237,10 @@ async function handleLogout(): Promise<void> {
           v-if="store.scopedEventId"
           class="rounded-lg border border-slate-200 bg-white px-4 py-3 text-sm text-slate-700"
         >
-          This operator token is scoped to event ID
-          <code class="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-xs text-slate-900">
+          {{ t('setup.assignedEventHint') }}
+          <code class="ms-1 rounded bg-slate-100 px-1.5 py-0.5 font-mono text-xs text-slate-900">
             {{ store.scopedEventId }}
-          </code>.
+          </code>
         </div>
 
         <div
@@ -250,7 +256,7 @@ async function handleLogout(): Promise<void> {
           v-if="store.isLoadingEvents"
           class="rounded-xl border border-slate-200 bg-white p-10 text-center text-sm text-slate-500"
         >
-          Loading published events...
+          {{ t('setup.loadingEvents') }}
         </div>
 
         <div
@@ -258,10 +264,10 @@ async function handleLogout(): Promise<void> {
           class="rounded-xl border border-dashed border-slate-300 bg-white p-10 text-center"
         >
           <p class="text-base font-medium text-slate-900">
-            No published events available
+            {{ t('setup.noEventsTitle') }}
           </p>
           <p class="mt-1 text-sm text-slate-500">
-            Publish an event in the Xhibia Web Portal, then refresh this list.
+            {{ t('setup.noEventsHint') }}
           </p>
         </div>
 
@@ -275,14 +281,14 @@ async function handleLogout(): Promise<void> {
               <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
                 <div class="flex flex-wrap items-center gap-1.5">
                   <span
-                    class="inline-flex items-center rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-xs font-medium uppercase tracking-wide text-emerald-800"
+                    class="inline-flex items-center rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-xs font-medium text-emerald-800"
                   >
-                    {{ event.status }}
+                    {{ t(`status.${event.status}`) }}
                   </span>
                   <span
-                    class="inline-flex items-center rounded-md border border-slate-200 bg-slate-100 px-2 py-0.5 text-xs font-medium capitalize text-slate-700"
+                    class="inline-flex items-center rounded-md border border-slate-200 bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-700"
                   >
-                    {{ event.event_type }}
+                    {{ t(`eventTypes.${event.event_type}`) }}
                   </span>
                   <span
                     class="inline-flex items-center rounded-md border px-2 py-0.5 text-xs font-medium"
@@ -292,14 +298,18 @@ async function handleLogout(): Promise<void> {
                         : 'border-teal-200 bg-teal-50 text-teal-700'
                     "
                   >
-                    {{ event.settings.requires_badge_printing ? 'Badge Printing' : 'Fast QR Entry' }}
+                    {{
+                      event.settings.requires_badge_printing
+                        ? t('setup.badgePrinting')
+                        : t('setup.fastQrEntry')
+                    }}
                   </span>
                 </div>
                 <span
                   v-if="store.scopedEventId === event.id"
                   class="inline-flex items-center rounded-md bg-slate-900 px-2 py-0.5 text-xs font-medium text-white"
                 >
-                  Assigned Event
+                  {{ t('setup.assignedEvent') }}
                 </span>
               </div>
 
@@ -325,7 +335,7 @@ async function handleLogout(): Promise<void> {
               @click="store.lockEvent(event)"
             >
               <Lock class="h-4 w-4" />
-              Lock Kiosk to This Event
+              {{ t('setup.lockButton') }}
             </button>
           </article>
         </div>

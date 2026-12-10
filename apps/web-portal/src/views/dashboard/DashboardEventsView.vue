@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { ArrowLeft, ArrowRight, Check, Copy, KeyRound, Pencil, Plus, Ticket, X } from 'lucide-vue-next'
 import { extractApiErrorMessage } from '@/api/client'
 import { eventsApi, ticketingApi } from '@/api/services'
@@ -17,13 +18,14 @@ import type {
   TicketType,
 } from '@/types/api'
 import {
-  EVENT_CAPABILITY_FLAGS,
-  EVENT_TYPE_OPTIONS,
+  EVENT_CAPABILITY_FLAG_KEYS,
+  EVENT_TYPE_VALUES,
+  formatEventTypeLabel,
   getPresetSettings,
 } from '@/utils/eventTypes'
 import { formatDateRange, formatDateTime, formatMoney } from '@/utils/format'
 import {
-  BADGE_LABEL_PRESETS,
+  getBadgeLabelPresets,
   MAX_PERKS_PER_SEGMENT,
   normalizeNumericInput,
   toCreateTicketTypePayload,
@@ -32,6 +34,9 @@ import {
 } from '@/utils/ticketSegments'
 
 const auth = useAuthStore()
+const { t } = useI18n()
+
+const badgeLabelPresets = computed(() => getBadgeLabelPresets())
 
 const events = ref<EventItem[]>([])
 const loading = ref(true)
@@ -149,23 +154,30 @@ function closeEventModal(): void {
   eventModalError.value = null
 }
 
+function parseOptionalPositiveInt(raw: string | number | null | undefined): number | null {
+  const trimmed = normalizeNumericInput(raw)
+  if (!trimmed) return null
+  const parsed = Number.parseInt(trimmed, 10)
+  return Number.isFinite(parsed) && parsed >= 1 && String(parsed) === trimmed ? parsed : null
+}
+
 function validateEventDetails(): string | null {
-  if (!eventForm.title.trim()) return 'Event title is required.'
-  if (!eventForm.venue.trim()) return 'Venue is required.'
-  if (!eventForm.starts_at || !eventForm.ends_at) return 'Start and end dates are required.'
+  if (!eventForm.title.trim()) return t('dashboardEvents.validation.titleRequired')
+  if (!eventForm.venue.trim()) return t('dashboardEvents.validation.venueRequired')
+  if (!eventForm.starts_at || !eventForm.ends_at) return t('dashboardEvents.validation.datesRequired')
   const startMs = new Date(eventForm.starts_at).getTime()
   const endMs = new Date(eventForm.ends_at).getTime()
   if (Number.isNaN(startMs) || Number.isNaN(endMs) || endMs <= startMs) {
-    return 'End date must be after start date.'
+    return t('dashboardEvents.validation.endAfterStart')
   }
   if (!editingEvent.value && !eventForm.organizer_id.trim()) {
-    return 'Organizer User UUID is required.'
+    return t('dashboardEvents.validation.organizerRequired')
   }
   if (
     normalizeNumericInput(eventForm.max_capacity) &&
     parseOptionalPositiveInt(eventForm.max_capacity) === null
   ) {
-    return 'Total venue capacity must be a positive whole number.'
+    return t('dashboardEvents.validation.capacityInvalid')
   }
   return null
 }
@@ -180,13 +192,6 @@ function goToSegmentsStep(): void {
     }
   }
   createStep.value = 'segments'
-}
-
-function parseOptionalPositiveInt(raw: string | number | null | undefined): number | null {
-  const trimmed = normalizeNumericInput(raw)
-  if (!trimmed) return null
-  const parsed = Number.parseInt(trimmed, 10)
-  return Number.isFinite(parsed) && parsed >= 1 && String(parsed) === trimmed ? parsed : null
 }
 
 // Create Ticket Type Modal
@@ -235,7 +240,7 @@ async function loadEvents(): Promise<void> {
       await selectEventTiers(first)
     }
   } catch (err) {
-    errorMessage.value = extractApiErrorMessage(err, 'Failed to load events.')
+    errorMessage.value = extractApiErrorMessage(err, t('dashboardEvents.loadError'))
   } finally {
     loading.value = false
   }
@@ -298,7 +303,7 @@ async function handleSaveEvent(): Promise<void> {
         selectedEventForTiers.value = updated
       }
       closeEventModal()
-      feedbackMessage.value = `Event "${updated.title}" updated.`
+      feedbackMessage.value = t('dashboardEvents.feedback.eventUpdated', { title: updated.title })
       return
     }
 
@@ -322,7 +327,7 @@ async function handleSaveEvent(): Promise<void> {
       events.value = [targetEvent, ...events.value]
     }
 
-    // Step 2: Sync optional overall venue capacity to ticketing-service once.
+    // Step 2: Sync optional overall venue capacity once.
     if (maxCapacity !== null && !capacitySyncedInModal.value) {
       await ticketingApi.setEventCapacity(targetEvent.id, maxCapacity)
       capacitySyncedInModal.value = true
@@ -339,7 +344,7 @@ async function handleSaveEvent(): Promise<void> {
       } catch (segErr) {
         failedCount++
         draft.status = 'failed'
-        draft.error = extractApiErrorMessage(segErr, 'Failed to create this ticket segment.')
+        draft.error = extractApiErrorMessage(segErr, t('dashboardEvents.feedback.segmentCreateFailed'))
       }
     }
 
@@ -347,7 +352,10 @@ async function handleSaveEvent(): Promise<void> {
 
     if (failedCount > 0) {
       createStep.value = 'segments'
-      eventModalError.value = `Event "${targetEvent.title}" was created, but ${failedCount} ticket segment(s) failed. Fix the highlighted segment(s) and retry, or close to finish later.`
+      eventModalError.value = t('dashboardEvents.feedback.partialSegmentFailure', {
+        title: targetEvent.title,
+        count: failedCount,
+      })
       return
     }
 
@@ -356,12 +364,14 @@ async function handleSaveEvent(): Promise<void> {
     closeEventModal()
     feedbackMessage.value =
       totalCreatedTiers > 0
-        ? `Event "${title}" created with ${totalCreatedTiers} ticket segment${totalCreatedTiers === 1 ? '' : 's'}.`
-        : `Event "${title}" created.`
+        ? t('dashboardEvents.feedback.eventCreatedWithTiers', { title, count: totalCreatedTiers })
+        : t('dashboardEvents.feedback.eventCreated', { title })
   } catch (err) {
     eventModalError.value = extractApiErrorMessage(
       err,
-      editingEvent.value ? 'Failed to update event.' : 'Failed to create event.',
+      editingEvent.value
+        ? t('dashboardEvents.feedback.updateEventFailed')
+        : t('dashboardEvents.feedback.createEventFailed'),
     )
   } finally {
     savingEvent.value = false
@@ -374,9 +384,12 @@ async function handleUpdateStatus(event: EventItem, nextStatus: EventStatus): Pr
   try {
     const updated = await eventsApi.updateEvent(event.id, { status: nextStatus })
     events.value = events.value.map((item) => (item.id === updated.id ? updated : item))
-    feedbackMessage.value = `Updated "${updated.title}" status to ${updated.status}.`
+    feedbackMessage.value = t('dashboardEvents.feedback.statusUpdated', {
+      title: updated.title,
+      status: t(`status.${updated.status}`),
+    })
   } catch (err) {
-    errorMessage.value = extractApiErrorMessage(err, 'Failed to update event status.')
+    errorMessage.value = extractApiErrorMessage(err, t('dashboardEvents.feedback.statusUpdateFailed'))
   }
 }
 
@@ -419,7 +432,7 @@ async function handleCreateTicketType(): Promise<void> {
   try {
     const maxPerUser = parseOptionalPositiveInt(ticketTypeForm.max_per_user)
     if (normalizeNumericInput(ticketTypeForm.max_per_user) && maxPerUser === null) {
-      errorMessage.value = 'Max per user must be a positive whole number.'
+      errorMessage.value = t('dashboardEvents.validation.maxPerUserInvalid')
       return
     }
     const salesStartsAt = ticketTypeForm.sales_starts_at
@@ -447,10 +460,13 @@ async function handleCreateTicketType(): Promise<void> {
     })
     const target = ticketTypeModalEvent.value
     ticketTypeModalEvent.value = null
-    feedbackMessage.value = `Ticket type "${created.name}" created for "${target.title}".`
+    feedbackMessage.value = t('dashboardEvents.feedback.tierCreated', {
+      name: created.name,
+      event: target.title,
+    })
     await selectEventTiers(target)
   } catch (err) {
-    errorMessage.value = extractApiErrorMessage(err, 'Failed to create ticket type.')
+    errorMessage.value = extractApiErrorMessage(err, t('dashboardEvents.feedback.tierCreateFailed'))
   } finally {
     savingTicketType.value = false
   }
@@ -473,7 +489,7 @@ async function handleGenerateApiKey(): Promise<void> {
       apiKeyName.value.trim(),
     )
   } catch (err) {
-    errorMessage.value = extractApiErrorMessage(err, 'Failed to generate API key.')
+    errorMessage.value = extractApiErrorMessage(err, t('dashboardEvents.feedback.apiKeyFailed'))
   } finally {
     generatingKey.value = false
   }
@@ -492,20 +508,20 @@ onMounted(loadEvents)
   <div class="space-y-6">
     <div class="flex flex-wrap items-center justify-between gap-4">
       <div>
-        <h1 class="text-xl font-semibold text-slate-900">Events, Tickets & API Keys</h1>
+        <h1 class="text-xl font-semibold text-slate-900">{{ t('dashboardEvents.title') }}</h1>
         <p class="mt-0.5 text-sm text-slate-500">
-          Manage event lifecycle, configure ticket inventory tiers, and issue headless API keys.
+          {{ t('dashboardEvents.subtitle') }}
         </p>
       </div>
 
       <button
         v-if="auth.hasRole('super_admin')"
         type="button"
-        class="inline-flex items-center gap-1.5 rounded-md bg-slate-900 px-3.5 py-2 text-sm font-medium text-white hover:bg-slate-800"
+        class="inline-flex items-center gap-1.5 rounded-md bg-slate-900 px-3.5 py-2 text-sm font-medium text-white hover:bg-slate-800 cursor-pointer"
         @click="openCreateEventModal"
       >
         <Plus class="h-4 w-4" />
-        <span>New Event</span>
+        <span>{{ t('dashboardEvents.newEvent') }}</span>
       </button>
     </div>
 
@@ -530,25 +546,27 @@ onMounted(loadEvents)
       <div
         tabindex="0"
         role="region"
-        aria-label="Events table"
+        :aria-label="t('dashboardEvents.tableAria')"
         class="data-table-wrapper"
       >
         <table class="w-full border-collapse text-left text-sm">
-          <thead class="border-b border-slate-200 bg-slate-50 text-xs font-semibold uppercase tracking-wide text-slate-500">
+          <thead class="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
             <tr>
-              <th scope="col" class="px-4 py-3">Event</th>
-              <th scope="col" class="px-4 py-3">Dates</th>
-              <th scope="col" class="px-4 py-3">Status</th>
-              <th scope="col" class="px-4 py-3 text-right">Actions</th>
+              <th scope="col" class="px-4 py-3">{{ t('dashboardEvents.colEvent') }}</th>
+              <th scope="col" class="px-4 py-3">{{ t('dashboardEvents.colDates') }}</th>
+              <th scope="col" class="px-4 py-3">{{ t('dashboardEvents.colStatus') }}</th>
+              <th scope="col" class="px-4 py-3 text-right">{{ t('dashboardEvents.colActions') }}</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-slate-100">
             <tr v-if="loading">
-              <td colspan="4" class="px-4 py-8 text-center text-slate-400">Loading events...</td>
+              <td colspan="4" class="px-4 py-8 text-center text-slate-400">
+                {{ t('dashboardEvents.loadingEvents') }}
+              </td>
             </tr>
             <tr v-else-if="events.length === 0">
               <td colspan="4" class="px-4 py-8 text-center text-slate-500">
-                No events available yet.
+                {{ t('dashboardEvents.noEvents') }}
               </td>
             </tr>
             <tr
@@ -563,7 +581,7 @@ onMounted(loadEvents)
                 <div class="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    class="text-left font-medium text-slate-900 hover:underline"
+                    class="text-left font-medium text-slate-900 hover:underline cursor-pointer"
                     @click="selectEventTiers(event)"
                   >
                     {{ event.title }}
@@ -583,34 +601,34 @@ onMounted(loadEvents)
                   <button
                     v-if="event.status !== 'published'"
                     type="button"
-                    class="rounded border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-700 hover:bg-emerald-100"
+                    class="rounded border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-700 hover:bg-emerald-100 cursor-pointer"
                     @click="handleUpdateStatus(event, 'published')"
                   >
-                    Publish
+                    {{ t('dashboardEvents.publish') }}
                   </button>
                   <button
                     type="button"
-                    class="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                    class="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 cursor-pointer"
                     @click="openEditEventModal(event)"
                   >
                     <Pencil class="h-3.5 w-3.5" />
-                    <span>Edit</span>
+                    <span>{{ t('common.edit') }}</span>
                   </button>
                   <button
                     type="button"
-                    class="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                    class="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 cursor-pointer"
                     @click="openTicketTypeModal(event)"
                   >
                     <Ticket class="h-3.5 w-3.5" />
-                    <span>+ Tier</span>
+                    <span>{{ t('dashboardEvents.addTierShort') }}</span>
                   </button>
                   <button
                     type="button"
-                    class="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                    class="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 cursor-pointer"
                     @click="openApiKeyModal(event)"
                   >
                     <KeyRound class="h-3.5 w-3.5" />
-                    <span>API Key</span>
+                    <span>{{ t('dashboardEvents.apiKeyButton') }}</span>
                   </button>
                 </div>
               </td>
@@ -625,28 +643,31 @@ onMounted(loadEvents)
       <div class="flex items-center justify-between">
         <div>
           <h2 class="text-sm font-semibold text-slate-900">
-            Ticket Tiers — {{ selectedEventForTiers.title }}
+            {{ t('dashboardEvents.tiersHeading', { title: selectedEventForTiers.title }) }}
           </h2>
           <p class="text-xs text-slate-500">
-            Live inventory from ticketing-service.
+            {{ t('dashboardEvents.liveInventory') }}
             <template v-if="selectedEventForTiers.max_capacity !== null">
-              · Total Venue Capacity: <strong>{{ selectedEventForTiers.max_capacity }}</strong>
+              · {{ t('dashboardEvents.totalVenueCapacity') }}
+              <strong>{{ selectedEventForTiers.max_capacity }}</strong>
             </template>
           </p>
         </div>
         <button
           type="button"
-          class="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50"
+          class="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 cursor-pointer"
           @click="openTicketTypeModal(selectedEventForTiers)"
         >
           <Plus class="h-3.5 w-3.5" />
-          <span>Add Tier</span>
+          <span>{{ t('dashboardEvents.addTier') }}</span>
         </button>
       </div>
 
-      <p v-if="loadingTiers" class="mt-4 text-xs text-slate-400">Loading ticket tiers...</p>
+      <p v-if="loadingTiers" class="mt-4 text-xs text-slate-400">
+        {{ t('dashboardEvents.loadingTiers') }}
+      </p>
       <p v-else-if="selectedEventTicketTypes.length === 0" class="mt-4 text-xs text-slate-500">
-        No ticket tiers configured for this event yet.
+        {{ t('dashboardEvents.noTiers') }}
       </p>
       <div v-else class="mt-4 grid gap-3 sm:grid-cols-2">
         <div
@@ -658,7 +679,7 @@ onMounted(loadEvents)
             <div class="flex flex-wrap items-center gap-1.5">
               <p class="font-medium text-slate-900">{{ tt.name }}</p>
               <span
-                class="rounded bg-slate-900 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-white"
+                class="rounded bg-slate-900 px-1.5 py-0.5 text-[11px] font-medium text-white"
               >
                 {{ tt.badge_label || tt.name }}
               </span>
@@ -670,19 +691,27 @@ onMounted(loadEvents)
               </span>
             </div>
             <p class="text-xs text-slate-500">
-              Sold {{ tt.sold_count }} / {{ tt.quota }} ({{ tt.remaining_quota }} left)
-              <template v-if="tt.max_per_user"> · Max {{ tt.max_per_user }}/user</template>
+              {{
+                t('dashboardEvents.soldSummary', {
+                  sold: tt.sold_count,
+                  quota: tt.quota,
+                  remaining: tt.remaining_quota,
+                })
+              }}
+              <template v-if="tt.max_per_user">
+                · {{ t('dashboardEvents.maxPerUserShort', { max: tt.max_per_user }) }}
+              </template>
             </p>
             <p
               v-if="tt.sales_starts_at || tt.sales_ends_at"
               class="text-[11px] text-slate-500"
             >
               <template v-if="tt.sales_starts_at">
-                Opens {{ formatDateTime(tt.sales_starts_at) }}
+                {{ t('dashboardEvents.opensAt', { date: formatDateTime(tt.sales_starts_at) }) }}
               </template>
               <template v-if="tt.sales_starts_at && tt.sales_ends_at"> · </template>
               <template v-if="tt.sales_ends_at">
-                Closes {{ formatDateTime(tt.sales_ends_at) }}
+                {{ t('dashboardEvents.closesAt', { date: formatDateTime(tt.sales_ends_at) }) }}
               </template>
             </p>
             <div v-if="tt.perks && tt.perks.length > 0" class="flex flex-wrap gap-1 pt-0.5">
@@ -705,7 +734,11 @@ onMounted(loadEvents)
     <!-- Create / Edit Event Modal -->
     <BaseModal
       :open="showEventModal"
-      :title="editingEvent ? `Edit Event — ${editingEvent.title}` : 'Create Event'"
+      :title="
+        editingEvent
+          ? t('dashboardEvents.editEventTitle', { title: editingEvent.title })
+          : t('dashboardEvents.createEventTitle')
+      "
       :max-width-class="editingEvent ? 'max-w-xl' : 'max-w-2xl'"
       @close="closeEventModal"
     >
@@ -714,7 +747,7 @@ onMounted(loadEvents)
         <div
           v-if="!editingEvent"
           role="tablist"
-          aria-label="Create event steps"
+          :aria-label="t('dashboardEvents.createStepsAria')"
           class="flex gap-1 border-b border-slate-200"
         >
           <button
@@ -722,19 +755,19 @@ onMounted(loadEvents)
             role="tab"
             :aria-selected="createStep === 'details'"
             :disabled="createdEventInModal !== null"
-            class="px-3.5 py-2 text-sm font-medium text-slate-600 hover:text-slate-900 disabled:cursor-not-allowed disabled:opacity-50 aria-selected:text-slate-900"
+            class="px-3.5 py-2 text-sm font-medium text-slate-600 hover:text-slate-900 disabled:cursor-not-allowed disabled:opacity-50 aria-selected:text-slate-900 cursor-pointer"
             @click="createStep = 'details'"
           >
-            1. Event Details
+            {{ t('dashboardEvents.step1Tab') }}
           </button>
           <button
             type="button"
             role="tab"
             :aria-selected="createStep === 'segments'"
-            class="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium text-slate-600 hover:text-slate-900 aria-selected:text-slate-900"
+            class="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium text-slate-600 hover:text-slate-900 aria-selected:text-slate-900 cursor-pointer"
             @click="goToSegmentsStep"
           >
-            <span>2. Ticket Segments (Optional)</span>
+            <span>{{ t('dashboardEvents.step2Tab') }}</span>
             <span
               v-if="segmentDrafts.length > 0"
               class="rounded bg-slate-100 px-1.5 py-0.5 text-xs font-semibold text-slate-700"
@@ -749,8 +782,12 @@ onMounted(loadEvents)
           role="status"
           class="rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800"
         >
-          Event <strong>{{ createdEventInModal.title }}</strong> is saved (ID:
-          <code class="font-mono">{{ createdEventInModal.id }}</code>). Retrying will only submit remaining ticket segments.
+          {{
+            t('dashboardEvents.savedEventNotice', {
+              title: createdEventInModal.title,
+              id: createdEventInModal.id,
+            })
+          }}
         </div>
 
         <div
@@ -764,7 +801,9 @@ onMounted(loadEvents)
         <!-- Step 1: Event Details (or full Edit Event view) -->
         <div v-if="editingEvent || createStep === 'details'" class="space-y-4">
           <div>
-            <label for="evt-title" class="block text-sm font-medium text-slate-700">Title</label>
+            <label for="evt-title" class="block text-sm font-medium text-slate-700">
+              {{ t('dashboardEvents.fieldTitle') }}
+            </label>
             <input
               id="evt-title"
               v-model="eventForm.title"
@@ -776,55 +815,63 @@ onMounted(loadEvents)
 
           <div class="grid gap-3 sm:grid-cols-2">
             <div>
-              <label for="evt-type" class="block text-sm font-medium text-slate-700">Event Type</label>
+              <label for="evt-type" class="block text-sm font-medium text-slate-700">
+                {{ t('dashboardEvents.fieldEventType') }}
+              </label>
               <select
                 id="evt-type"
                 v-model="eventForm.event_type"
                 class="mt-1 block w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
                 @change="handleEventTypeChange"
               >
-                <option v-for="opt in EVENT_TYPE_OPTIONS" :key="opt.value" :value="opt.value">
-                  {{ opt.label }}
+                <option v-for="eventType in EVENT_TYPE_VALUES" :key="eventType" :value="eventType">
+                  {{ formatEventTypeLabel(eventType) }}
                 </option>
               </select>
             </div>
             <div>
-              <label for="evt-status" class="block text-sm font-medium text-slate-700">Status</label>
+              <label for="evt-status" class="block text-sm font-medium text-slate-700">
+                {{ t('dashboardEvents.fieldStatus') }}
+              </label>
               <select
                 id="evt-status"
                 v-model="eventForm.status"
                 class="mt-1 block w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
               >
-                <option value="published">Published</option>
-                <option value="draft">Draft</option>
-                <option v-if="editingEvent" value="archived">Archived</option>
+                <option value="published">{{ t('status.published') }}</option>
+                <option value="draft">{{ t('status.draft') }}</option>
+                <option v-if="editingEvent" value="archived">{{ t('status.archived') }}</option>
               </select>
             </div>
           </div>
 
           <fieldset class="rounded-md border border-slate-200 bg-slate-50/70 p-3.5">
-            <legend class="px-1 text-xs font-semibold uppercase tracking-wide text-slate-600">
-              Capability Flags
+            <legend class="px-1 text-xs font-semibold text-slate-700">
+              {{ t('dashboardEvents.capabilityFlagsLegend') }}
             </legend>
             <p class="mb-2.5 text-xs text-slate-500">
-              Pre-filled from the selected event type; toggle any flag to override for this event.
+              {{ t('dashboardEvents.capabilityFlagsHint') }}
             </p>
             <div class="grid gap-2.5 sm:grid-cols-2">
               <label
-                v-for="flag in EVENT_CAPABILITY_FLAGS"
-                :key="flag.key"
-                :for="`evt-flag-${flag.key}`"
+                v-for="flagKey in EVENT_CAPABILITY_FLAG_KEYS"
+                :key="flagKey"
+                :for="`evt-flag-${flagKey}`"
                 class="flex items-start gap-2.5 rounded-md border border-slate-200 bg-white p-2.5 text-xs cursor-pointer hover:border-slate-300"
               >
                 <input
-                  :id="`evt-flag-${flag.key}`"
-                  v-model="eventForm.settings[flag.key]"
+                  :id="`evt-flag-${flagKey}`"
+                  v-model="eventForm.settings[flagKey]"
                   type="checkbox"
                   class="mt-0.5 h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
                 />
                 <span>
-                  <span class="block font-medium text-slate-900">{{ flag.label }}</span>
-                  <span class="block text-[11px] text-slate-500">{{ flag.hint }}</span>
+                  <span class="block font-medium text-slate-900">
+                    {{ t(`capabilities.${flagKey}.label`) }}
+                  </span>
+                  <span class="block text-[11px] text-slate-500">
+                    {{ t(`capabilities.${flagKey}.hint`) }}
+                  </span>
                 </span>
               </label>
             </div>
@@ -833,18 +880,20 @@ onMounted(loadEvents)
           <div class="grid gap-3 sm:grid-cols-2">
             <div v-if="!editingEvent">
               <label for="evt-slug" class="block text-sm font-medium text-slate-700">
-                Slug (optional)
+                {{ t('dashboardEvents.fieldSlugOptional') }}
               </label>
               <input
                 id="evt-slug"
                 v-model="eventForm.slug"
                 type="text"
-                placeholder="auto-generated-if-blank"
+                :placeholder="t('dashboardEvents.fieldSlugPlaceholder')"
                 class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
               />
             </div>
             <div :class="editingEvent ? 'sm:col-span-2' : ''">
-              <label for="evt-venue" class="block text-sm font-medium text-slate-700">Venue</label>
+              <label for="evt-venue" class="block text-sm font-medium text-slate-700">
+                {{ t('dashboardEvents.fieldVenue') }}
+              </label>
               <input
                 id="evt-venue"
                 v-model="eventForm.venue"
@@ -857,7 +906,9 @@ onMounted(loadEvents)
 
           <div class="grid gap-3 sm:grid-cols-2">
             <div>
-              <label for="evt-start" class="block text-sm font-medium text-slate-700">Starts at</label>
+              <label for="evt-start" class="block text-sm font-medium text-slate-700">
+                {{ t('dashboardEvents.fieldStartsAt') }}
+              </label>
               <input
                 id="evt-start"
                 v-model="eventForm.starts_at"
@@ -867,7 +918,9 @@ onMounted(loadEvents)
               />
             </div>
             <div>
-              <label for="evt-end" class="block text-sm font-medium text-slate-700">Ends at</label>
+              <label for="evt-end" class="block text-sm font-medium text-slate-700">
+                {{ t('dashboardEvents.fieldEndsAt') }}
+              </label>
               <input
                 id="evt-end"
                 v-model="eventForm.ends_at"
@@ -881,7 +934,7 @@ onMounted(loadEvents)
           <div class="grid gap-3 sm:grid-cols-2">
             <div>
               <label for="evt-max-cap" class="block text-sm font-medium text-slate-700">
-                Total Venue Capacity (optional)
+                {{ t('dashboardEvents.fieldMaxCapacity') }}
               </label>
               <input
                 id="evt-max-cap"
@@ -889,16 +942,16 @@ onMounted(loadEvents)
                 type="number"
                 min="1"
                 step="1"
-                placeholder="Unlimited (leave blank)"
+                :placeholder="t('dashboardEvents.fieldMaxCapacityPlaceholder')"
                 class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
               />
               <p class="mt-1 text-[11px] text-slate-500">
-                Caps total tickets sold across all tiers combined.
+                {{ t('dashboardEvents.fieldMaxCapacityHint') }}
               </p>
             </div>
             <div v-if="!editingEvent">
               <label for="evt-organizer" class="block text-sm font-medium text-slate-700">
-                Organizer User UUID
+                {{ t('dashboardEvents.fieldOrganizerId') }}
               </label>
               <input
                 id="evt-organizer"
@@ -911,7 +964,9 @@ onMounted(loadEvents)
           </div>
 
           <div>
-            <label for="evt-desc" class="block text-sm font-medium text-slate-700">Description</label>
+            <label for="evt-desc" class="block text-sm font-medium text-slate-700">
+              {{ t('dashboardEvents.fieldDescription') }}
+            </label>
             <textarea
               id="evt-desc"
               v-model="eventForm.description"
@@ -937,52 +992,52 @@ onMounted(loadEvents)
               v-if="!editingEvent && createStep === 'segments' && !createdEventInModal"
               type="button"
               :disabled="savingEvent"
-              class="inline-flex items-center gap-1.5 rounded-md border border-slate-200 px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+              class="inline-flex items-center gap-1.5 rounded-md border border-slate-200 px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
               @click="createStep = 'details'"
             >
               <ArrowLeft class="h-4 w-4" />
-              <span>Back to Details</span>
+              <span>{{ t('dashboardEvents.backToDetails') }}</span>
             </button>
           </div>
 
           <div class="flex flex-wrap items-center justify-end gap-2">
             <button
               type="button"
-              class="rounded-md border border-slate-200 px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+              class="rounded-md border border-slate-200 px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
               @click="closeEventModal"
             >
-              {{ createdEventInModal ? 'Close' : 'Cancel' }}
+              {{ createdEventInModal ? t('common.close') : t('common.cancel') }}
             </button>
 
             <button
               v-if="!editingEvent && createStep === 'details'"
               type="button"
-              class="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium text-slate-900 hover:bg-slate-50"
+              class="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium text-slate-900 hover:bg-slate-50 cursor-pointer"
               @click="goToSegmentsStep"
             >
-              <span>Next: Ticket Segments</span>
+              <span>{{ t('dashboardEvents.nextTicketSegments') }}</span>
               <ArrowRight class="h-4 w-4" />
             </button>
 
             <button
               type="submit"
               :disabled="savingEvent"
-              class="rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-60"
+              class="rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-60 cursor-pointer"
             >
               {{
                 savingEvent
                   ? editingEvent
-                    ? 'Saving...'
+                    ? t('common.saving')
                     : createdEventInModal
-                      ? 'Retrying Segments...'
-                      : 'Creating...'
+                      ? t('dashboardEvents.retryingSegments')
+                      : t('dashboardEvents.creating')
                   : editingEvent
-                    ? 'Save Changes'
+                    ? t('common.saveChanges')
                     : failedSegmentCount > 0
-                      ? `Retry ${failedSegmentCount} Failed Segment${failedSegmentCount === 1 ? '' : 's'}`
+                      ? t('dashboardEvents.retryFailedSegments', { count: failedSegmentCount })
                       : pendingSegmentCount > 0
-                        ? `Create Event & ${pendingSegmentCount} Segment${pendingSegmentCount === 1 ? '' : 's'}`
-                        : 'Create Event'
+                        ? t('dashboardEvents.createEventAndSegments', { count: pendingSegmentCount })
+                        : t('dashboardEvents.createEventSubmit')
               }}
             </button>
           </div>
@@ -993,19 +1048,21 @@ onMounted(loadEvents)
     <!-- Create Ticket Type Modal -->
     <BaseModal
       :open="ticketTypeModalEvent !== null"
-      :title="`Add Ticket Tier — ${ticketTypeModalEvent?.title ?? ''}`"
+      :title="t('dashboardEvents.addTierModalTitle', { title: ticketTypeModalEvent?.title ?? '' })"
       max-width-class="max-w-xl"
       @close="ticketTypeModalEvent = null"
     >
       <form class="space-y-4" @submit.prevent="handleCreateTicketType">
         <div>
-          <label for="tt-name" class="block text-sm font-medium text-slate-700">Tier name</label>
+          <label for="tt-name" class="block text-sm font-medium text-slate-700">
+            {{ t('segments.tierName') }}
+          </label>
           <input
             id="tt-name"
             v-model="ticketTypeForm.name"
             type="text"
             required
-            placeholder="General Admission or VIP Pass"
+            :placeholder="t('dashboardEvents.tierNamePlaceholder')"
             class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
           />
         </div>
@@ -1013,7 +1070,7 @@ onMounted(loadEvents)
         <div class="grid gap-3 sm:grid-cols-3">
           <div>
             <label for="tt-price" class="block text-sm font-medium text-slate-700">
-              Price (0 = Free)
+              {{ t('segments.priceLabel') }}
             </label>
             <input
               id="tt-price"
@@ -1026,7 +1083,9 @@ onMounted(loadEvents)
             />
           </div>
           <div>
-            <label for="tt-currency" class="block text-sm font-medium text-slate-700">Currency</label>
+            <label for="tt-currency" class="block text-sm font-medium text-slate-700">
+              {{ t('segments.currency') }}
+            </label>
             <select
               id="tt-currency"
               v-model="ticketTypeForm.currency"
@@ -1038,7 +1097,9 @@ onMounted(loadEvents)
             </select>
           </div>
           <div>
-            <label for="tt-quota" class="block text-sm font-medium text-slate-700">Quota</label>
+            <label for="tt-quota" class="block text-sm font-medium text-slate-700">
+              {{ t('segments.quota') }}
+            </label>
             <input
               id="tt-quota"
               v-model.number="ticketTypeForm.quota"
@@ -1053,23 +1114,23 @@ onMounted(loadEvents)
         <div class="grid gap-3 sm:grid-cols-2">
           <div>
             <label for="tt-badge-label" class="block text-sm font-medium text-slate-700">
-              Badge Label (optional)
+              {{ t('segments.badgeLabelOptional') }}
             </label>
             <input
               id="tt-badge-label"
               v-model="ticketTypeForm.badge_label"
               type="text"
               maxlength="50"
-              placeholder="Defaults to tier name"
+              :placeholder="t('segments.badgeLabelPlaceholder')"
               class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
             />
             <div class="mt-2 flex flex-wrap gap-1.5">
               <button
-                v-for="preset in BADGE_LABEL_PRESETS"
+                v-for="preset in badgeLabelPresets"
                 :key="preset"
                 type="button"
                 :class="[
-                  'rounded-md border px-2 py-0.5 text-xs font-medium transition-colors',
+                  'rounded-md border px-2 py-0.5 text-xs font-medium transition-colors cursor-pointer',
                   ticketTypeForm.badge_label === preset
                     ? 'border-slate-900 bg-slate-900 text-white'
                     : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-slate-400',
@@ -1083,18 +1144,18 @@ onMounted(loadEvents)
 
           <div>
             <label for="tt-section" class="block text-sm font-medium text-slate-700">
-              Section / Zone (optional)
+              {{ t('segments.sectionOptional') }}
             </label>
             <input
               id="tt-section"
               v-model="ticketTypeForm.section"
               type="text"
               maxlength="100"
-              placeholder="Block A, Front Stage, VIP Lounge..."
+              :placeholder="t('segments.sectionPlaceholder')"
               class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
             />
             <p class="mt-1 text-[11px] text-slate-500">
-              Printed on passes and kiosk check-in banners when set.
+              {{ t('dashboardEvents.sectionHint') }}
             </p>
           </div>
         </div>
@@ -1102,7 +1163,7 @@ onMounted(loadEvents)
         <div class="grid gap-3 sm:grid-cols-3">
           <div>
             <label for="tt-sales-start" class="block text-sm font-medium text-slate-700">
-              Sales Starts At
+              {{ t('segments.salesStartsAt') }}
             </label>
             <input
               id="tt-sales-start"
@@ -1113,7 +1174,7 @@ onMounted(loadEvents)
           </div>
           <div>
             <label for="tt-sales-end" class="block text-sm font-medium text-slate-700">
-              Sales Ends At
+              {{ t('segments.salesEndsAt') }}
             </label>
             <input
               id="tt-sales-end"
@@ -1124,7 +1185,7 @@ onMounted(loadEvents)
           </div>
           <div>
             <label for="tt-max-per-user" class="block text-sm font-medium text-slate-700">
-              Max Per User
+              {{ t('segments.maxPerUser') }}
             </label>
             <input
               id="tt-max-per-user"
@@ -1132,7 +1193,7 @@ onMounted(loadEvents)
               type="number"
               min="1"
               step="1"
-              placeholder="Unlimited"
+              :placeholder="t('common.unlimited')"
               class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
             />
           </div>
@@ -1140,8 +1201,8 @@ onMounted(loadEvents)
 
         <div class="rounded-md border border-slate-200 bg-slate-50/70 p-3">
           <div class="flex items-center justify-between gap-2">
-            <label for="tt-perk-input" class="text-xs font-semibold uppercase tracking-wide text-slate-700">
-              Perks (optional)
+            <label for="tt-perk-input" class="text-xs font-semibold text-slate-700">
+              {{ t('segments.perksOptional') }}
             </label>
             <span class="text-[11px] text-slate-500">
               {{ ticketTypeForm.perks.length }} / {{ MAX_PERKS }}
@@ -1155,18 +1216,18 @@ onMounted(loadEvents)
               type="text"
               maxlength="120"
               :disabled="ticketTypeForm.perks.length >= MAX_PERKS"
-              placeholder="e.g. Priority Entry, VIP Lounge Access"
+              :placeholder="t('dashboardEvents.perksPlaceholder')"
               class="block flex-1 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm focus:border-slate-900 focus:outline-none disabled:bg-slate-100"
               @keydown.enter.prevent="addPerkTag"
             />
             <button
               type="button"
               :disabled="!perkDraft.trim() || ticketTypeForm.perks.length >= MAX_PERKS"
-              class="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50"
+              class="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50 cursor-pointer"
               @click="addPerkTag"
             >
               <Plus class="h-3.5 w-3.5" />
-              <span>Add</span>
+              <span>{{ t('common.add') }}</span>
             </button>
           </div>
 
@@ -1179,8 +1240,8 @@ onMounted(loadEvents)
               <span>{{ perk }}</span>
               <button
                 type="button"
-                :aria-label="`Remove perk ${perk}`"
-                class="text-slate-400 hover:text-rose-600"
+                :aria-label="t('segments.removePerkAria', { perk })"
+                class="text-slate-400 hover:text-rose-600 cursor-pointer"
                 @click="removePerkTag(idx)"
               >
                 <X class="h-3 w-3" />
@@ -1192,47 +1253,49 @@ onMounted(loadEvents)
         <div class="flex justify-end gap-2 pt-2">
           <button
             type="button"
-            class="rounded-md border border-slate-200 px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+            class="rounded-md border border-slate-200 px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
             @click="ticketTypeModalEvent = null"
           >
-            Cancel
+            {{ t('common.cancel') }}
           </button>
           <button
             type="submit"
             :disabled="savingTicketType"
-            class="rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-60"
+            class="rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-60 cursor-pointer"
           >
-            {{ savingTicketType ? 'Saving...' : 'Create Ticket Tier' }}
+            {{ savingTicketType ? t('common.saving') : t('dashboardEvents.createTierSubmit') }}
           </button>
         </div>
       </form>
     </BaseModal>
 
-    <!-- One-Time Headless API Key Modal -->
+    <!-- One-Time API Key Modal -->
     <BaseModal
       :open="apiKeyModalEvent !== null"
-      :title="`Headless API Key — ${apiKeyModalEvent?.title ?? ''}`"
+      :title="t('dashboardEvents.apiKeyModalTitle', { title: apiKeyModalEvent?.title ?? '' })"
       @close="apiKeyModalEvent = null"
     >
       <div v-if="createdApiKey" class="space-y-4">
         <div class="rounded-md border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">
-          Copy this key now. For security, the plaintext key is only shown once and stored as a SHA-256 hash.
+          {{ t('dashboardEvents.apiKeyOnceWarning') }}
         </div>
 
         <div>
-          <p class="text-xs font-medium text-slate-500">X-Event-API-Key</p>
+          <p class="text-xs font-medium text-slate-500">
+            {{ t('dashboardEvents.apiKeyHeaderLabel') }}
+          </p>
           <div class="mt-1 flex items-center gap-2">
             <code class="block flex-1 overflow-x-auto rounded border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900">
               {{ createdApiKey.api_key }}
             </code>
             <button
               type="button"
-              class="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50"
+              class="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50 cursor-pointer"
               @click="copyApiKey"
             >
               <Check v-if="copiedKey" class="h-3.5 w-3.5 text-emerald-600" />
               <Copy v-else class="h-3.5 w-3.5" />
-              <span>{{ copiedKey ? 'Copied' : 'Copy' }}</span>
+              <span>{{ copiedKey ? t('common.copied') : t('common.copy') }}</span>
             </button>
           </div>
         </div>
@@ -1240,28 +1303,29 @@ onMounted(loadEvents)
         <div class="flex justify-end">
           <button
             type="button"
-            class="rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800"
+            class="rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 cursor-pointer"
             @click="apiKeyModalEvent = null"
           >
-            Done
+            {{ t('common.done') }}
           </button>
         </div>
       </div>
 
       <form v-else class="space-y-4" @submit.prevent="handleGenerateApiKey">
         <p class="text-sm text-slate-600">
-          Generate a scoped <code class="rounded bg-slate-100 px-1 py-0.5 text-xs">evt_live_...</code> key for
-          headless websites calling <code class="text-xs">/api/v1/events/external/*</code>.
+          {{ t('dashboardEvents.apiKeyIntro') }}
         </p>
 
         <div>
-          <label for="apikey-name" class="block text-sm font-medium text-slate-700">Key label</label>
+          <label for="apikey-name" class="block text-sm font-medium text-slate-700">
+            {{ t('dashboardEvents.apiKeyLabel') }}
+          </label>
           <input
             id="apikey-name"
             v-model="apiKeyName"
             type="text"
             required
-            placeholder="Official Event Website"
+            :placeholder="t('dashboardEvents.apiKeyPlaceholder')"
             class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
           />
         </div>
@@ -1269,17 +1333,17 @@ onMounted(loadEvents)
         <div class="flex justify-end gap-2 pt-2">
           <button
             type="button"
-            class="rounded-md border border-slate-200 px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+            class="rounded-md border border-slate-200 px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
             @click="apiKeyModalEvent = null"
           >
-            Cancel
+            {{ t('common.cancel') }}
           </button>
           <button
             type="submit"
             :disabled="generatingKey"
-            class="rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-60"
+            class="rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-60 cursor-pointer"
           >
-            {{ generatingKey ? 'Generating...' : 'Generate Key' }}
+            {{ generatingKey ? t('dashboardEvents.generatingKey') : t('dashboardEvents.generateKey') }}
           </button>
         </div>
       </form>

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import { Eye, EyeOff } from 'lucide-vue-next'
 import { extractApiErrorMessage } from '@/api/client'
@@ -7,6 +8,7 @@ import { useAuthStore } from '@/stores/auth'
 
 const auth = useAuthStore()
 const router = useRouter()
+const { t } = useI18n()
 
 const name = ref('')
 const email = ref('')
@@ -20,7 +22,7 @@ async function handleSubmit(): Promise<void> {
     await auth.register(name.value.trim(), email.value.trim(), password.value)
     await router.push('/')
   } catch (err) {
-    errorMessage.value = extractApiErrorMessage(err, 'Could not create account.')
+    errorMessage.value = extractApiErrorMessage(err, t('auth.registerError'))
   }
 }
 </script>
@@ -28,9 +30,9 @@ async function handleSubmit(): Promise<void> {
 <template>
   <div class="mx-auto max-w-md px-4 py-14">
     <div class="rounded-lg border border-slate-200 bg-white p-6">
-      <h1 class="text-xl font-semibold text-slate-900">Create your account</h1>
+      <h1 class="text-xl font-semibold text-slate-900">{{ t('auth.registerTitle') }}</h1>
       <p class="mt-1 text-sm text-slate-500">
-        Register as a visitor to purchase event tickets and download QR passes.
+        {{ t('auth.registerSubtitle') }}
       </p>
 
       <div
@@ -44,7 +46,7 @@ async function handleSubmit(): Promise<void> {
       <form class="mt-5 space-y-4" @submit.prevent="handleSubmit">
         <div>
           <label for="register-name" class="block text-sm font-medium text-slate-700">
-            Full name
+            {{ t('auth.fullName') }}
           </label>
           <input
             id="register-name"
@@ -55,12 +57,14 @@ async function handleSubmit(): Promise<void> {
             enterkeyhint="next"
             required
             class="mt-1 block w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-slate-900 focus:outline-none"
-            placeholder="Ada Lovelace"
+            :placeholder="t('auth.fullNamePlaceholder')"
           />
         </div>
 
         <div>
-          <label for="register-email" class="block text-sm font-medium text-slate-700">Email</label>
+          <label for="register-email" class="block text-sm font-medium text-slate-700">
+            {{ t('auth.email') }}
+          </label>
           <input
             id="register-email"
             v-model="email"
@@ -71,13 +75,13 @@ async function handleSubmit(): Promise<void> {
             enterkeyhint="next"
             required
             class="mt-1 block w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-slate-900 focus:outline-none"
-            placeholder="ada@example.com"
+            :placeholder="t('auth.emailPlaceholder')"
           />
         </div>
 
         <div>
           <label for="register-password" class="block text-sm font-medium text-slate-700">
-            Password
+            {{ t('auth.password') }}
           </label>
           <div class="relative mt-1">
             <input
@@ -90,12 +94,12 @@ async function handleSubmit(): Promise<void> {
               enterkeyhint="done"
               required
               class="block w-full rounded-md border border-slate-300 bg-white py-2 pl-3 pr-10 text-sm text-slate-900 focus:border-slate-900 focus:outline-none"
-              placeholder="Minimum 8 characters"
+              :placeholder="t('auth.passwordPlaceholder')"
             />
             <button
               type="button"
-              :aria-label="showPassword ? 'Hide password' : 'Show password'"
-              class="absolute inset-y-0 right-0 flex items-center px-3 text-slate-500 hover:text-slate-800"
+              :aria-label="showPassword ? t('auth.hidePassword') : t('auth.showPassword')"
+              class="absolute inset-y-0 right-0 flex items-center px-3 text-slate-500 hover:text-slate-800 cursor-pointer"
               @click="showPassword = !showPassword"
             >
               <EyeOff v-if="showPassword" class="h-4 w-4" />
@@ -107,16 +111,16 @@ async function handleSubmit(): Promise<void> {
         <button
           type="submit"
           :disabled="auth.loading"
-          class="w-full rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60"
+          class="w-full rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60 cursor-pointer"
         >
-          {{ auth.loading ? 'Creating account...' : 'Create account' }}
+          {{ auth.loading ? t('auth.creatingAccount') : t('auth.createAccountButton') }}
         </button>
       </form>
 
       <p class="mt-5 text-center text-sm text-slate-600">
-        Already have an account?
+        {{ t('auth.alreadyHaveAccount') }}
         <RouterLink to="/login" class="font-medium text-slate-900 underline underline-offset-2">
-          Sign in
+          {{ t('auth.signInLink') }}
         </RouterLink>
       </p>
     </div>

@@ -1,14 +1,19 @@
 import type { CreateTicketTypePayload } from '@/api/services'
+import { i18n } from '@/i18n'
 import type { EventType } from '@/types/api'
 
-export const BADGE_LABEL_PRESETS = [
-  'Visitor',
-  'VIP',
-  'Exhibitor',
-  'Staff',
-  'Press',
-  'Student',
+export const BADGE_LABEL_PRESET_KEYS = [
+  'visitor',
+  'vip',
+  'exhibitor',
+  'staff',
+  'press',
+  'student',
 ] as const
+
+export function getBadgeLabelPresets(): string[] {
+  return BADGE_LABEL_PRESET_KEYS.map((key) => i18n.global.t(`badgePresets.${key}`))
+}
 
 export const MAX_PERKS_PER_SEGMENT = 10
 
@@ -61,115 +66,117 @@ export function createEmptySegmentDraft(
 }
 
 export function createPresetSegmentDrafts(eventType: EventType): TicketSegmentDraft[] {
+  const t = i18n.global.t
   switch (eventType) {
     case 'exhibition':
       return [
         createEmptySegmentDraft({
-          name: 'Standard Visitor',
+          name: t('segmentPresets.exhibition.standardName'),
           price_major: '0',
           quota: 500,
-          badge_label: 'Visitor',
-          section: 'Expo Hall',
-          perks: ['Exhibition Floor Access'],
+          badge_label: t('badgePresets.visitor'),
+          section: t('segmentPresets.exhibition.standardSection'),
+          perks: [t('segmentPresets.exhibition.standardPerk')],
         }),
         createEmptySegmentDraft({
-          name: 'VIP Pass',
+          name: t('segmentPresets.exhibition.vipName'),
           price_major: '1500',
           quota: 50,
-          badge_label: 'VIP',
-          section: 'VIP Lounge',
+          badge_label: t('badgePresets.vip'),
+          section: t('segmentPresets.exhibition.vipSection'),
           max_per_user: '2',
-          perks: ['VIP Lounge Access', 'Priority Check-in'],
+          perks: [t('segmentPresets.exhibition.vipPerk1'), t('segmentPresets.exhibition.vipPerk2')],
         }),
       ]
     case 'conference':
       return [
         createEmptySegmentDraft({
-          name: 'Standard Delegate',
+          name: t('segmentPresets.conference.standardName'),
           price_major: '750',
           quota: 300,
-          badge_label: 'Visitor',
-          section: 'Main Auditorium',
-          perks: ['All Keynote Sessions'],
+          badge_label: t('badgePresets.visitor'),
+          section: t('segmentPresets.conference.standardSection'),
+          perks: [t('segmentPresets.conference.standardPerk')],
         }),
         createEmptySegmentDraft({
-          name: 'VIP Delegate',
+          name: t('segmentPresets.conference.vipName'),
           price_major: '2000',
           quota: 50,
-          badge_label: 'VIP',
-          section: 'Front Row & Lounge',
+          badge_label: t('badgePresets.vip'),
+          section: t('segmentPresets.conference.vipSection'),
           max_per_user: '2',
-          perks: ['VIP Lounge Access', 'Speaker Networking'],
+          perks: [t('segmentPresets.conference.vipPerk1'), t('segmentPresets.conference.vipPerk2')],
         }),
       ]
     case 'concert':
       return [
         createEmptySegmentDraft({
-          name: 'General Admission',
+          name: t('segmentPresets.concert.standardName'),
           price_major: '500',
           quota: 500,
-          badge_label: 'Visitor',
-          section: 'Main Floor',
+          badge_label: t('badgePresets.visitor'),
+          section: t('segmentPresets.concert.standardSection'),
           max_per_user: '4',
         }),
         createEmptySegmentDraft({
-          name: 'Front Stage',
+          name: t('segmentPresets.concert.vipName'),
           price_major: '1500',
           quota: 100,
-          badge_label: 'VIP',
-          section: 'Front Stage',
+          badge_label: t('badgePresets.vip'),
+          section: t('segmentPresets.concert.vipSection'),
           max_per_user: '2',
-          perks: ['Early Entry', 'Front Stage Pit'],
+          perks: [t('segmentPresets.concert.vipPerk1'), t('segmentPresets.concert.vipPerk2')],
         }),
       ]
     case 'gallery':
       return [
         createEmptySegmentDraft({
-          name: 'Standard Entry',
+          name: t('segmentPresets.gallery.standardName'),
           price_major: '200',
           quota: 200,
-          badge_label: 'Visitor',
-          section: 'Main Gallery',
+          badge_label: t('badgePresets.visitor'),
+          section: t('segmentPresets.gallery.standardSection'),
         }),
         createEmptySegmentDraft({
-          name: 'Student Pass',
+          name: t('segmentPresets.gallery.studentName'),
           price_major: '0',
           quota: 100,
-          badge_label: 'Student',
-          section: 'Main Gallery',
+          badge_label: t('badgePresets.student'),
+          section: t('segmentPresets.gallery.studentSection'),
           max_per_user: '1',
-          perks: ['Student ID Required'],
+          perks: [t('segmentPresets.gallery.studentPerk')],
         }),
       ]
   }
 }
 
 export function validateSegmentDrafts(drafts: TicketSegmentDraft[]): string | null {
+  const t = i18n.global.t
   for (let i = 0; i < drafts.length; i++) {
     const draft = drafts[i]
     if (!draft || draft.status === 'created') continue
 
-    const label = draft.name.trim() || `Segment #${i + 1}`
+    const label = draft.name.trim() || t('segments.segmentNumber', { number: i + 1 })
 
     if (!draft.name.trim()) {
-      return `Segment #${i + 1}: tier name is required.`
+      return t('segments.validation.nameRequired', { number: i + 1 })
     }
 
     const priceStr = normalizeNumericInput(draft.price_major) || '0'
     const parsedPrice = Number.parseFloat(priceStr)
     if (!Number.isFinite(parsedPrice) || parsedPrice < 0) {
-      return `${label}: price must be 0 or greater.`
+      return t('segments.validation.priceInvalid', { label })
     }
 
     if (!Number.isInteger(Number(draft.quota)) || Number(draft.quota) < 1) {
-      return `${label}: quota must be a whole number of at least 1.`
+      return t('segments.validation.quotaInvalid', { label })
     }
 
     const maxPerUserStr = normalizeNumericInput(draft.max_per_user)
     if (maxPerUserStr) {
       const parsedMax = Number.parseInt(maxPerUserStr, 10)
       if (!Number.isFinite(parsedMax) || parsedMax < 1 || String(parsedMax) !== maxPerUserStr) {
-        return `${label}: max per user must be a whole number of at least 1.`
+        return t('segments.validation.maxPerUserInvalid', { label })
       }
     }
 
@@ -177,13 +184,13 @@ export function validateSegmentDrafts(drafts: TicketSegmentDraft[]): string | nu
       const startMs = new Date(draft.sales_starts_at).getTime()
       const endMs = new Date(draft.sales_ends_at).getTime()
       if (!Number.isNaN(startMs) && !Number.isNaN(endMs) && endMs <= startMs) {
-        return `${label}: sales end time must be after sales start time.`
+        return t('segments.validation.salesWindowInvalid', { label })
       }
     }
 
     const pendingPerkCount = draft.perkDraft.trim() ? 1 : 0
     if (draft.perks.length + pendingPerkCount > MAX_PERKS_PER_SEGMENT) {
-      return `${label}: at most ${MAX_PERKS_PER_SEGMENT} perks are allowed.`
+      return t('segments.validation.maxPerksExceeded', { label, max: MAX_PERKS_PER_SEGMENT })
     }
   }
 

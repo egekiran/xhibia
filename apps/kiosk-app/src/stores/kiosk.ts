@@ -2,6 +2,7 @@ import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
 import { registerTokenBridge } from '@/api/client'
 import { kioskApi } from '@/api/kioskApi'
+import { i18n } from '@/i18n'
 import {
   ALLOWED_KIOSK_ROLES,
   type AuthTokenBundle,
@@ -80,7 +81,7 @@ export const useKioskStore = defineStore('kiosk', () => {
       return list
     } catch (error) {
       eventsError.value =
-        error instanceof Error ? error.message : 'Failed to load published events.'
+        error instanceof Error ? error.message : i18n.global.t('setup.loadEventsError')
       return []
     } finally {
       isLoadingEvents.value = false
@@ -97,7 +98,9 @@ export const useKioskStore = defineStore('kiosk', () => {
         // Ignore best-effort revocation for unauthorized role.
       }
       throw new Error(
-        `Account role "${bundle.user.role}" cannot operate a check-in kiosk. Sign in with a kiosk, organizer, or super_admin account.`,
+        i18n.global.t('setup.roleNotAllowed', {
+          role: i18n.global.t(`roles.${bundle.user.role}`),
+        }),
       )
     }
 

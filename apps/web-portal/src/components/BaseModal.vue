@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onBeforeUnmount, ref, useId, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { X } from 'lucide-vue-next'
 
 const props = withDefaults(
@@ -19,6 +20,7 @@ const emit = defineEmits<{
 
 const dialogRef = ref<HTMLDialogElement | null>(null)
 const titleId = useId()
+const { t } = useI18n()
 let pressedOutside = false
 
 function isOutsideDialog(e: PointerEvent, dialog: HTMLDialogElement): boolean {
@@ -90,8 +92,8 @@ onBeforeUnmount(() => {
       </h1>
       <button
         type="button"
-        aria-label="Close modal"
-        class="rounded-md p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-slate-900"
+        :aria-label="t('common.closeModal')"
+        class="rounded-md p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-slate-900 cursor-pointer"
         @click="emit('close')"
       >
         <X class="h-4 w-4" />

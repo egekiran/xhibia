@@ -1,5 +1,6 @@
 import { jsPDF } from 'jspdf'
 import QRCode from 'qrcode'
+import { getKioskIntlLocale } from '@/i18n'
 import type { CheckinBadge, GeneratedBadgePdf } from '@/types/kiosk'
 
 export interface BadgeSpoolResult {
@@ -21,7 +22,7 @@ function formatCheckinTimestamp(iso: string): string {
   if (Number.isNaN(date.getTime())) {
     return iso
   }
-  return new Intl.DateTimeFormat('en-US', {
+  return new Intl.DateTimeFormat(getKioskIntlLocale(), {
     dateStyle: 'medium',
     timeStyle: 'short',
   }).format(date)
@@ -69,7 +70,7 @@ export async function generateVisitorBadgePdf(
   const wrappedTitle = doc.splitTextToSize(eventTitle.toUpperCase(), pageWidth - 18) as string[]
   doc.text(wrappedTitle.slice(0, 2), pageWidth / 2, 26.5, { align: 'center' })
 
-  // High-contrast uppercase badge role banner (thermal-printer friendly)
+  // High-contrast badge role banner (thermal-printer friendly)
   const primaryLabel = (badge.badge_label || badge.ticket_type_name || 'VISITOR').trim().toUpperCase()
   doc.setFillColor(15, 23, 42)
   doc.rect(10, 38, pageWidth - 20, 11, 'F')

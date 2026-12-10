@@ -1,39 +1,47 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
 import {
   AlertTriangle,
   Camera,
-  CheckCircle2,
   Clock,
   FileText,
-  Keyboard,
-  Lock,
   LogOut,
   MapPin,
-  Printer,
   RotateCcw,
   ScanLine,
+  SlidersHorizontal,
   Unlock,
+  X,
   XCircle,
-  Zap,
 } from 'lucide-vue-next'
 import { extractApiError } from '@/api/client'
 import { kioskApi } from '@/api/kioskApi'
 import BadgePreviewModal from '@/components/BadgePreviewModal.vue'
+import KioskLanguageBar from '@/components/KioskLanguageBar.vue'
 import WebcamScanner from '@/components/WebcamScanner.vue'
+import { getKioskIntlLocale } from '@/i18n'
 import { useKioskStore } from '@/stores/kiosk'
 import type { CheckinBadge, ScanResult } from '@/types/kiosk'
 import { generateVisitorBadgePdf } from '@/utils/badgePdf'
 
+const AUTO_RESET_SECONDS = 5
+
 const store = useKioskStore()
+const { t, locale } = useI18n()
 
 const scannerInputRef = ref<HTMLInputElement | null>(null)
 const qrInput = ref('')
+const manualInput = ref('')
 const isScanning = ref(false)
+const showOperatorPanel = ref(false)
 const showWebcam = ref(false)
-const autoOpenBadgeModal = ref(true)
+const autoOpenBadgeModal = ref(false)
 const badgeModalOpen = ref(false)
 const scanResult = ref<ScanResult>({ kind: 'idle' })
+
+const resetSecondsLeft = ref(0)
+let resetIntervalId: ReturnType<typeof setInterval> | null = null
 
 const activeEvent = computed(() => store.lockedEvent)
 const requiresBadgePrinting = computed(() => store.requiresBadgePrinting)
@@ -44,8 +52,13 @@ const blockedCount = computed(
   () => store.scanHistory.filter((item) => item.status !== 'success').length,
 )
 
+const stageKey = computed(() => {
+  if (isScanning.value) return 'checking'
+  return scanResult.value.kind
+})
+
 function getBadgeRoleLabel(badge: CheckinBadge): string {
-  return (badge.badge_label || badge.ticket_type_name || 'Visitor').trim()
+  return (badge.badge_label || badge.ticket_type_name || t('checkin.visitorFallback')).trim()
 }
 
 function revokeResultPdf(result: ScanResult): void {
@@ -54,10 +67,47 @@ function revokeResultPdf(result: ScanResult): void {
   }
 }
 
+function clearAutoResetTimer(): void {
+  if (resetIntervalId !== null) {
+    clearInterval(resetIntervalId)
+    resetIntervalId = null
+  }
+  resetSecondsLeft.value = 0
+}
+
+function startAutoResetTimer(): void {
+  clearAutoResetTimer()
+  if (badgeModalOpen.value) {
+    return
+  }
+  resetSecondsLeft.value = AUTO_RESET_SECONDS
+  resetIntervalId = setInterval(() => {
+    if (badgeModalOpen.value) {
+      return
+    }
+    if (resetSecondsLeft.value <= 1) {
+      resetForNextVisitor()
+    } else {
+      resetSecondsLeft.value -= 1
+    }
+  }, 1000)
+}
+
 function focusScannerInput(): void {
+  if (badgeModalOpen.value || showOperatorPanel.value) {
+    return
+  }
   void nextTick(() => {
-    scannerInputRef.value?.focus()
+    scannerInputRef.value?.focus({ preventScroll: true })
   })
+}
+
+function handleCanvasPointerDown(event: PointerEvent): void {
+  const target = event.target as HTMLElement | null
+  if (target?.closest('button, input, select, textarea, a, dialog, [data-operator-panel]')) {
+    return
+  }
+  focusScannerInput()
 }
 
 function formatTime(iso: string): string {
@@ -65,25 +115,15 @@ function formatTime(iso: string): string {
   if (Number.isNaN(date.getTime())) {
     return iso
   }
-  return new Intl.DateTimeFormat('en-US', {
+  return new Intl.DateTimeFormat(getKioskIntlLocale(), {
     hour: '2-digit',
     minute: '2-digit',
     second: '2-digit',
   }).format(date)
 }
 
-function formatDateTime(iso: string): string {
-  const date = new Date(iso)
-  if (Number.isNaN(date.getTime())) {
-    return iso
-  }
-  return new Intl.DateTimeFormat('en-US', {
-    dateStyle: 'medium',
-    timeStyle: 'medium',
-  }).format(date)
-}
-
 function resetForNextVisitor(): void {
+  clearAutoResetTimer()
   revokeResultPdf(scanResult.value)
   scanResult.value = { kind: 'idle' }
   badgeModalOpen.value = false
@@ -98,8 +138,10 @@ async function processQrToken(rawToken: string): Promise<void> {
     return
   }
 
+  clearAutoResetTimer()
   isScanning.value = true
   qrInput.value = ''
+  manualInput.value = ''
   showWebcam.value = false
   revokeResultPdf(scanResult.value)
 
@@ -129,8 +171,10 @@ async function processQrToken(rawToken: string): Promise<void> {
       timestamp: scannedAt,
     })
 
-    if (shouldPrintBadge && autoOpenBadgeModal.value) {
+    if (shouldPrintBadge && autoOpenBadgeModal.value && pdf) {
       badgeModalOpen.value = true
+    } else {
+      startAutoResetTimer()
     }
   } catch (error) {
     const parsed = extractApiError(error)
@@ -139,14 +183,14 @@ async function processQrToken(rawToken: string): Promise<void> {
       scanResult.value = {
         kind: 'already_checked_in',
         qrToken: token,
-        message: parsed.message || 'Badge already printed / ticket already checked in.',
+        message: t('checkin.duplicateMessage'),
         scannedAt,
       }
       store.recordScan({
         qrToken: token,
         status: 'already_checked_in',
-        label: 'Duplicate Scan Blocked',
-        detail: 'Already checked in (409)',
+        label: t('checkin.historyDuplicateLabel'),
+        detail: t('checkin.duplicateTitle'),
         timestamp: scannedAt,
       })
     } else {
@@ -154,17 +198,19 @@ async function processQrToken(rawToken: string): Promise<void> {
         kind: 'invalid',
         qrToken: token,
         code: parsed.code,
-        message: parsed.message || 'Invalid ticket for this event.',
+        message: t('checkin.invalidMessage'),
         scannedAt,
       }
       store.recordScan({
         qrToken: token,
         status: 'invalid',
-        label: 'Invalid Ticket',
-        detail: parsed.message,
+        label: t('checkin.historyInvalidLabel'),
+        detail: t('checkin.invalidTitle'),
         timestamp: scannedAt,
       })
     }
+
+    startAutoResetTimer()
   } finally {
     isScanning.value = false
     if (!badgeModalOpen.value) {
@@ -173,579 +219,633 @@ async function processQrToken(rawToken: string): Promise<void> {
   }
 }
 
-function handleFormSubmit(): void {
+function handleHiddenScannerSubmit(): void {
   void processQrToken(qrInput.value)
+}
+
+function handleManualSubmit(): void {
+  showOperatorPanel.value = false
+  void processQrToken(manualInput.value)
 }
 
 function handleWebcamScan(decodedToken: string): void {
   showWebcam.value = false
+  showOperatorPanel.value = false
   void processQrToken(decodedToken)
+}
+
+function handleOpenBadgeModal(): void {
+  clearAutoResetTimer()
+  badgeModalOpen.value = true
 }
 
 function handleBadgeModalClose(): void {
   badgeModalOpen.value = false
+  if (scanResult.value.kind === 'success') {
+    startAutoResetTimer()
+  }
   focusScannerInput()
 }
 
 function handleSwitchEvent(): void {
+  clearAutoResetTimer()
   revokeResultPdf(scanResult.value)
   scanResult.value = { kind: 'idle' }
   store.unlockEvent()
 }
 
 async function handleSignOut(): Promise<void> {
+  clearAutoResetTimer()
   revokeResultPdf(scanResult.value)
   scanResult.value = { kind: 'idle' }
   await store.logout()
 }
+
+watch(showOperatorPanel, (isOpen) => {
+  if (!isOpen) {
+    focusScannerInput()
+  }
+})
+
+watch(locale, () => {
+  focusScannerInput()
+})
 
 onMounted(() => {
   focusScannerInput()
 })
 
 onBeforeUnmount(() => {
+  clearAutoResetTimer()
   revokeResultPdf(scanResult.value)
 })
 </script>
 
 <template>
-  <div v-if="activeEvent" class="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
-    <!-- Top Operator Bar -->
+  <div
+    v-if="activeEvent"
+    class="min-h-screen bg-slate-50 text-slate-900 flex flex-col"
+    @pointerdown="handleCanvasPointerDown"
+  >
+    <!-- Minimalist Top Bar: Event Title + 8-Language Selector + Subtle Operator Trigger -->
     <header class="border-b border-slate-200 bg-white">
-      <div class="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-6 py-4">
-        <div class="flex items-center gap-3.5">
+      <div class="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-4 px-6 py-4">
+        <div class="flex min-w-0 items-center gap-3">
           <div
-            class="flex h-11 w-11 items-center justify-center rounded-lg bg-slate-900 text-white"
+            class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-slate-900 text-white"
           >
             <ScanLine class="h-5 w-5" />
           </div>
-          <div>
-            <div class="flex flex-wrap items-center gap-2">
-              <h1 class="text-lg font-bold tracking-tight text-slate-900">
-                {{ activeEvent.title }}
-              </h1>
-              <span
-                class="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-xs font-semibold text-emerald-800"
-              >
-                <Lock class="h-3 w-3" />
-                KIOSK LOCKED
-              </span>
-              <span
-                class="inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-xs font-medium"
-                :class="
-                  requiresBadgePrinting
-                    ? 'border-slate-200 bg-slate-100 text-slate-700'
-                    : 'border-teal-200 bg-teal-50 text-teal-800'
-                "
-              >
-                <Printer v-if="requiresBadgePrinting" class="h-3 w-3" />
-                <Zap v-else class="h-3 w-3" />
-                {{ requiresBadgePrinting ? 'Badge Printing Mode' : 'Fast QR Entry Mode' }}
-              </span>
-            </div>
-            <p class="mt-0.5 flex items-center gap-1.5 text-xs text-slate-500">
-              <MapPin v-if="activeEvent.venue" class="h-3.5 w-3.5" />
-              <span>{{ activeEvent.venue || activeEvent.slug }}</span>
-              <span aria-hidden="true">·</span>
-              <span>Operator: {{ store.user?.name }} ({{ store.user?.role }})</span>
+          <div class="min-w-0">
+            <h1 class="truncate text-lg font-semibold tracking-tight text-slate-900">
+              {{ activeEvent.title }}
+            </h1>
+            <p
+              v-if="activeEvent.venue"
+              class="flex items-center gap-1 truncate text-xs text-slate-500"
+            >
+              <MapPin class="h-3.5 w-3.5 shrink-0 text-slate-400" />
+              <span class="truncate">{{ activeEvent.venue }}</span>
             </p>
           </div>
         </div>
 
-        <div class="flex items-center gap-2.5">
+        <div class="flex flex-wrap items-center gap-2.5">
+          <KioskLanguageBar />
+
           <button
             type="button"
-            class="inline-flex min-h-11 items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
-            @click="handleSwitchEvent"
+            :aria-expanded="showOperatorPanel"
+            :aria-label="t('checkin.operatorControls')"
+            :title="t('checkin.operatorControls')"
+            class="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-500 hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900 cursor-pointer"
+            @click="showOperatorPanel = !showOperatorPanel"
           >
-            <Unlock class="h-4 w-4" />
-            Switch Event
-          </button>
-          <button
-            type="button"
-            class="inline-flex min-h-11 items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
-            @click="handleSignOut"
-          >
-            <LogOut class="h-4 w-4" />
-            Sign Out
+            <SlidersHorizontal class="h-4 w-4" />
           </button>
         </div>
       </div>
     </header>
 
-    <!-- Main Kiosk Workspace -->
-    <main class="mx-auto grid w-full max-w-7xl flex-1 gap-6 px-6 py-6 lg:grid-cols-[1fr_22rem]">
-      <!-- Left Column: Scanner Input + High-Contrast Result State -->
-      <div class="space-y-6">
-        <section class="rounded-xl border border-slate-200 bg-white p-6 shadow-xs">
-          <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
-            <div class="flex items-center gap-2">
-              <Keyboard class="h-4 w-4 text-slate-600" />
-              <h2 class="text-base font-semibold text-slate-900">
-                Scan Visitor QR Code
-              </h2>
-              <span
-                class="rounded-md bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-600"
-              >
-                Keyboard Wedge Active
-              </span>
-            </div>
+    <!-- Always-ready hidden barcode wedge scanner input -->
+    <form class="sr-only" @submit.prevent="handleHiddenScannerSubmit">
+      <label for="kiosk-scanner-input">{{ t('checkin.scannerInputAria') }}</label>
+      <input
+        id="kiosk-scanner-input"
+        ref="scannerInputRef"
+        v-model="qrInput"
+        type="text"
+        autocomplete="off"
+        autocapitalize="off"
+        spellcheck="false"
+        :disabled="isScanning"
+        tabindex="0"
+      />
+    </form>
 
-            <div class="flex items-center gap-3">
-              <label
-                v-if="requiresBadgePrinting"
-                class="inline-flex items-center gap-2 text-xs font-medium text-slate-600 cursor-pointer"
+    <!-- Centered Visitor Self-Service Canvas -->
+    <main class="mx-auto flex w-full max-w-3xl flex-1 flex-col items-center justify-center px-6 py-10">
+      <Transition name="kiosk-stage" mode="out-in">
+        <!-- Verifying State -->
+        <section
+          v-if="stageKey === 'checking'"
+          key="checking"
+          role="status"
+          aria-live="polite"
+          class="flex w-full flex-col items-center rounded-2xl border border-slate-200 bg-white px-8 py-16 text-center shadow-xs"
+        >
+          <div class="relative flex h-24 w-24 items-center justify-center">
+            <div class="h-14 w-14 rounded-full border-4 border-slate-200 border-t-slate-900 animate-spin" />
+          </div>
+          <h2 class="mt-6 text-2xl font-semibold tracking-tight text-slate-900">
+            {{ t('checkin.checking') }}
+          </h2>
+        </section>
+
+        <!-- Idle / Scan Prompt State -->
+        <section
+          v-else-if="scanResult.kind === 'idle'"
+          key="idle"
+          class="flex w-full flex-col items-center rounded-2xl border border-slate-200 bg-white px-8 py-14 text-center shadow-xs sm:px-12 sm:py-16"
+        >
+          <!-- Animated Pulsing QR Scan Frame -->
+          <div class="relative flex h-36 w-36 items-center justify-center" aria-hidden="true">
+            <span
+              class="kiosk-ring-pulse absolute inset-0 rounded-3xl border-2 border-slate-300"
+            />
+            <div
+              class="relative flex h-28 w-28 items-center justify-center overflow-hidden rounded-2xl border border-slate-200 bg-slate-50"
+            >
+              <!-- Crisp Corner Brackets + Minimal QR Glyph -->
+              <svg
+                viewBox="0 0 96 96"
+                fill="none"
+                class="h-24 w-24 text-slate-900"
               >
-                <input
-                  v-model="autoOpenBadgeModal"
-                  type="checkbox"
-                  class="h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+                <!-- Corner viewfinder brackets -->
+                <path
+                  d="M12 28V16a4 4 0 0 1 4-4h12M84 28V16a4 4 0 0 0-4-4H68M12 68v12a4 4 0 0 0 4 4h12M84 68v12a4 4 0 0 1-4 4H68"
+                  stroke="currentColor"
+                  stroke-width="3.5"
+                  stroke-linecap="round"
                 />
-                Auto-open badge preview
-              </label>
+                <!-- Stylized minimal QR squares -->
+                <rect x="24" y="24" width="18" height="18" rx="3" stroke="currentColor" stroke-width="3" />
+                <rect x="30" y="30" width="6" height="6" rx="1" fill="currentColor" />
+                <rect x="54" y="24" width="18" height="18" rx="3" stroke="currentColor" stroke-width="3" />
+                <rect x="60" y="30" width="6" height="6" rx="1" fill="currentColor" />
+                <rect x="24" y="54" width="18" height="18" rx="3" stroke="currentColor" stroke-width="3" />
+                <rect x="30" y="60" width="6" height="6" rx="1" fill="currentColor" />
+                <rect x="54" y="54" width="7" height="7" rx="1.5" fill="currentColor" />
+                <rect x="65" y="54" width="7" height="7" rx="1.5" fill="currentColor" />
+                <rect x="54" y="65" width="7" height="7" rx="1.5" fill="currentColor" />
+                <rect x="65" y="65" width="7" height="7" rx="1.5" fill="currentColor" />
+              </svg>
 
-              <button
-                type="button"
-                class="inline-flex min-h-10 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
-                @click="showWebcam = !showWebcam"
-              >
-                <Camera class="h-4 w-4" />
-                {{ showWebcam ? 'Hide Camera' : 'Webcam Scanner' }}
-              </button>
+              <!-- Subtle animated scan line -->
+              <div
+                class="kiosk-scan-beam pointer-events-none absolute inset-x-3 h-0.5 rounded-full bg-slate-900/75"
+              />
             </div>
           </div>
 
-          <form class="flex flex-col gap-3 sm:flex-row" @submit.prevent="handleFormSubmit">
-            <label for="qr-token-input" class="sr-only">
-              QR Ticket Token
-            </label>
-            <input
-              id="qr-token-input"
-              ref="scannerInputRef"
-              v-model="qrInput"
-              type="text"
-              autocomplete="off"
-              autocapitalize="off"
-              spellcheck="false"
-              :disabled="isScanning"
-              placeholder="Point hardware scanner or paste QR token and press Enter..."
-              class="min-h-14 flex-1 rounded-lg border-2 border-slate-300 bg-white px-4 font-mono text-base text-slate-900 placeholder:font-sans placeholder:text-slate-400 focus:border-slate-900 focus:outline-none focus:ring-4 focus:ring-slate-900/10 disabled:bg-slate-50"
-            />
-            <button
-              type="submit"
-              :disabled="isScanning || !qrInput.trim()"
-              class="inline-flex min-h-14 items-center justify-center gap-2 rounded-lg bg-slate-900 px-7 text-base font-semibold text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
+          <h2 class="mt-8 text-3xl font-semibold tracking-tight text-slate-900 sm:text-4xl">
+            {{ t('checkin.idleTitle') }}
+          </h2>
+          <p class="mt-3 max-w-md text-base text-slate-600 sm:text-lg">
+            {{ t('checkin.idleSubtitle') }}
+          </p>
+          <p
+            v-if="requiresBadgePrinting"
+            class="mt-4 inline-flex items-center gap-2 rounded-full border border-slate-200 bg-slate-50 px-4 py-1.5 text-sm text-slate-600"
+          >
+            {{ t('checkin.idleBadgeHint') }}
+          </p>
+        </section>
+
+        <!-- Success State -->
+        <section
+          v-else-if="scanResult.kind === 'success'"
+          key="success"
+          role="status"
+          aria-live="polite"
+          class="flex w-full flex-col items-center rounded-2xl border border-emerald-200 bg-white px-8 py-12 text-center shadow-xs sm:px-12 sm:py-14"
+        >
+          <!-- Animated Checkmark -->
+          <div
+            class="kiosk-pop-in flex h-20 w-20 items-center justify-center rounded-full bg-emerald-600 text-white"
+            aria-hidden="true"
+          >
+            <svg viewBox="0 0 48 48" fill="none" class="h-11 w-11">
+              <path
+                d="M12 25l8.5 8.5L36 16"
+                stroke="currentColor"
+                stroke-width="4.2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                class="kiosk-check-path"
+              />
+            </svg>
+          </div>
+
+          <!-- Warm Greeting -->
+          <h2 class="mt-6 text-3xl font-semibold tracking-tight text-slate-900 sm:text-4xl">
+            {{ t('checkin.welcome', { name: scanResult.badge.attendee_name }) }}
+          </h2>
+
+          <p
+            v-if="scanResult.badge.attendee_title || scanResult.badge.attendee_company"
+            class="mt-2 text-base text-slate-600"
+          >
+            <template v-if="scanResult.badge.attendee_title">
+              {{ scanResult.badge.attendee_title }}
+            </template>
+            <template
+              v-if="scanResult.badge.attendee_title && scanResult.badge.attendee_company"
             >
-              <ScanLine class="h-5 w-5" />
-              {{ isScanning ? 'Checking...' : 'Check In' }}
+              ·
+            </template>
+            <template v-if="scanResult.badge.attendee_company">
+              {{ scanResult.badge.attendee_company }}
+            </template>
+          </p>
+
+          <!-- Badge Label & Section Pills -->
+          <div class="mt-5 flex flex-wrap items-center justify-center gap-2">
+            <span
+              class="inline-flex items-center rounded-lg bg-slate-900 px-4 py-1.5 text-sm font-semibold text-white"
+            >
+              {{ getBadgeRoleLabel(scanResult.badge) }}
+            </span>
+            <span
+              v-if="scanResult.badge.section"
+              class="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-1.5 text-sm font-medium text-slate-800"
+            >
+              {{ scanResult.badge.section }}
+            </span>
+          </div>
+
+          <!-- Badge Printing Instruction vs Fast Entry Instruction -->
+          <div
+            v-if="requiresBadgePrinting"
+            class="mt-8 flex w-full max-w-md flex-col items-center rounded-xl border border-emerald-200 bg-emerald-50/70 px-6 py-5"
+          >
+            <!-- Subtle animated badge & lanyard icon -->
+            <div class="kiosk-badge-float text-emerald-700" aria-hidden="true">
+              <svg viewBox="0 0 64 64" fill="none" class="h-12 w-12">
+                <path
+                  d="M24 8l8 12 8-12"
+                  stroke="currentColor"
+                  stroke-width="2.5"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+                <rect
+                  x="16"
+                  y="20"
+                  width="32"
+                  height="36"
+                  rx="4"
+                  stroke="currentColor"
+                  stroke-width="2.5"
+                  fill="white"
+                />
+                <rect x="27" y="24" width="10" height="3" rx="1.5" fill="currentColor" />
+                <line
+                  x1="23"
+                  y1="35"
+                  x2="41"
+                  y2="35"
+                  stroke="currentColor"
+                  stroke-width="2.5"
+                  stroke-linecap="round"
+                />
+                <line
+                  x1="26"
+                  y1="43"
+                  x2="38"
+                  y2="43"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  opacity="0.6"
+                />
+              </svg>
+            </div>
+            <p class="mt-2.5 text-lg font-medium text-emerald-950">
+              {{ t('checkin.takeBadgeInstruction') }}
+            </p>
+          </div>
+
+          <div
+            v-else
+            class="mt-8 w-full max-w-md rounded-xl border border-emerald-200 bg-emerald-50/70 px-6 py-5"
+          >
+            <p class="text-lg font-medium text-emerald-950">
+              {{ t('checkin.entryApprovedInstruction') }}
+            </p>
+          </div>
+
+          <!-- Action Buttons -->
+          <div class="mt-8 flex flex-wrap items-center justify-center gap-3">
+            <button
+              v-if="requiresBadgePrinting && scanResult.pdf"
+              type="button"
+              class="inline-flex min-h-12 items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-5 text-sm font-medium text-slate-800 hover:bg-slate-50 cursor-pointer"
+              @click="handleOpenBadgeModal"
+            >
+              <FileText class="h-4 w-4" />
+              {{ t('checkin.previewBadge') }}
             </button>
+
+            <button
+              type="button"
+              class="inline-flex min-h-12 items-center justify-center gap-2 rounded-xl bg-slate-900 px-6 text-sm font-semibold text-white hover:bg-slate-800 cursor-pointer"
+              @click="resetForNextVisitor"
+            >
+              <RotateCcw class="h-4 w-4" />
+              {{ t('checkin.nextVisitor') }}
+            </button>
+          </div>
+
+          <!-- Subtle Auto-Reset Countdown -->
+          <div v-if="resetSecondsLeft > 0" class="mt-6 w-full max-w-xs">
+            <div class="h-1 w-full overflow-hidden rounded-full bg-slate-100">
+              <div
+                class="h-full origin-start rounded-full bg-emerald-500 transition-transform duration-1000 ease-linear"
+                :style="{ transform: `scaleX(${resetSecondsLeft / AUTO_RESET_SECONDS})` }"
+              />
+            </div>
+            <p class="mt-2 text-xs text-slate-400">
+              {{ t('checkin.autoResetSeconds', { seconds: resetSecondsLeft }) }}
+            </p>
+          </div>
+        </section>
+
+        <!-- Error State: Duplicate / Already Used -->
+        <section
+          v-else-if="scanResult.kind === 'already_checked_in'"
+          key="already_checked_in"
+          role="alert"
+          aria-live="assertive"
+          class="flex w-full flex-col items-center rounded-2xl border border-amber-200 bg-white px-8 py-14 text-center shadow-xs sm:px-12"
+        >
+          <div
+            class="kiosk-pop-in flex h-20 w-20 items-center justify-center rounded-full bg-amber-100 text-amber-700"
+          >
+            <AlertTriangle class="h-10 w-10" />
+          </div>
+          <h2 class="mt-6 text-2xl font-semibold tracking-tight text-slate-900 sm:text-3xl">
+            {{ t('checkin.duplicateTitle') }}
+          </h2>
+          <p class="mt-3 max-w-md text-base text-slate-600 sm:text-lg">
+            {{ t('checkin.duplicateMessage') }}
+          </p>
+
+          <button
+            type="button"
+            class="mt-8 inline-flex min-h-12 items-center justify-center gap-2 rounded-xl bg-slate-900 px-6 text-sm font-semibold text-white hover:bg-slate-800 cursor-pointer"
+            @click="resetForNextVisitor"
+          >
+            <RotateCcw class="h-4 w-4" />
+            {{ t('checkin.nextVisitor') }}
+          </button>
+
+          <div v-if="resetSecondsLeft > 0" class="mt-6 w-full max-w-xs">
+            <div class="h-1 w-full overflow-hidden rounded-full bg-slate-100">
+              <div
+                class="h-full origin-start rounded-full bg-amber-500 transition-transform duration-1000 ease-linear"
+                :style="{ transform: `scaleX(${resetSecondsLeft / AUTO_RESET_SECONDS})` }"
+              />
+            </div>
+            <p class="mt-2 text-xs text-slate-400">
+              {{ t('checkin.autoResetSeconds', { seconds: resetSecondsLeft }) }}
+            </p>
+          </div>
+        </section>
+
+        <!-- Error State: Invalid QR -->
+        <section
+          v-else-if="scanResult.kind === 'invalid'"
+          key="invalid"
+          role="alert"
+          aria-live="assertive"
+          class="flex w-full flex-col items-center rounded-2xl border border-rose-200 bg-white px-8 py-14 text-center shadow-xs sm:px-12"
+        >
+          <div
+            class="kiosk-pop-in flex h-20 w-20 items-center justify-center rounded-full bg-rose-100 text-rose-700"
+          >
+            <XCircle class="h-10 w-10" />
+          </div>
+          <h2 class="mt-6 text-2xl font-semibold tracking-tight text-slate-900 sm:text-3xl">
+            {{ t('checkin.invalidTitle') }}
+          </h2>
+          <p class="mt-3 max-w-md text-base text-slate-600 sm:text-lg">
+            {{ t('checkin.invalidMessage') }}
+          </p>
+
+          <button
+            type="button"
+            class="mt-8 inline-flex min-h-12 items-center justify-center gap-2 rounded-xl bg-slate-900 px-6 text-sm font-semibold text-white hover:bg-slate-800 cursor-pointer"
+            @click="resetForNextVisitor"
+          >
+            <RotateCcw class="h-4 w-4" />
+            {{ t('checkin.tryAgain') }}
+          </button>
+
+          <div v-if="resetSecondsLeft > 0" class="mt-6 w-full max-w-xs">
+            <div class="h-1 w-full overflow-hidden rounded-full bg-slate-100">
+              <div
+                class="h-full origin-start rounded-full bg-rose-500 transition-transform duration-1000 ease-linear"
+                :style="{ transform: `scaleX(${resetSecondsLeft / AUTO_RESET_SECONDS})` }"
+              />
+            </div>
+            <p class="mt-2 text-xs text-slate-400">
+              {{ t('checkin.autoResetSeconds', { seconds: resetSecondsLeft }) }}
+            </p>
+          </div>
+        </section>
+      </Transition>
+    </main>
+
+    <!-- Discreet Operator Drawer (Manual QR, Camera, History, Switch Event, Sign Out) -->
+    <div
+      v-if="showOperatorPanel"
+      data-operator-panel
+      class="fixed inset-0 z-40 flex justify-end bg-slate-950/35"
+      @click.self="showOperatorPanel = false"
+    >
+      <aside
+        class="flex h-full w-full max-w-md flex-col border-s border-slate-200 bg-white shadow-xl"
+      >
+        <div class="flex items-center justify-between border-b border-slate-200 px-5 py-4">
+          <div>
+            <h2 class="text-base font-semibold text-slate-900">
+              {{ t('checkin.operatorControls') }}
+            </h2>
+            <p v-if="store.user" class="text-xs text-slate-500">
+              {{ store.user.name }} · {{ t(`roles.${store.user.role}`) }}
+            </p>
+          </div>
+          <button
+            type="button"
+            :aria-label="t('checkin.closeOperatorMenu')"
+            class="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
+            @click="showOperatorPanel = false"
+          >
+            <X class="h-4 w-4" />
+          </button>
+        </div>
+
+        <div class="flex-1 space-y-5 overflow-y-auto p-5">
+          <!-- Manual QR Input -->
+          <form class="space-y-2" @submit.prevent="handleManualSubmit">
+            <label for="operator-manual-qr" class="block text-xs font-medium text-slate-700">
+              {{ t('checkin.manualEntryLabel') }}
+            </label>
+            <div class="flex gap-2">
+              <input
+                id="operator-manual-qr"
+                v-model="manualInput"
+                type="text"
+                autocomplete="off"
+                autocapitalize="off"
+                spellcheck="false"
+                :placeholder="t('checkin.manualEntryPlaceholder')"
+                class="min-h-10 flex-1 rounded-lg border border-slate-300 bg-white px-3 font-mono text-sm text-slate-900 focus:border-slate-900 focus:outline-none"
+              />
+              <button
+                type="submit"
+                :disabled="!manualInput.trim() || isScanning"
+                class="rounded-lg bg-slate-900 px-4 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+              >
+                {{ t('checkin.checkInAction') }}
+              </button>
+            </div>
           </form>
 
-          <div v-if="showWebcam" class="mt-4">
+          <!-- Camera & Badge Preview Options -->
+          <div class="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-3.5">
+            <button
+              type="button"
+              class="inline-flex min-h-10 w-full items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-100 cursor-pointer"
+              @click="showWebcam = !showWebcam"
+            >
+              <Camera class="h-4 w-4" />
+              {{ showWebcam ? t('checkin.hideCamera') : t('checkin.webcamScanner') }}
+            </button>
+
+            <label
+              v-if="requiresBadgePrinting"
+              class="flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer"
+            >
+              <input
+                v-model="autoOpenBadgeModal"
+                type="checkbox"
+                class="h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+              />
+              <span>{{ t('checkin.autoOpenBadge') }}</span>
+            </label>
+
             <WebcamScanner
+              v-if="showWebcam"
               @scanned="handleWebcamScan"
               @close="showWebcam = false"
             />
           </div>
-        </section>
 
-        <!-- Result State: IDLE -->
-        <section
-          v-if="scanResult.kind === 'idle'"
-          class="flex min-h-[20rem] flex-col items-center justify-center rounded-xl border-2 border-dashed border-slate-300 bg-white p-10 text-center"
-        >
-          <div
-            class="mb-4 flex h-16 w-16 items-center justify-center rounded-2xl border border-slate-200 bg-slate-50 text-slate-700"
-          >
-            <ScanLine class="h-8 w-8" />
-          </div>
-          <h3 class="text-2xl font-bold tracking-tight text-slate-900">
-            Ready for Next Visitor
-          </h3>
-          <p class="mt-2 max-w-md text-sm text-slate-600">
-            {{
-              requiresBadgePrinting
-                ? "Hold the attendee's QR ticket under the barcode scanner, paste a QR token above, or open the webcam scanner to validate entry and generate a printable A6 badge."
-                : "Hold the attendee's QR ticket under the barcode scanner, paste a QR token above, or open the webcam scanner for instant gate entry verification."
-            }}
-          </p>
-        </section>
-
-        <!-- Result State: SUCCESS (200 OK) — Fast QR Entry Mode -->
-        <section
-          v-else-if="scanResult.kind === 'success' && !requiresBadgePrinting"
-          role="status"
-          aria-live="polite"
-          class="rounded-xl border-2 border-emerald-700 bg-emerald-600 p-8 text-white shadow-sm"
-        >
-          <div class="flex flex-wrap items-start justify-between gap-4">
-            <div class="flex items-center gap-4">
-              <div
-                class="flex h-14 w-14 shrink-0 items-center justify-center rounded-full bg-white text-emerald-700"
-              >
-                <CheckCircle2 class="h-9 w-9" />
-              </div>
-              <div>
-                <p class="text-xs font-bold uppercase tracking-widest text-emerald-100">
-                  Fast QR Entry Verified
-                </p>
-                <h3 class="text-4xl font-extrabold tracking-tight text-white">
-                  Entry Approved
-                </h3>
-              </div>
-            </div>
-
-            <div class="flex flex-wrap items-center gap-2">
-              <span
-                class="inline-flex items-center rounded-lg border border-white/40 bg-slate-950/80 px-4 py-2 text-sm font-extrabold uppercase tracking-wider text-white"
-              >
-                {{ getBadgeRoleLabel(scanResult.badge) }}
-              </span>
-              <span
-                v-if="scanResult.badge.section"
-                class="inline-flex items-center rounded-lg border border-white/40 bg-emerald-700 px-3.5 py-2 text-sm font-bold tracking-wide text-white"
-              >
-                {{ scanResult.badge.section }}
-              </span>
-            </div>
-          </div>
-
-          <div class="mt-6 rounded-lg bg-white/10 p-5 backdrop-blur-xs">
-            <p class="text-xs font-semibold uppercase tracking-wider text-emerald-100">
-              Attendee
-            </p>
-            <p class="mt-1 text-3xl font-bold tracking-tight text-white">
-              {{ scanResult.badge.attendee_name }}
-            </p>
-            <p
-              v-if="scanResult.badge.attendee_company || scanResult.badge.attendee_title"
-              class="mt-1 text-base font-medium text-emerald-50"
-            >
-              <template v-if="scanResult.badge.attendee_title">
-                {{ scanResult.badge.attendee_title }}
-              </template>
-              <template v-if="scanResult.badge.attendee_title && scanResult.badge.attendee_company">
-                ·
-              </template>
-              <template v-if="scanResult.badge.attendee_company">
-                {{ scanResult.badge.attendee_company }}
-              </template>
-            </p>
-            <p class="mt-2 text-sm text-emerald-100">
-              {{ scanResult.badge.ticket_type_name }}
-              <template v-if="scanResult.badge.section">
-                · Section: {{ scanResult.badge.section }}
-              </template>
-              · {{ scanResult.badge.attendee_email }} · Checked in at
-              {{ formatTime(scanResult.badge.checked_in_at) }}
-            </p>
-            <div
-              v-if="scanResult.badge.perks && scanResult.badge.perks.length > 0"
-              class="mt-3 flex flex-wrap gap-1.5"
-            >
-              <span
-                v-for="perk in scanResult.badge.perks"
-                :key="perk"
-                class="rounded-md bg-white/15 px-2.5 py-0.5 text-xs font-medium text-white"
-              >
-                {{ perk }}
-              </span>
-            </div>
-          </div>
-
-          <div class="mt-6">
-            <button
-              type="button"
-              class="inline-flex min-h-14 w-full items-center justify-center gap-2 rounded-lg bg-white px-7 text-base font-bold text-emerald-900 shadow-xs hover:bg-emerald-50 cursor-pointer sm:w-auto"
-              @click="resetForNextVisitor"
-            >
-              <RotateCcw class="h-5 w-5" />
-              Next Visitor
-            </button>
-          </div>
-        </section>
-
-        <!-- Result State: SUCCESS (200 OK) — Badge Printing Mode -->
-        <section
-          v-else-if="scanResult.kind === 'success'"
-          role="status"
-          aria-live="polite"
-          class="rounded-xl border-2 border-emerald-600 bg-emerald-50 p-7"
-        >
-          <div class="flex flex-wrap items-start justify-between gap-4">
-            <div class="flex items-center gap-3">
-              <div
-                class="flex h-12 w-12 items-center justify-center rounded-full bg-emerald-600 text-white"
-              >
-                <CheckCircle2 class="h-7 w-7" />
-              </div>
-              <div>
-                <p class="text-xs font-bold uppercase tracking-widest text-emerald-800">
-                  Check-in Approved (200 OK)
-                </p>
-                <h3 class="text-3xl font-bold tracking-tight text-slate-900">
-                  {{ scanResult.badge.attendee_name }}
-                </h3>
-                <p
-                  v-if="scanResult.badge.attendee_company || scanResult.badge.attendee_title"
-                  class="mt-0.5 text-sm font-medium text-slate-700"
-                >
-                  <template v-if="scanResult.badge.attendee_title">
-                    {{ scanResult.badge.attendee_title }}
-                  </template>
-                  <template v-if="scanResult.badge.attendee_title && scanResult.badge.attendee_company">
-                    ·
-                  </template>
-                  <template v-if="scanResult.badge.attendee_company">
-                    {{ scanResult.badge.attendee_company }}
-                  </template>
-                </p>
-              </div>
-            </div>
-
-            <div class="flex flex-wrap items-center gap-2">
-              <span
-                class="inline-flex items-center rounded-lg bg-slate-900 px-3.5 py-1.5 text-sm font-extrabold uppercase tracking-wider text-white"
-              >
-                {{ getBadgeRoleLabel(scanResult.badge) }}
-              </span>
-              <span
-                v-if="scanResult.badge.section"
-                class="inline-flex items-center rounded-lg border border-emerald-700 bg-white px-3.5 py-1.5 text-sm font-bold tracking-wide text-emerald-900"
-              >
-                {{ scanResult.badge.section }}
-              </span>
-            </div>
-          </div>
-
-          <dl class="mt-6 grid gap-4 rounded-lg border border-emerald-200 bg-white p-4 sm:grid-cols-2 lg:grid-cols-4">
-            <div>
-              <dt class="text-xs font-medium uppercase tracking-wider text-slate-500">
-                Ticket Tier
-              </dt>
-              <dd class="mt-1 text-sm font-semibold text-slate-900">
-                {{ scanResult.badge.ticket_type_name }}
-              </dd>
-            </div>
-            <div>
-              <dt class="text-xs font-medium uppercase tracking-wider text-slate-500">
-                Section / Zone
-              </dt>
-              <dd class="mt-1 text-sm font-medium text-slate-900">
-                {{ scanResult.badge.section || '—' }}
-              </dd>
-            </div>
-            <div>
-              <dt class="text-xs font-medium uppercase tracking-wider text-slate-500">
-                Email
-              </dt>
-              <dd class="mt-1 truncate text-sm font-medium text-slate-900">
-                {{ scanResult.badge.attendee_email }}
-              </dd>
-            </div>
-            <div>
-              <dt class="text-xs font-medium uppercase tracking-wider text-slate-500">
-                Checked In At
-              </dt>
-              <dd class="mt-1 text-sm font-medium text-slate-900">
-                {{ formatDateTime(scanResult.badge.checked_in_at) }}
-              </dd>
-            </div>
-          </dl>
-
-          <div
-            v-if="scanResult.badge.perks && scanResult.badge.perks.length > 0"
-            class="mt-3 flex flex-wrap items-center gap-1.5"
-          >
-            <span class="text-xs font-semibold uppercase tracking-wider text-emerald-800">
-              Perks:
-            </span>
-            <span
-              v-for="perk in scanResult.badge.perks"
-              :key="perk"
-              class="rounded-md border border-emerald-200 bg-white px-2 py-0.5 text-xs font-medium text-emerald-900"
-            >
-              {{ perk }}
-            </span>
-          </div>
-
-          <div class="mt-6 flex flex-wrap items-center gap-3">
-            <button
-              type="button"
-              class="inline-flex min-h-12 items-center justify-center gap-2 rounded-lg bg-slate-900 px-6 text-sm font-semibold text-white hover:bg-slate-800 cursor-pointer"
-              @click="badgeModalOpen = true"
-            >
-              <FileText class="h-4 w-4" />
-              Preview &amp; Print Badge
-            </button>
-            <button
-              type="button"
-              class="inline-flex min-h-12 items-center justify-center gap-2 rounded-lg border border-emerald-700 bg-white px-6 text-sm font-semibold text-emerald-900 hover:bg-emerald-100/60 cursor-pointer"
-              @click="resetForNextVisitor"
-            >
-              <RotateCcw class="h-4 w-4" />
-              Next Visitor
-            </button>
-          </div>
-        </section>
-
-        <!-- Result State: ALREADY CHECKED IN (409 Conflict) -->
-        <section
-          v-else-if="scanResult.kind === 'already_checked_in'"
-          role="alert"
-          aria-live="assertive"
-          class="rounded-xl border-2 border-amber-600 bg-amber-50 p-7"
-        >
-          <div class="flex items-start gap-4">
-            <div
-              class="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-amber-600 text-white"
-            >
-              <AlertTriangle class="h-7 w-7" />
-            </div>
-            <div class="flex-1">
-              <p class="text-xs font-bold uppercase tracking-widest text-amber-800">
-                Duplicate Entry Detected (409 Conflict)
+          <!-- Session Metrics -->
+          <div class="grid grid-cols-2 gap-3">
+            <div class="rounded-lg border border-slate-200 bg-slate-50 p-3">
+              <p class="text-xs font-medium text-slate-500">{{ t('checkin.checkedInCount') }}</p>
+              <p class="mt-1 text-2xl font-bold text-emerald-700">
+                {{ approvedCount }}
               </p>
-              <h3 class="mt-1 text-2xl font-bold tracking-tight text-slate-900">
-                {{
-                  requiresBadgePrinting
-                    ? 'Badge Already Printed / Already Checked In'
-                    : 'Ticket Already Checked In'
-                }}
+            </div>
+            <div class="rounded-lg border border-slate-200 bg-slate-50 p-3">
+              <p class="text-xs font-medium text-slate-500">{{ t('checkin.blockedCount') }}</p>
+              <p class="mt-1 text-2xl font-bold text-slate-900">
+                {{ blockedCount }}
+              </p>
+            </div>
+          </div>
+
+          <!-- Recent Scans -->
+          <div>
+            <div class="mb-2 flex items-center justify-between">
+              <h3 class="text-xs font-semibold text-slate-600">
+                {{ t('checkin.recentScans') }}
               </h3>
-              <p class="mt-2 text-sm text-amber-950">
-                {{ scanResult.message }}
-              </p>
-              <p class="mt-2 font-mono text-xs text-amber-900/80 break-all">
-                QR: {{ scanResult.qrToken }}
-              </p>
-
-              <div class="mt-6">
-                <button
-                  type="button"
-                  class="inline-flex min-h-12 items-center justify-center gap-2 rounded-lg bg-slate-900 px-6 text-sm font-semibold text-white hover:bg-slate-800 cursor-pointer"
-                  @click="resetForNextVisitor"
-                >
-                  <RotateCcw class="h-4 w-4" />
-                  Next Visitor
-                </button>
-              </div>
+              <span class="text-xs text-slate-400">
+                {{ t('checkin.loggedCount', { count: store.scanHistory.length }) }}
+              </span>
             </div>
-          </div>
-        </section>
 
-        <!-- Result State: INVALID / WRONG EVENT (400 / 404 / 403) -->
-        <section
-          v-else-if="scanResult.kind === 'invalid'"
-          role="alert"
-          aria-live="assertive"
-          class="rounded-xl border-2 border-red-600 bg-red-50 p-7"
-        >
-          <div class="flex items-start gap-4">
             <div
-              class="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-red-600 text-white"
+              v-if="store.scanHistory.length === 0"
+              class="flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-200 py-8 text-center text-xs text-slate-400"
             >
-              <XCircle class="h-7 w-7" />
+              <Clock class="mb-2 h-5 w-5" />
+              {{ t('checkin.noScansYet') }}
             </div>
-            <div class="flex-1">
-              <p class="text-xs font-bold uppercase tracking-widest text-red-800">
-                Entry Denied
-              </p>
-              <h3 class="mt-1 text-2xl font-bold tracking-tight text-slate-900">
-                Invalid Ticket for This Event
-              </h3>
-              <p class="mt-2 text-sm text-red-950">
-                {{ scanResult.message }}
-              </p>
-              <p class="mt-2 font-mono text-xs text-red-900/80 break-all">
-                QR: {{ scanResult.qrToken }}
-              </p>
 
-              <div class="mt-6">
-                <button
-                  type="button"
-                  class="inline-flex min-h-12 items-center justify-center gap-2 rounded-lg bg-slate-900 px-6 text-sm font-semibold text-white hover:bg-slate-800 cursor-pointer"
-                  @click="resetForNextVisitor"
-                >
-                  <RotateCcw class="h-4 w-4" />
-                  Next Visitor
-                </button>
-              </div>
-            </div>
-          </div>
-        </section>
-      </div>
-
-      <!-- Right Column: Session Metrics & Recent Scans -->
-      <aside class="flex flex-col rounded-xl border border-slate-200 bg-white p-5">
-        <div class="grid grid-cols-2 gap-3 border-b border-slate-200 pb-4">
-          <div class="rounded-lg border border-slate-200 bg-slate-50 p-3">
-            <p class="text-xs font-medium text-slate-500">Checked In</p>
-            <p class="mt-1 text-2xl font-bold text-emerald-700">
-              {{ approvedCount }}
-            </p>
-          </div>
-          <div class="rounded-lg border border-slate-200 bg-slate-50 p-3">
-            <p class="text-xs font-medium text-slate-500">Blocked</p>
-            <p class="mt-1 text-2xl font-bold text-slate-900">
-              {{ blockedCount }}
-            </p>
-          </div>
-        </div>
-
-        <div class="mt-4 flex items-center justify-between">
-          <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-500">
-            Recent Scans
-          </h2>
-          <span class="text-xs text-slate-400">
-            {{ store.scanHistory.length }} logged
-          </span>
-        </div>
-
-        <div
-          v-if="store.scanHistory.length === 0"
-          class="flex flex-1 flex-col items-center justify-center py-10 text-center text-xs text-slate-400"
-        >
-          <Clock class="mb-2 h-5 w-5" />
-          No scans recorded in this session yet.
-        </div>
-
-        <ul v-else class="mt-3 flex-1 space-y-2 overflow-y-auto">
-          <li
-            v-for="item in store.scanHistory"
-            :key="item.id"
-            class="rounded-lg border border-slate-200 bg-slate-50/70 p-3"
-          >
-            <div class="flex items-center justify-between gap-2">
-              <span
-                class="inline-flex items-center gap-1.5 text-xs font-semibold"
-                :class="{
-                  'text-emerald-700': item.status === 'success',
-                  'text-amber-700': item.status === 'already_checked_in',
-                  'text-red-700': item.status === 'invalid',
-                }"
+            <ul v-else class="space-y-2">
+              <li
+                v-for="item in store.scanHistory"
+                :key="item.id"
+                class="rounded-lg border border-slate-200 bg-slate-50/70 p-3"
               >
-                <span
-                  class="h-2 w-2 rounded-full"
-                  :class="{
-                    'bg-emerald-600': item.status === 'success',
-                    'bg-amber-600': item.status === 'already_checked_in',
-                    'bg-red-600': item.status === 'invalid',
-                  }"
-                />
-                {{ item.label }}
-              </span>
-              <span class="font-mono text-[11px] text-slate-400">
-                {{ formatTime(item.timestamp) }}
-              </span>
-            </div>
-            <p class="mt-1 truncate text-xs text-slate-600">
-              {{ item.detail }}
-            </p>
-          </li>
-        </ul>
+                <div class="flex items-center justify-between gap-2">
+                  <span
+                    class="inline-flex items-center gap-1.5 text-xs font-semibold"
+                    :class="{
+                      'text-emerald-700': item.status === 'success',
+                      'text-amber-700': item.status === 'already_checked_in',
+                      'text-rose-700': item.status === 'invalid',
+                    }"
+                  >
+                    <span
+                      class="h-2 w-2 rounded-full"
+                      :class="{
+                        'bg-emerald-600': item.status === 'success',
+                        'bg-amber-600': item.status === 'already_checked_in',
+                        'bg-rose-600': item.status === 'invalid',
+                      }"
+                    />
+                    {{ item.label }}
+                  </span>
+                  <span class="font-mono text-[11px] text-slate-400">
+                    {{ formatTime(item.timestamp) }}
+                  </span>
+                </div>
+                <p class="mt-1 truncate text-xs text-slate-600">
+                  {{ item.detail }}
+                </p>
+              </li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="flex items-center gap-2 border-t border-slate-200 p-4">
+          <button
+            type="button"
+            class="inline-flex min-h-10 flex-1 items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+            @click="handleSwitchEvent"
+          >
+            <Unlock class="h-4 w-4" />
+            {{ t('checkin.switchEvent') }}
+          </button>
+          <button
+            type="button"
+            class="inline-flex min-h-10 flex-1 items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+            @click="handleSignOut"
+          >
+            <LogOut class="h-4 w-4" />
+            {{ t('checkin.signOut') }}
+          </button>
+        </div>
       </aside>
-    </main>
+    </div>
 
     <BadgePreviewModal
       v-if="requiresBadgePrinting"

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { useRoute } from 'vue-router'
 import { ArrowLeft, CheckCircle2, CreditCard, XCircle } from 'lucide-vue-next'
 import { extractApiErrorCode, extractApiErrorMessage } from '@/api/client'
@@ -12,6 +13,7 @@ import { formatDateTime, formatMoney } from '@/utils/format'
 
 type Step = 'attendee' | 'payment' | 'issued' | 'failed'
 
+const { t } = useI18n()
 const route = useRoute()
 const auth = useAuthStore()
 
@@ -30,7 +32,7 @@ const attendeeName = ref(auth.user?.name ?? '')
 const attendeeEmail = ref(auth.user?.email ?? '')
 const attendeeCompany = ref('')
 const attendeeTitle = ref('')
-const idempotencyKey = ref(crypto.randomUUID())
+const requestKey = ref(crypto.randomUUID())
 
 const collectCompanyInfo = computed(() => event.value?.settings?.collect_company_info === true)
 
@@ -52,19 +54,19 @@ async function loadCheckoutData(): Promise<void> {
     }
 
     if (!resolvedEventId) {
-      errorMessage.value = 'Missing event context for this ticket tier. Please select a ticket from an event page.'
+      errorMessage.value = t('checkout.missingEventContext')
       return
     }
 
     const types = await ticketingApi.listTicketTypes(resolvedEventId)
-    const match = types.find((t) => t.id === ticketTypeId.value) ?? null
+    const match = types.find((item) => item.id === ticketTypeId.value) ?? null
     if (!match) {
-      errorMessage.value = 'Ticket type not found or no longer active.'
+      errorMessage.value = t('checkout.tierNotFound')
       return
     }
     ticketType.value = match
   } catch (err) {
-    errorMessage.value = extractApiErrorMessage(err, 'Failed to load checkout details.')
+    errorMessage.value = extractApiErrorMessage(err, t('checkout.loadError'))
   } finally {
     loading.value = false
   }
@@ -77,17 +79,17 @@ const purchaseUnavailableReason = computed<string | null>(() => {
   if (tt.sales_starts_at) {
     const startMs = new Date(tt.sales_starts_at).getTime()
     if (!Number.isNaN(startMs) && now < startMs) {
-      return `Sales for this tier have not started yet. Sales open on ${formatDateTime(tt.sales_starts_at)}.`
+      return t('checkout.salesNotStartedReason', { date: formatDateTime(tt.sales_starts_at) })
     }
   }
   if (tt.sales_ends_at) {
     const endMs = new Date(tt.sales_ends_at).getTime()
     if (!Number.isNaN(endMs) && now > endMs) {
-      return 'Sales for this ticket tier have ended.'
+      return t('checkout.salesEndedReason')
     }
   }
   if (tt.remaining_quota <= 0) {
-    return 'This ticket tier is currently sold out.'
+    return t('checkout.soldOutReason')
   }
   return null
 })
@@ -97,20 +99,20 @@ function mapCheckoutError(err: unknown): string {
   switch (code) {
     case 'per_user_limit_reached':
       return ticketType.value?.max_per_user
-        ? `You have reached the per-person limit of ${ticketType.value.max_per_user} ticket(s) for this tier.`
-        : 'You have reached the maximum number of tickets allowed per person for this tier.'
+        ? t('errors.per_user_limit_reached_count', { max: ticketType.value.max_per_user })
+        : t('errors.per_user_limit_reached')
     case 'sales_not_started':
       return ticketType.value?.sales_starts_at
-        ? `Ticket sales have not started yet (opens ${formatDateTime(ticketType.value.sales_starts_at)}).`
-        : 'Ticket sales for this tier have not started yet.'
+        ? t('errors.sales_not_started_at', { date: formatDateTime(ticketType.value.sales_starts_at) })
+        : t('errors.sales_not_started')
     case 'sales_ended':
-      return 'Ticket sales for this tier have ended.'
+      return t('errors.sales_ended')
     case 'event_capacity_reached':
-      return 'This event has reached its total venue capacity and is no longer accepting new tickets.'
+      return t('errors.event_capacity_reached')
     case 'sold_out':
-      return 'This ticket tier is sold out.'
+      return t('errors.sold_out')
     default:
-      return extractApiErrorMessage(err, 'Unable to purchase ticket.')
+      return extractApiErrorMessage(err, t('checkout.purchaseError'))
   }
 }
 
@@ -127,7 +129,7 @@ async function handleReserveOrPurchase(): Promise<void> {
       attendee_email: attendeeEmail.value.trim(),
       attendee_company: collectCompanyInfo.value ? attendeeCompany.value.trim() || null : null,
       attendee_title: collectCompanyInfo.value ? attendeeTitle.value.trim() || null : null,
-      idempotency_key: idempotencyKey.value,
+      idempotency_key: requestKey.value,
     })
 
     if (ticket.status === 'issued' && ticket.qr_token) {
@@ -142,7 +144,7 @@ async function handleReserveOrPurchase(): Promise<void> {
       return
     }
 
-    errorMessage.value = `Unexpected ticket status: ${ticket.status}`
+    errorMessage.value = t('checkout.unexpectedStatus', { status: ticket.status })
   } catch (err) {
     errorMessage.value = mapCheckoutError(err)
   } finally {
@@ -168,11 +170,10 @@ async function handleConfirmPayment(): Promise<void> {
       return
     }
 
-    failureReason.value =
-      payment.failure_reason || 'Payment was declined and your ticket reservation was released.'
+    failureReason.value = payment.failure_reason || t('checkout.paymentDeclinedDefault')
     step.value = 'failed'
   } catch (err) {
-    errorMessage.value = extractApiErrorMessage(err, 'Payment confirmation failed.')
+    errorMessage.value = extractApiErrorMessage(err, t('checkout.paymentConfirmError'))
   } finally {
     submitting.value = false
   }
@@ -184,7 +185,7 @@ function resetCheckout(): void {
   failureReason.value = null
   errorMessage.value = null
   cardLast4.value = '4242'
-  idempotencyKey.value = crypto.randomUUID()
+  requestKey.value = crypto.randomUUID()
   step.value = 'attendee'
 }
 
@@ -198,7 +199,9 @@ onMounted(loadCheckoutData)
       class="inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 hover:text-slate-900"
     >
       <ArrowLeft class="h-4 w-4" />
-      <span>{{ event ? `Back to ${event.title}` : 'Back to events' }}</span>
+      <span>
+        {{ event ? t('checkout.backToEvent', { title: event.title }) : t('checkout.backToEvents') }}
+      </span>
     </RouterLink>
 
     <div v-if="loading" class="mt-6 h-64 animate-pulse rounded-lg border border-slate-200 bg-white p-6" />
@@ -215,7 +218,7 @@ onMounted(loadCheckoutData)
       <!-- Order summary header -->
       <div class="flex items-start justify-between gap-4 border-b border-slate-200 pb-4">
         <div>
-          <p class="text-xs font-medium uppercase tracking-wide text-slate-500">Ticket Checkout</p>
+          <p class="text-xs font-medium text-slate-500">{{ t('checkout.headerLabel') }}</p>
           <h1 class="mt-1 text-lg font-semibold text-slate-900">{{ ticketType.name }}</h1>
           <p v-if="event" class="text-sm text-slate-500">{{ event.title }} · {{ event.venue }}</p>
         </div>
@@ -224,9 +227,9 @@ onMounted(loadCheckoutData)
             {{ formatMoney(ticketType.price_minor, ticketType.currency) }}
           </p>
           <p class="text-xs text-slate-500">
-            {{ ticketType.remaining_quota }} left
+            {{ t('checkout.leftCount', { count: ticketType.remaining_quota }) }}
             <template v-if="ticketType.max_per_user">
-              · Max {{ ticketType.max_per_user }}/person
+              · {{ t('checkout.maxPerPersonShort', { max: ticketType.max_per_user }) }}
             </template>
           </p>
         </div>
@@ -252,7 +255,7 @@ onMounted(loadCheckoutData)
       <form v-if="step === 'attendee'" class="mt-5 space-y-4" @submit.prevent="handleReserveOrPurchase">
         <div>
           <label for="attendee-name" class="block text-sm font-medium text-slate-700">
-            Attendee full name
+            {{ t('checkout.attendeeName') }}
           </label>
           <input
             id="attendee-name"
@@ -267,7 +270,7 @@ onMounted(loadCheckoutData)
 
         <div>
           <label for="attendee-email" class="block text-sm font-medium text-slate-700">
-            Attendee email (PDF ticket delivery)
+            {{ t('checkout.attendeeEmail') }}
           </label>
           <input
             id="attendee-email"
@@ -284,7 +287,7 @@ onMounted(loadCheckoutData)
         <div v-if="collectCompanyInfo" class="grid gap-3 sm:grid-cols-2">
           <div>
             <label for="attendee-company" class="block text-sm font-medium text-slate-700">
-              Company / Organization (optional)
+              {{ t('checkout.companyOptional') }}
             </label>
             <input
               id="attendee-company"
@@ -293,13 +296,13 @@ onMounted(loadCheckoutData)
               type="text"
               autocomplete="organization"
               maxlength="150"
-              placeholder="Acme Robotics"
+              :placeholder="t('checkout.companyPlaceholder')"
               class="mt-1 block w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-slate-900 focus:outline-none"
             />
           </div>
           <div>
             <label for="attendee-title" class="block text-sm font-medium text-slate-700">
-              Job Title (optional)
+              {{ t('checkout.jobTitleOptional') }}
             </label>
             <input
               id="attendee-title"
@@ -308,7 +311,7 @@ onMounted(loadCheckoutData)
               type="text"
               autocomplete="organization-title"
               maxlength="120"
-              placeholder="Product Manager"
+              :placeholder="t('checkout.jobTitlePlaceholder')"
               class="mt-1 block w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-slate-900 focus:outline-none"
             />
           </div>
@@ -317,37 +320,37 @@ onMounted(loadCheckoutData)
         <button
           type="submit"
           :disabled="submitting || purchaseUnavailableReason !== null"
-          class="w-full rounded-md bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60"
+          class="w-full rounded-md bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60 cursor-pointer"
         >
           {{
             submitting
-              ? 'Processing...'
+              ? t('checkout.processing')
               : ticketType.price_minor === 0
-                ? 'Issue Free Ticket'
-                : 'Continue to Payment'
+                ? t('checkout.issueFreeTicket')
+                : t('checkout.continueToPayment')
           }}
         </button>
       </form>
 
-      <!-- Step 2: Dummy Payment Confirmation (Paid Tickets) -->
+      <!-- Step 2: Test Payment Confirmation (Paid Tickets) -->
       <form v-else-if="step === 'payment' && pendingTicket" class="mt-5 space-y-4" @submit.prevent="handleConfirmPayment">
         <div class="rounded-md border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600">
           <div class="flex items-center gap-2 font-medium text-slate-800">
             <CreditCard class="h-4 w-4" />
-            <span>Simulated Payment Gateway</span>
+            <span>{{ t('checkout.simulatedGateway') }}</span>
           </div>
           <p class="mt-1">
-            Enter 4 digits to simulate checkout:
+            {{ t('checkout.simulatedGatewayHintStart') }}
             <code class="rounded bg-white px-1.5 py-0.5 font-semibold text-emerald-700">4242</code>
-            succeeds,
+            {{ t('checkout.simulatedGatewaySucceeds') }}
             <code class="rounded bg-white px-1.5 py-0.5 font-semibold text-rose-700">0000</code>
-            declines and releases the reserved quota.
+            {{ t('checkout.simulatedGatewayDeclines') }}
           </p>
         </div>
 
         <div>
           <label for="card-last4" class="block text-sm font-medium text-slate-700">
-            Card last 4 digits
+            {{ t('checkout.cardLast4') }}
           </label>
           <input
             id="card-last4"
@@ -358,50 +361,21 @@ onMounted(loadCheckoutData)
             pattern="\d{4}"
             maxlength="4"
             required
-            class="mt-1 block w-full rounded-md border border-slate-300 bg-white px-3 py-2 font-mono text-sm tracking-widest text-slate-900 focus:border-slate-900 focus:outline-none"
+            class="mt-1 block w-full rounded-md border border-slate-300 bg-white px-3 py-2 font-mono text-sm text-slate-900 focus:border-slate-900 focus:outline-none"
             placeholder="4242"
           />
-        </div>
-
-        <div v-if="collectCompanyInfo" class="grid gap-3 sm:grid-cols-2">
-          <div>
-            <label for="attendee-company" class="block text-sm font-medium text-slate-700">
-              Company / Organization (optional)
-            </label>
-            <input
-              id="attendee-company"
-              v-model="attendeeCompany"
-              name="attendee_company"
-              type="text"
-              autocomplete="organization"
-              maxlength="150"
-              placeholder="Acme Robotics"
-              class="mt-1 block w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-slate-900 focus:outline-none"
-            />
-          </div>
-          <div>
-            <label for="attendee-title" class="block text-sm font-medium text-slate-700">
-              Job Title (optional)
-            </label>
-            <input
-              id="attendee-title"
-              v-model="attendeeTitle"
-              name="attendee_title"
-              type="text"
-              autocomplete="organization-title"
-              maxlength="120"
-              placeholder="Product Manager"
-              class="mt-1 block w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-slate-900 focus:outline-none"
-            />
-          </div>
         </div>
 
         <button
           type="submit"
           :disabled="submitting || purchaseUnavailableReason !== null"
-          class="w-full rounded-md bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60"
+          class="w-full rounded-md bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60 cursor-pointer"
         >
-          {{ submitting ? 'Confirming payment...' : `Pay ${formatMoney(ticketType.price_minor, ticketType.currency)}` }}
+          {{
+            submitting
+              ? t('checkout.confirmingPayment')
+              : t('checkout.payAmount', { amount: formatMoney(ticketType.price_minor, ticketType.currency) })
+          }}
         </button>
       </form>
 
@@ -409,12 +383,16 @@ onMounted(loadCheckoutData)
       <div v-else-if="step === 'issued' && issuedTicket" class="mt-6 text-center">
         <div class="inline-flex items-center gap-2 rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1 text-sm font-medium text-emerald-700">
           <CheckCircle2 class="h-4 w-4" />
-          <span>Ticket Issued</span>
+          <span>{{ t('checkout.ticketIssued') }}</span>
         </div>
 
         <p class="mt-3 text-sm text-slate-600">
-          Your QR pass has been issued for <strong>{{ issuedTicket.attendee_name }}</strong> and
-          emailed to <strong>{{ issuedTicket.attendee_email }}</strong>.
+          {{
+            t('checkout.ticketIssuedMessage', {
+              name: issuedTicket.attendee_name,
+              email: issuedTicket.attendee_email,
+            })
+          }}
         </p>
 
         <div v-if="issuedTicket.qr_token" class="mt-6 flex justify-center">
@@ -423,7 +401,7 @@ onMounted(loadCheckoutData)
 
         <div class="mt-5 flex items-center justify-center gap-3 text-xs text-slate-500">
           <StatusBadge :status="issuedTicket.status" />
-          <span class="font-mono">Ticket {{ issuedTicket.id }}</span>
+          <span class="font-mono">{{ t('checkout.ticketNumber', { id: issuedTicket.id }) }}</span>
         </div>
 
         <div class="mt-6 flex justify-center gap-3">
@@ -431,13 +409,13 @@ onMounted(loadCheckoutData)
             to="/my-tickets"
             class="rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800"
           >
-            View My Tickets
+            {{ t('checkout.viewMyTickets') }}
           </RouterLink>
           <RouterLink
             to="/"
             class="rounded-md border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
           >
-            Browse Events
+            {{ t('checkout.browseEvents') }}
           </RouterLink>
         </div>
       </div>
@@ -446,7 +424,7 @@ onMounted(loadCheckoutData)
       <div v-else-if="step === 'failed'" class="mt-6 text-center">
         <div class="inline-flex items-center gap-2 rounded-full border border-rose-200 bg-rose-50 px-3 py-1 text-sm font-medium text-rose-700">
           <XCircle class="h-4 w-4" />
-          <span>Payment Declined</span>
+          <span>{{ t('checkout.paymentDeclined') }}</span>
         </div>
 
         <p class="mt-3 text-sm text-slate-600">
@@ -456,16 +434,16 @@ onMounted(loadCheckoutData)
         <div class="mt-6 flex justify-center gap-3">
           <button
             type="button"
-            class="rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800"
+            class="rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 cursor-pointer"
             @click="resetCheckout"
           >
-            Try Again
+            {{ t('checkout.tryAgain') }}
           </button>
           <RouterLink
             to="/my-tickets"
             class="rounded-md border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
           >
-            My Tickets
+            {{ t('nav.myTickets') }}
           </RouterLink>
         </div>
       </div>

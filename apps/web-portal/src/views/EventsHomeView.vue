@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { ArrowRight, Calendar, MapPin, Search } from 'lucide-vue-next'
 import { extractApiErrorMessage } from '@/api/client'
 import { eventsApi } from '@/api/services'
@@ -7,6 +8,8 @@ import EventTypeBadge from '@/components/EventTypeBadge.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
 import type { EventItem } from '@/types/api'
 import { formatDateRange } from '@/utils/format'
+
+const { t } = useI18n()
 
 const events = ref<EventItem[]>([])
 const loading = ref(true)
@@ -30,7 +33,7 @@ async function loadEvents(): Promise<void> {
   try {
     events.value = await eventsApi.listPublished(50)
   } catch (err) {
-    errorMessage.value = extractApiErrorMessage(err, 'Failed to load published events.')
+    errorMessage.value = extractApiErrorMessage(err, t('home.loadError'))
   } finally {
     loading.value = false
   }
@@ -43,21 +46,21 @@ onMounted(loadEvents)
   <main class="mx-auto max-w-6xl px-4 py-8 sm:px-6">
     <div class="flex flex-col gap-4 border-b border-slate-200 pb-6 sm:flex-row sm:items-end sm:justify-between">
       <div>
-        <h1 class="text-2xl font-semibold tracking-tight text-slate-900">Upcoming Events</h1>
+        <h1 class="text-2xl font-semibold tracking-tight text-slate-900">{{ t('home.title') }}</h1>
         <p class="mt-1 text-sm text-slate-500">
-          Browse published exhibitions, explore exhibitor catalogs, and book tickets.
+          {{ t('home.subtitle') }}
         </p>
       </div>
 
       <div class="relative w-full sm:w-72">
-        <label for="event-search" class="sr-only">Search events</label>
+        <label for="event-search" class="sr-only">{{ t('home.searchLabel') }}</label>
         <Search class="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
         <input
           id="event-search"
           v-model="searchQuery"
           type="search"
           enterkeyhint="search"
-          placeholder="Search by title or venue..."
+          :placeholder="t('home.searchPlaceholder')"
           class="w-full rounded-md border border-slate-300 bg-white py-2 pl-9 pr-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
         />
       </div>
@@ -88,13 +91,9 @@ onMounted(loadEvents)
       v-else-if="filteredEvents.length === 0"
       class="mt-8 rounded-lg border border-slate-200 bg-white px-6 py-12 text-center"
     >
-      <p class="text-sm font-medium text-slate-900">No published events found</p>
+      <p class="text-sm font-medium text-slate-900">{{ t('home.emptyTitle') }}</p>
       <p class="mt-1 text-sm text-slate-500">
-        {{
-          searchQuery
-            ? 'Try adjusting your search query.'
-            : 'Published events will appear here once created by an organizer.'
-        }}
+        {{ searchQuery ? t('home.emptySearchHint') : t('home.emptyDefaultHint') }}
       </p>
     </div>
 
@@ -134,7 +133,7 @@ onMounted(loadEvents)
               <span class="truncate">{{ event.venue }}</span>
             </div>
             <span class="inline-flex shrink-0 items-center gap-1 font-medium text-slate-900">
-              View
+              {{ t('common.view') }}
               <ArrowRight class="h-3.5 w-3.5" />
             </span>
           </div>

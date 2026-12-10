@@ -1,3 +1,5 @@
+import { getIntlLocale, i18n } from '@/i18n'
+
 export function formatDateRange(startsAt: string, endsAt: string): string {
   const start = new Date(startsAt)
   const end = new Date(endsAt)
@@ -5,11 +7,12 @@ export function formatDateRange(startsAt: string, endsAt: string): string {
     return `${startsAt} – ${endsAt}`
   }
 
+  const intlLocale = getIntlLocale()
   const sameYear = start.getFullYear() === end.getFullYear()
   const sameDay =
     sameYear && start.getMonth() === end.getMonth() && start.getDate() === end.getDate()
 
-  const dateFmt = new Intl.DateTimeFormat('en-US', {
+  const dateFmt = new Intl.DateTimeFormat(intlLocale, {
     month: 'short',
     day: 'numeric',
     year: 'numeric',
@@ -19,7 +22,7 @@ export function formatDateRange(startsAt: string, endsAt: string): string {
     return dateFmt.format(start)
   }
 
-  const startFmt = new Intl.DateTimeFormat('en-US', {
+  const startFmt = new Intl.DateTimeFormat(intlLocale, {
     month: 'short',
     day: 'numeric',
     ...(sameYear ? {} : { year: 'numeric' }),
@@ -33,7 +36,7 @@ export function formatDateTime(iso: string): string {
   if (Number.isNaN(d.getTime())) {
     return iso
   }
-  return new Intl.DateTimeFormat('en-US', {
+  return new Intl.DateTimeFormat(getIntlLocale(), {
     month: 'short',
     day: 'numeric',
     year: 'numeric',
@@ -44,11 +47,11 @@ export function formatDateTime(iso: string): string {
 
 export function formatMoney(amountMinor: number, currency: string): string {
   if (amountMinor === 0) {
-    return 'Free'
+    return i18n.global.t('common.free')
   }
   const major = amountMinor / 100
   try {
-    return new Intl.NumberFormat('en-US', {
+    return new Intl.NumberFormat(getIntlLocale(), {
       style: 'currency',
       currency: currency.toUpperCase(),
       minimumFractionDigits: 2,
@@ -63,7 +66,7 @@ export function formatAttributeValue(value: unknown): string {
     return value.map((item) => formatAttributeValue(item)).join(', ')
   }
   if (typeof value === 'boolean') {
-    return value ? 'Yes' : 'No'
+    return value ? i18n.global.t('common.yes') : i18n.global.t('common.no')
   }
   if (value === null || value === undefined) {
     return '—'

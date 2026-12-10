@@ -8,11 +8,11 @@
   html {
     font-family: var(--font-sans);
     color: #0f172a;
-    background-color: #f1f5f9;
+    background-color: #f8fafc;
   }
 }
 
-/* Native <dialog> modal scroll containment & backdrop (Modern Web Guidance) */
+/* Native <dialog> modal scroll containment & backdrop */
 dialog:modal {
   overscroll-behavior: contain;
 }
@@ -21,4 +21,127 @@ dialog::backdrop {
   background-color: rgb(15 23 42 / 0.55);
   overflow: hidden;
   overscroll-behavior: contain;
+}
+
+/* Visitor kiosk state transition (compositor-only, respects reduced motion) */
+.kiosk-stage-enter-active,
+.kiosk-stage-leave-active {
+  transition: opacity 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.kiosk-stage-enter-from {
+  opacity: 0;
+  transform: translateY(8px) scale(0.985);
+}
+
+.kiosk-stage-leave-to {
+  opacity: 0;
+  transform: translateY(-6px) scale(0.99);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .kiosk-stage-enter-active,
+  .kiosk-stage-leave-active {
+    transition: opacity 140ms ease;
+  }
+
+  .kiosk-stage-enter-from,
+  .kiosk-stage-leave-to {
+    transform: none;
+  }
+}
+
+@keyframes kiosk-scan-beam {
+  0%,
+  100% {
+    transform: translateY(-34px);
+    opacity: 0.45;
+  }
+  50% {
+    transform: translateY(34px);
+    opacity: 1;
+  }
+}
+
+@keyframes kiosk-ring-pulse {
+  0% {
+    transform: scale(0.96);
+    opacity: 0.55;
+  }
+  70% {
+    transform: scale(1.12);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.12);
+    opacity: 0;
+  }
+}
+
+@keyframes kiosk-pop-in {
+  0% {
+    transform: scale(0.84);
+    opacity: 0;
+  }
+  70% {
+    transform: scale(1.04);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+@keyframes kiosk-check-draw {
+  0% {
+    stroke-dashoffset: 48;
+  }
+  100% {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes kiosk-badge-float {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(4px);
+  }
+}
+
+.kiosk-scan-beam {
+  @media (prefers-reduced-motion: no-preference) {
+    animation: kiosk-scan-beam 2.4s ease-in-out infinite;
+  }
+}
+
+.kiosk-ring-pulse {
+  opacity: 0;
+  @media (prefers-reduced-motion: no-preference) {
+    animation: kiosk-ring-pulse 2.6s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+  }
+}
+
+.kiosk-pop-in {
+  @media (prefers-reduced-motion: no-preference) {
+    animation: kiosk-pop-in 380ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+}
+
+.kiosk-check-path {
+  stroke-dasharray: 48;
+  stroke-dashoffset: 0;
+  @media (prefers-reduced-motion: no-preference) {
+    animation: kiosk-check-draw 420ms 120ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+}
+
+.kiosk-badge-float {
+  @media (prefers-reduced-motion: no-preference) {
+    animation: kiosk-badge-float 2.2s ease-in-out infinite;
+  }
 }

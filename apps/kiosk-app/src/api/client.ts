@@ -3,6 +3,7 @@ import axios, {
   type AxiosInstance,
   type InternalAxiosRequestConfig,
 } from 'axios'
+import { i18n } from '@/i18n'
 import type { AuthTokenBundle } from '@/types/kiosk'
 
 const API_BASE_URL = (
@@ -135,8 +136,8 @@ export function extractApiError(error: unknown): ParsedApiError {
       validationMessage ||
       data?.message ||
       (status === null
-        ? 'Cannot reach the Xhibia API gateway. Check network connectivity.'
-        : `Request failed with status ${status}.`)
+        ? i18n.global.t('setup.networkError')
+        : `HTTP ${status}`)
 
     return {
       status,
@@ -156,6 +157,6 @@ export function extractApiError(error: unknown): ParsedApiError {
   return {
     status: null,
     code: 'unknown_error',
-    message: 'An unexpected error occurred.',
+    message: i18n.global.t('setup.unexpectedError'),
   }
 }

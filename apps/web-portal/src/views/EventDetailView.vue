@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { useRoute } from 'vue-router'
 import {
   ArrowLeft,
@@ -19,6 +20,7 @@ import { formatAttributeValue, formatDateRange, formatDateTime, formatMoney } fr
 
 type TabKey = 'tickets' | 'exhibitors' | 'products'
 
+const { t } = useI18n()
 const route = useRoute()
 const slug = computed(() => String(route.params.slug ?? ''))
 
@@ -33,16 +35,16 @@ const selectedCategory = ref('')
 const loading = ref(true)
 const errorMessage = ref<string | null>(null)
 
-const tabs: ReadonlyArray<{ key: TabKey; label: string }> = [
-  { key: 'tickets', label: 'Tickets' },
-  { key: 'exhibitors', label: 'Exhibitors' },
-  { key: 'products', label: 'Products' },
-]
+const tabs = computed<ReadonlyArray<{ key: TabKey; label: string }>>(() => [
+  { key: 'tickets', label: t('eventDetail.tabs.tickets') },
+  { key: 'exhibitors', label: t('eventDetail.tabs.exhibitors') },
+  { key: 'products', label: t('eventDetail.tabs.products') },
+])
 
 const hasExhibitors = computed(() => event.value?.settings?.has_exhibitors ?? true)
 
 const visibleTabs = computed(() =>
-  hasExhibitors.value ? tabs : tabs.filter((tab) => tab.key === 'tickets'),
+  hasExhibitors.value ? tabs.value : tabs.value.filter((tab) => tab.key === 'tickets'),
 )
 
 const categories = computed(() => {
@@ -152,7 +154,7 @@ async function loadEventDetail(): Promise<void> {
     exhibitors.value = loadedExhibitors
     products.value = loadedProducts
   } catch (err) {
-    errorMessage.value = extractApiErrorMessage(err, 'Event not found or unavailable.')
+    errorMessage.value = extractApiErrorMessage(err, t('eventDetail.loadError'))
   } finally {
     loading.value = false
   }
@@ -169,7 +171,7 @@ watch(slug, loadEventDetail)
       class="inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 hover:text-slate-900"
     >
       <ArrowLeft class="h-4 w-4" />
-      <span>All events</span>
+      <span>{{ t('eventDetail.backToAll') }}</span>
     </RouterLink>
 
     <div
@@ -192,7 +194,7 @@ watch(slug, loadEventDetail)
             <StatusBadge :status="event.status" />
             <EventTypeBadge :type="event.event_type" />
           </div>
-          <span class="font-mono text-xs text-slate-400">ID: {{ event.id }}</span>
+          <span class="font-mono text-xs text-slate-400">/{{ event.slug }}</span>
         </div>
 
         <h1 class="mt-3 text-2xl font-semibold tracking-tight text-slate-900">
@@ -219,7 +221,7 @@ watch(slug, loadEventDetail)
       <section class="mt-6">
         <div
           role="tablist"
-          aria-label="Event sections"
+          :aria-label="t('eventDetail.sectionsAria')"
           class="flex flex-nowrap gap-1 overflow-x-auto border-b border-slate-200"
         >
           <button
@@ -230,7 +232,7 @@ watch(slug, loadEventDetail)
             role="tab"
             :aria-selected="activeTab === tab.key"
             :tabindex="activeTab === tab.key ? 0 : -1"
-            class="inline-flex shrink-0 items-center gap-2 px-4 py-3 text-sm font-medium text-slate-600 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-slate-900 aria-selected:text-slate-900"
+            class="inline-flex shrink-0 items-center gap-2 px-4 py-3 text-sm font-medium text-slate-600 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-slate-900 aria-selected:text-slate-900 cursor-pointer"
             @click="activeTab = tab.key"
             @keydown="handleTabKeydown($event, idx)"
           >
@@ -261,7 +263,7 @@ watch(slug, loadEventDetail)
               v-if="ticketTypes.length === 0"
               class="rounded-lg border border-slate-200 bg-white px-6 py-10 text-center text-sm text-slate-500"
             >
-              No active ticket tiers available for this event yet.
+              {{ t('eventDetail.noTickets') }}
             </div>
 
             <div v-else class="space-y-3">
@@ -274,7 +276,7 @@ watch(slug, loadEventDetail)
                   <div class="flex flex-wrap items-center gap-2">
                     <h2 class="text-base font-semibold text-slate-900">{{ tt.name }}</h2>
                     <span
-                      class="rounded bg-slate-900 px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wide text-white"
+                      class="rounded bg-slate-900 px-2 py-0.5 text-xs font-medium text-white"
                     >
                       {{ tt.badge_label || tt.name }}
                     </span>
@@ -286,28 +288,28 @@ watch(slug, loadEventDetail)
                     </span>
                   </div>
                   <p class="text-sm text-slate-500">
-                    {{ tt.remaining_quota }} of {{ tt.quota }} remaining
+                    {{ t('eventDetail.remainingQuota', { remaining: tt.remaining_quota, total: tt.quota }) }}
                     <span v-if="tt.max_per_user" class="ml-1.5 text-xs text-slate-500">
-                      · Max {{ tt.max_per_user }} per person
+                      · {{ t('eventDetail.maxPerPerson', { max: tt.max_per_user }) }}
                     </span>
                   </p>
                   <p
                     v-if="getTicketSaleState(tt) === 'not_started' && tt.sales_starts_at"
                     class="text-xs font-medium text-amber-700"
                   >
-                    Sales open {{ formatDateTime(tt.sales_starts_at) }}
+                    {{ t('eventDetail.salesOpen', { date: formatDateTime(tt.sales_starts_at) }) }}
                   </p>
                   <p
                     v-else-if="getTicketSaleState(tt) === 'ended' && tt.sales_ends_at"
                     class="text-xs text-slate-500"
                   >
-                    Sales closed {{ formatDateTime(tt.sales_ends_at) }}
+                    {{ t('eventDetail.salesClosed', { date: formatDateTime(tt.sales_ends_at) }) }}
                   </p>
                   <p
                     v-else-if="tt.sales_ends_at"
                     class="text-xs text-slate-500"
                   >
-                    Sales close {{ formatDateTime(tt.sales_ends_at) }}
+                    {{ t('eventDetail.salesClose', { date: formatDateTime(tt.sales_ends_at) }) }}
                   </p>
                   <ul
                     v-if="tt.perks && tt.perks.length > 0"
@@ -336,7 +338,7 @@ watch(slug, loadEventDetail)
                     }"
                     class="inline-flex items-center rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800"
                   >
-                    {{ tt.price_minor === 0 ? 'Get Ticket' : 'Buy Ticket' }}
+                    {{ tt.price_minor === 0 ? t('eventDetail.getTicket') : t('eventDetail.buyTicket') }}
                   </RouterLink>
                   <button
                     v-else-if="getTicketSaleState(tt) === 'not_started'"
@@ -344,7 +346,7 @@ watch(slug, loadEventDetail)
                     disabled
                     class="cursor-not-allowed rounded-md border border-amber-200 bg-amber-50 px-4 py-2 text-sm font-medium text-amber-800"
                   >
-                    Sales Not Started
+                    {{ t('eventDetail.salesNotStarted') }}
                   </button>
                   <button
                     v-else-if="getTicketSaleState(tt) === 'ended'"
@@ -352,7 +354,7 @@ watch(slug, loadEventDetail)
                     disabled
                     class="cursor-not-allowed rounded-md border border-slate-200 bg-slate-100 px-4 py-2 text-sm font-medium text-slate-500"
                   >
-                    Sales Ended
+                    {{ t('eventDetail.salesEnded') }}
                   </button>
                   <button
                     v-else
@@ -360,7 +362,7 @@ watch(slug, loadEventDetail)
                     disabled
                     class="cursor-not-allowed rounded-md border border-slate-200 bg-slate-100 px-4 py-2 text-sm font-medium text-slate-400"
                   >
-                    Sold Out
+                    {{ t('eventDetail.soldOut') }}
                   </button>
                 </div>
               </div>
@@ -380,7 +382,7 @@ watch(slug, loadEventDetail)
               v-if="exhibitors.length === 0"
               class="rounded-lg border border-slate-200 bg-white px-6 py-10 text-center text-sm text-slate-500"
             >
-              No approved exhibitors listed for this event yet.
+              {{ t('eventDetail.noExhibitors') }}
             </div>
 
             <div v-else class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
@@ -398,7 +400,7 @@ watch(slug, loadEventDetail)
                       v-if="exhibitor.booth_number"
                       class="shrink-0 rounded border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-xs font-medium text-slate-700"
                     >
-                      Booth {{ exhibitor.booth_number }}
+                      {{ t('eventDetail.booth', { number: exhibitor.booth_number }) }}
                     </span>
                   </div>
                   <p v-if="exhibitor.description" class="mt-2 text-sm text-slate-600">
@@ -413,7 +415,7 @@ watch(slug, loadEventDetail)
                     rel="noopener noreferrer"
                     class="inline-flex items-center gap-1 text-xs font-medium text-slate-700 hover:text-slate-900"
                   >
-                    <span>Visit website</span>
+                    <span>{{ t('eventDetail.visitWebsite') }}</span>
                     <ExternalLink class="h-3.5 w-3.5" />
                   </a>
                 </div>
@@ -422,7 +424,7 @@ watch(slug, loadEventDetail)
           </div>
         </div>
 
-        <!-- MongoDB Products Catalog Panel -->
+        <!-- Products Catalog Panel -->
         <div
           v-if="hasExhibitors"
           role="tabpanel"
@@ -434,21 +436,21 @@ watch(slug, loadEventDetail)
               <button
                 type="button"
                 :class="[
-                  'rounded-md border px-3 py-1.5 text-xs font-medium',
+                  'rounded-md border px-3 py-1.5 text-xs font-medium cursor-pointer',
                   selectedCategory === ''
                     ? 'border-slate-900 bg-slate-900 text-white'
                     : 'border-slate-200 bg-white text-slate-700 hover:border-slate-400',
                 ]"
                 @click="selectedCategory = ''"
               >
-                All categories
+                {{ t('eventDetail.allCategories') }}
               </button>
               <button
                 v-for="cat in categories"
                 :key="cat"
                 type="button"
                 :class="[
-                  'rounded-md border px-3 py-1.5 text-xs font-medium capitalize',
+                  'rounded-md border px-3 py-1.5 text-xs font-medium capitalize cursor-pointer',
                   selectedCategory === cat
                     ? 'border-slate-900 bg-slate-900 text-white'
                     : 'border-slate-200 bg-white text-slate-700 hover:border-slate-400',
@@ -463,7 +465,7 @@ watch(slug, loadEventDetail)
               v-if="filteredProducts.length === 0"
               class="rounded-lg border border-slate-200 bg-white px-6 py-10 text-center text-sm text-slate-500"
             >
-              No products in this catalog yet.
+              {{ t('eventDetail.noProducts') }}
             </div>
 
             <div v-else class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
@@ -492,7 +494,7 @@ watch(slug, loadEventDetail)
                   >
                     {{ exhibitorMap.get(product.exhibitor_id)?.company_name }}
                     <template v-if="exhibitorMap.get(product.exhibitor_id)?.booth_number">
-                      · Booth {{ exhibitorMap.get(product.exhibitor_id)?.booth_number }}
+                      · {{ t('eventDetail.booth', { number: exhibitorMap.get(product.exhibitor_id)?.booth_number }) }}
                     </template>
                   </p>
 
@@ -501,7 +503,7 @@ watch(slug, loadEventDetail)
                   </p>
                 </div>
 
-                <!-- Dynamic schemaless MongoDB attributes -->
+                <!-- Dynamic product attributes -->
                 <dl
                   v-if="Object.keys(product.attributes).length > 0"
                   class="mt-4 divide-y divide-slate-100 rounded-md border border-slate-100 bg-slate-50/70 px-3 py-1 text-xs"

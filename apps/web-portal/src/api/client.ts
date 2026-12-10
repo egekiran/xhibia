@@ -1,4 +1,5 @@
 import axios, { AxiosError, type InternalAxiosRequestConfig } from 'axios'
+import { i18n } from '@/i18n'
 import type { ApiEnvelope, AuthTokenBundle } from '@/types/api'
 
 const ACCESS_TOKEN_KEY = 'xhibia_access_token'
@@ -123,7 +124,27 @@ export function extractApiErrorCode(err: unknown): string | null {
   return null
 }
 
-export function extractApiErrorMessage(err: unknown, fallback = 'Request failed. Please try again.'): string {
+const TRANSLATED_ERROR_CODES = new Set([
+  'sales_not_started',
+  'sales_ended',
+  'per_user_limit_reached',
+  'event_capacity_reached',
+  'staff_quota_exceeded',
+  'invitee_quota_exceeded',
+  'duplicate_staff_email',
+  'duplicate_invitee_email',
+  'already_checked_in',
+  'sold_out',
+  'forbidden',
+  'invalid_input',
+])
+
+export function extractApiErrorMessage(err: unknown, fallback?: string): string {
+  const code = extractApiErrorCode(err)
+  if (code && TRANSLATED_ERROR_CODES.has(code)) {
+    return i18n.global.t(`errors.${code}`)
+  }
+
   if (axios.isAxiosError(err)) {
     const data = err.response?.data as
       | { message?: string; detail?: string; errors?: Record<string, string[]> }
@@ -144,5 +165,5 @@ export function extractApiErrorMessage(err: unknown, fallback = 'Request failed.
   if (err instanceof Error && err.message) {
     return err.message
   }
-  return fallback
+  return fallback ?? i18n.global.t('errors.generic')
 }

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 import { Eye, EyeOff } from 'lucide-vue-next'
 import { extractApiErrorMessage } from '@/api/client'
@@ -8,6 +9,7 @@ import { useAuthStore } from '@/stores/auth'
 const auth = useAuthStore()
 const router = useRouter()
 const route = useRoute()
+const { t } = useI18n()
 
 const email = ref('')
 const password = ref('')
@@ -21,7 +23,7 @@ async function handleSubmit(): Promise<void> {
     const redirect = typeof route.query.redirect === 'string' ? route.query.redirect : '/'
     await router.push(redirect)
   } catch (err) {
-    errorMessage.value = extractApiErrorMessage(err, 'Invalid email or password.')
+    errorMessage.value = extractApiErrorMessage(err, t('auth.invalidCredentials'))
   }
 }
 </script>
@@ -29,9 +31,9 @@ async function handleSubmit(): Promise<void> {
 <template>
   <div class="mx-auto max-w-md px-4 py-14">
     <div class="rounded-lg border border-slate-200 bg-white p-6">
-      <h1 class="text-xl font-semibold text-slate-900">Sign in to Xhibia</h1>
+      <h1 class="text-xl font-semibold text-slate-900">{{ t('auth.loginTitle') }}</h1>
       <p class="mt-1 text-sm text-slate-500">
-        Access your tickets, QR passes, and management tools.
+        {{ t('auth.loginSubtitle') }}
       </p>
 
       <div
@@ -44,7 +46,9 @@ async function handleSubmit(): Promise<void> {
 
       <form class="mt-5 space-y-4" @submit.prevent="handleSubmit">
         <div>
-          <label for="login-email" class="block text-sm font-medium text-slate-700">Email</label>
+          <label for="login-email" class="block text-sm font-medium text-slate-700">
+            {{ t('auth.email') }}
+          </label>
           <input
             id="login-email"
             v-model="email"
@@ -55,13 +59,13 @@ async function handleSubmit(): Promise<void> {
             enterkeyhint="next"
             required
             class="mt-1 block w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
-            placeholder="you@example.com"
+            :placeholder="t('auth.emailPlaceholder')"
           />
         </div>
 
         <div>
           <label for="login-password" class="block text-sm font-medium text-slate-700">
-            Password
+            {{ t('auth.password') }}
           </label>
           <div class="relative mt-1">
             <input
@@ -76,8 +80,8 @@ async function handleSubmit(): Promise<void> {
             />
             <button
               type="button"
-              :aria-label="showPassword ? 'Hide password' : 'Show password'"
-              class="absolute inset-y-0 right-0 flex items-center px-3 text-slate-500 hover:text-slate-800"
+              :aria-label="showPassword ? t('auth.hidePassword') : t('auth.showPassword')"
+              class="absolute inset-y-0 right-0 flex items-center px-3 text-slate-500 hover:text-slate-800 cursor-pointer"
               @click="showPassword = !showPassword"
             >
               <EyeOff v-if="showPassword" class="h-4 w-4" />
@@ -89,16 +93,16 @@ async function handleSubmit(): Promise<void> {
         <button
           type="submit"
           :disabled="auth.loading"
-          class="w-full rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60"
+          class="w-full rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60 cursor-pointer"
         >
-          {{ auth.loading ? 'Signing in...' : 'Sign in' }}
+          {{ auth.loading ? t('auth.signingIn') : t('auth.signInButton') }}
         </button>
       </form>
 
       <p class="mt-5 text-center text-sm text-slate-600">
-        New to Xhibia?
+        {{ t('auth.newToXhibia') }}
         <RouterLink to="/register" class="font-medium text-slate-900 underline underline-offset-2">
-          Create an account
+          {{ t('auth.createAccountLink') }}
         </RouterLink>
       </p>
     </div>

@@ -1,5 +1,6 @@
 import { jsPDF } from 'jspdf'
 import QRCode from 'qrcode'
+import { getIntlLocale } from '@/i18n'
 import type { DeskBadge } from '@/types/api'
 
 export interface GeneratedBadgePdf {
@@ -24,7 +25,7 @@ function formatBadgeTimestamp(iso: string | null): string {
   if (Number.isNaN(date.getTime())) {
     return iso
   }
-  return new Intl.DateTimeFormat('en-US', {
+  return new Intl.DateTimeFormat(getIntlLocale(), {
     dateStyle: 'medium',
     timeStyle: 'short',
   }).format(date)
@@ -71,7 +72,7 @@ export async function generateDeskBadgePdf(
   const wrappedTitle = doc.splitTextToSize(eventTitle.toUpperCase(), pageWidth - 18) as string[]
   doc.text(wrappedTitle.slice(0, 2), pageWidth / 2, 26.5, { align: 'center' })
 
-  // High-contrast uppercase badge role banner (thermal-printer friendly)
+  // High-contrast badge role banner (thermal-printer friendly)
   const primaryLabel = (badge.badge_label || badge.ticket_type_name || 'VISITOR')
     .trim()
     .toUpperCase()

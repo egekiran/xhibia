@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { computed } from 'vue'
+import { useI18n } from 'vue-i18n'
 import {
   AlertCircle,
   CheckCircle2,
@@ -12,9 +14,9 @@ import {
 import type { EventType } from '@/types/api'
 import { formatEventTypeLabel } from '@/utils/eventTypes'
 import {
-  BADGE_LABEL_PRESETS,
   createEmptySegmentDraft,
   createPresetSegmentDrafts,
+  getBadgeLabelPresets,
   MAX_PERKS_PER_SEGMENT,
   normalizeNumericInput,
   type TicketSegmentDraft,
@@ -34,6 +36,9 @@ const props = withDefaults(
 const emit = defineEmits<{
   'update:modelValue': [value: TicketSegmentDraft[]]
 }>()
+
+const { t } = useI18n()
+const badgeLabelPresets = computed(() => getBadgeLabelPresets())
 
 function addSegment(): void {
   emit('update:modelValue', [...props.modelValue, createEmptySegmentDraft()])
@@ -80,10 +85,10 @@ function countAdvancedFields(draft: TicketSegmentDraft): number {
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div>
         <p class="text-sm font-medium text-slate-900">
-          Ticket Segments ({{ modelValue.length }})
+          {{ t('segments.headerTitle', { count: modelValue.length }) }}
         </p>
         <p class="text-xs text-slate-500">
-          Configure initial ticket tiers now, or leave empty to add tiers later.
+          {{ t('segments.headerHint') }}
         </p>
       </div>
 
@@ -95,7 +100,7 @@ function countAdvancedFields(draft: TicketSegmentDraft): number {
           @click="loadPresetTiers"
         >
           <Layers class="h-3.5 w-3.5" />
-          <span>Load {{ formatEventTypeLabel(eventType) }} Presets</span>
+          <span>{{ t('segments.loadTypePresets', { type: formatEventTypeLabel(eventType) }) }}</span>
         </button>
         <button
           type="button"
@@ -104,7 +109,7 @@ function countAdvancedFields(draft: TicketSegmentDraft): number {
           @click="addSegment"
         >
           <Plus class="h-3.5 w-3.5" />
-          <span>Add Segment</span>
+          <span>{{ t('segments.addSegment') }}</span>
         </button>
       </div>
     </div>
@@ -113,9 +118,9 @@ function countAdvancedFields(draft: TicketSegmentDraft): number {
       v-if="modelValue.length === 0"
       class="rounded-md border border-dashed border-slate-300 bg-slate-50/70 px-4 py-8 text-center"
     >
-      <p class="text-sm font-medium text-slate-700">No ticket segments added yet</p>
+      <p class="text-sm font-medium text-slate-700">{{ t('segments.emptyTitle') }}</p>
       <p class="mt-1 text-xs text-slate-500">
-        Load starter presets for a {{ formatEventTypeLabel(eventType).toLowerCase() }} event or add a custom tier.
+        {{ t('segments.emptyHint', { type: formatEventTypeLabel(eventType) }) }}
       </p>
       <div class="mt-3 flex flex-wrap justify-center gap-2">
         <button
@@ -125,7 +130,7 @@ function countAdvancedFields(draft: TicketSegmentDraft): number {
           @click="loadPresetTiers"
         >
           <Layers class="h-3.5 w-3.5" />
-          <span>Load Preset Tiers</span>
+          <span>{{ t('segments.loadPresetTiers') }}</span>
         </button>
         <button
           type="button"
@@ -134,7 +139,7 @@ function countAdvancedFields(draft: TicketSegmentDraft): number {
           @click="addSegment"
         >
           <Plus class="h-3.5 w-3.5" />
-          <span>Add Custom Tier</span>
+          <span>{{ t('segments.addCustomTier') }}</span>
         </button>
       </div>
     </div>
@@ -154,22 +159,22 @@ function countAdvancedFields(draft: TicketSegmentDraft): number {
       >
         <div class="mb-3 flex items-center justify-between gap-2">
           <div class="flex items-center gap-2">
-            <span class="text-xs font-semibold uppercase tracking-wide text-slate-500">
-              Segment {{ idx + 1 }}
+            <span class="text-xs font-semibold text-slate-600">
+              {{ t('segments.segmentNumber', { number: idx + 1 }) }}
             </span>
             <span
               v-if="draft.status === 'created'"
               class="inline-flex items-center gap-1 rounded bg-emerald-100 px-2 py-0.5 text-[11px] font-medium text-emerald-800"
             >
               <CheckCircle2 class="h-3 w-3" />
-              Created
+              {{ t('segments.created') }}
             </span>
             <span
               v-else-if="draft.status === 'failed'"
               class="inline-flex items-center gap-1 rounded bg-rose-100 px-2 py-0.5 text-[11px] font-medium text-rose-800"
             >
               <AlertCircle class="h-3 w-3" />
-              Failed — Retry Needed
+              {{ t('segments.failedRetry') }}
             </span>
           </div>
 
@@ -177,12 +182,12 @@ function countAdvancedFields(draft: TicketSegmentDraft): number {
             v-if="draft.status !== 'created'"
             type="button"
             :disabled="disabled"
-            :aria-label="`Remove segment ${idx + 1}`"
+            :aria-label="t('segments.removeAria', { number: idx + 1 })"
             class="inline-flex items-center gap-1 rounded px-2 py-1 text-xs text-slate-500 hover:bg-rose-50 hover:text-rose-700 disabled:opacity-40"
             @click="removeSegment(draft.id)"
           >
             <Trash2 class="h-3.5 w-3.5" />
-            <span>Remove</span>
+            <span>{{ t('common.remove') }}</span>
           </button>
         </div>
 
@@ -200,7 +205,7 @@ function countAdvancedFields(draft: TicketSegmentDraft): number {
         >
           <div class="flex flex-wrap items-center gap-2">
             <span class="font-semibold text-slate-900">{{ draft.name }}</span>
-            <span class="rounded bg-slate-900 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-white">
+            <span class="rounded bg-slate-900 px-1.5 py-0.5 text-[11px] font-semibold text-white">
               {{ draft.badge_label || draft.name }}
             </span>
             <span
@@ -213,10 +218,10 @@ function countAdvancedFields(draft: TicketSegmentDraft): number {
           <span class="font-medium text-slate-600">
             {{
               Number.parseFloat(normalizeNumericInput(draft.price_major) || '0') === 0
-                ? 'Free'
+                ? t('common.free')
                 : `${draft.price_major} ${draft.currency}`
             }}
-            · Quota {{ draft.quota }}
+            · {{ t('segments.quotaSummary', { quota: draft.quota }) }}
           </span>
         </div>
 
@@ -225,7 +230,7 @@ function countAdvancedFields(draft: TicketSegmentDraft): number {
           <div class="grid gap-3 sm:grid-cols-12">
             <div class="sm:col-span-5">
               <label :for="`seg-name-${draft.id}`" class="block text-xs font-medium text-slate-700">
-                Tier name
+                {{ t('segments.tierName') }}
               </label>
               <input
                 :id="`seg-name-${draft.id}`"
@@ -233,14 +238,14 @@ function countAdvancedFields(draft: TicketSegmentDraft): number {
                 type="text"
                 required
                 :disabled="disabled"
-                placeholder="Standard Visitor, VIP Pass..."
+                :placeholder="t('segments.tierNamePlaceholder')"
                 class="mt-1 block w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-sm focus:border-slate-900 focus:outline-none disabled:bg-slate-100"
               />
             </div>
 
             <div class="sm:col-span-3">
               <label :for="`seg-price-${draft.id}`" class="block text-xs font-medium text-slate-700">
-                Price (0 = Free)
+                {{ t('segments.priceLabel') }}
               </label>
               <input
                 :id="`seg-price-${draft.id}`"
@@ -256,7 +261,7 @@ function countAdvancedFields(draft: TicketSegmentDraft): number {
 
             <div class="sm:col-span-2">
               <label :for="`seg-curr-${draft.id}`" class="block text-xs font-medium text-slate-700">
-                Currency
+                {{ t('segments.currency') }}
               </label>
               <select
                 :id="`seg-curr-${draft.id}`"
@@ -272,7 +277,7 @@ function countAdvancedFields(draft: TicketSegmentDraft): number {
 
             <div class="sm:col-span-2">
               <label :for="`seg-quota-${draft.id}`" class="block text-xs font-medium text-slate-700">
-                Quota
+                {{ t('segments.quota') }}
               </label>
               <input
                 :id="`seg-quota-${draft.id}`"
@@ -290,7 +295,7 @@ function countAdvancedFields(draft: TicketSegmentDraft): number {
           <div class="grid gap-3 sm:grid-cols-2">
             <div>
               <label :for="`seg-badge-${draft.id}`" class="block text-xs font-medium text-slate-700">
-                Badge Label (optional)
+                {{ t('segments.badgeLabelOptional') }}
               </label>
               <input
                 :id="`seg-badge-${draft.id}`"
@@ -298,12 +303,12 @@ function countAdvancedFields(draft: TicketSegmentDraft): number {
                 type="text"
                 maxlength="50"
                 :disabled="disabled"
-                placeholder="Defaults to tier name"
+                :placeholder="t('segments.badgeLabelPlaceholder')"
                 class="mt-1 block w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-sm focus:border-slate-900 focus:outline-none disabled:bg-slate-100"
               />
               <div class="mt-1.5 flex flex-wrap gap-1">
                 <button
-                  v-for="preset in BADGE_LABEL_PRESETS"
+                  v-for="preset in badgeLabelPresets"
                   :key="preset"
                   type="button"
                   :disabled="disabled"
@@ -322,7 +327,7 @@ function countAdvancedFields(draft: TicketSegmentDraft): number {
 
             <div>
               <label :for="`seg-section-${draft.id}`" class="block text-xs font-medium text-slate-700">
-                Section / Zone (optional)
+                {{ t('segments.sectionOptional') }}
               </label>
               <input
                 :id="`seg-section-${draft.id}`"
@@ -330,7 +335,7 @@ function countAdvancedFields(draft: TicketSegmentDraft): number {
                 type="text"
                 maxlength="100"
                 :disabled="disabled"
-                placeholder="Front Stage, Block A, VIP Lounge..."
+                :placeholder="t('segments.sectionPlaceholder')"
                 class="mt-1 block w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-sm focus:border-slate-900 focus:outline-none disabled:bg-slate-100"
               />
             </div>
@@ -346,12 +351,12 @@ function countAdvancedFields(draft: TicketSegmentDraft): number {
             >
               <ChevronUp v-if="draft.showAdvanced" class="h-3.5 w-3.5" />
               <ChevronDown v-else class="h-3.5 w-3.5" />
-              <span>Advanced rules (limits, sales window, perks)</span>
+              <span>{{ t('segments.advancedToggle') }}</span>
               <span
                 v-if="countAdvancedFields(draft) > 0"
                 class="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700"
               >
-                {{ countAdvancedFields(draft) }} set
+                {{ t('segments.advancedSetCount', { count: countAdvancedFields(draft) }) }}
               </span>
             </button>
 
@@ -359,7 +364,7 @@ function countAdvancedFields(draft: TicketSegmentDraft): number {
               <div class="grid gap-3 sm:grid-cols-3">
                 <div>
                   <label :for="`seg-max-${draft.id}`" class="block text-xs font-medium text-slate-700">
-                    Max Per User
+                    {{ t('segments.maxPerUser') }}
                   </label>
                   <input
                     :id="`seg-max-${draft.id}`"
@@ -368,13 +373,13 @@ function countAdvancedFields(draft: TicketSegmentDraft): number {
                     min="1"
                     step="1"
                     :disabled="disabled"
-                    placeholder="Unlimited"
+                    :placeholder="t('common.unlimited')"
                     class="mt-1 block w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs focus:border-slate-900 focus:outline-none disabled:bg-slate-100"
                   />
                 </div>
                 <div>
                   <label :for="`seg-start-${draft.id}`" class="block text-xs font-medium text-slate-700">
-                    Sales Starts At
+                    {{ t('segments.salesStartsAt') }}
                   </label>
                   <input
                     :id="`seg-start-${draft.id}`"
@@ -386,7 +391,7 @@ function countAdvancedFields(draft: TicketSegmentDraft): number {
                 </div>
                 <div>
                   <label :for="`seg-end-${draft.id}`" class="block text-xs font-medium text-slate-700">
-                    Sales Ends At
+                    {{ t('segments.salesEndsAt') }}
                   </label>
                   <input
                     :id="`seg-end-${draft.id}`"
@@ -401,7 +406,7 @@ function countAdvancedFields(draft: TicketSegmentDraft): number {
               <div>
                 <div class="flex items-center justify-between">
                   <label :for="`seg-perk-${draft.id}`" class="text-xs font-medium text-slate-700">
-                    Perks (optional)
+                    {{ t('segments.perksOptional') }}
                   </label>
                   <span class="text-[11px] text-slate-500">
                     {{ draft.perks.length }} / {{ MAX_PERKS_PER_SEGMENT }}
@@ -414,7 +419,7 @@ function countAdvancedFields(draft: TicketSegmentDraft): number {
                     type="text"
                     maxlength="120"
                     :disabled="disabled || draft.perks.length >= MAX_PERKS_PER_SEGMENT"
-                    placeholder="e.g. Priority Entry, VIP Lounge"
+                    :placeholder="t('segments.perksPlaceholder')"
                     class="block flex-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs focus:border-slate-900 focus:outline-none disabled:bg-slate-100"
                     @keydown.enter.prevent="addPerk(draft)"
                   />
@@ -425,7 +430,7 @@ function countAdvancedFields(draft: TicketSegmentDraft): number {
                     @click="addPerk(draft)"
                   >
                     <Plus class="h-3 w-3" />
-                    <span>Add</span>
+                    <span>{{ t('common.add') }}</span>
                   </button>
                 </div>
 
@@ -439,7 +444,7 @@ function countAdvancedFields(draft: TicketSegmentDraft): number {
                     <button
                       type="button"
                       :disabled="disabled"
-                      :aria-label="`Remove perk ${perk}`"
+                      :aria-label="t('segments.removePerkAria', { perk })"
                       class="text-slate-400 hover:text-rose-600"
                       @click="removePerk(draft, pIdx)"
                     >

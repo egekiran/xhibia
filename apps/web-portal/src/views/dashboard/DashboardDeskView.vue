@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
 import {
   CheckCircle2,
   Download,
@@ -28,9 +29,11 @@ import {
   triggerBadgeDownload,
   type GeneratedBadgePdf,
 } from '@/utils/badgePdf'
+import { formatEventTypeLabel } from '@/utils/eventTypes'
 import { formatDateTime, formatMoney } from '@/utils/format'
 
 const auth = useAuthStore()
+const { t } = useI18n()
 
 // Event & catalog state
 const events = ref<EventItem[]>([])
@@ -83,7 +86,7 @@ const editForm = reactive({
 const walkInModalOpen = ref(false)
 const walkInSubmitting = ref(false)
 const walkInError = ref<string | null>(null)
-const walkInIdempotencyKey = ref('')
+const walkInRequestKey = ref('')
 const walkInForm = reactive({
   ticket_type_id: '',
   attendee_name: '',
@@ -95,7 +98,7 @@ const walkInForm = reactive({
 })
 
 const selectedWalkInTier = computed<TicketType | null>(
-  () => ticketTypes.value.find((t) => t.id === walkInForm.ticket_type_id) ?? null,
+  () => ticketTypes.value.find((item) => item.id === walkInForm.ticket_type_id) ?? null,
 )
 
 const isSelectedTierPaid = computed(() => (selectedWalkInTier.value?.price_minor ?? 0) > 0)
@@ -106,7 +109,7 @@ const activeBadge = ref<DeskBadge | null>(null)
 const activeBadgePdf = ref<GeneratedBadgePdf | null>(null)
 const badgeIframeRef = ref<HTMLIFrameElement | null>(null)
 
-function generateIdempotencyKey(): string {
+function generateRequestKey(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return crypto.randomUUID()
   }
@@ -123,30 +126,22 @@ function revokeActivePdf(): void {
 function paymentChannelLabel(channel: PaymentChannel | undefined): string {
   switch (channel) {
     case 'cash':
-      return 'Cash'
+      return t('dashboardDesk.channels.cash')
     case 'pos':
-      return 'POS'
+      return t('dashboardDesk.channels.pos')
     case 'free':
-      return 'Free'
+      return t('dashboardDesk.channels.free')
     default:
-      return 'Online'
+      return t('dashboardDesk.channels.online')
   }
 }
 
 function formatWalkInError(err: unknown): string {
   const code = extractApiErrorCode(err)
-  switch (code) {
-    case 'sold_out':
-      return 'This ticket tier is sold out.'
-    case 'event_capacity_reached':
-      return 'Total event venue capacity has been reached.'
-    case 'invalid_input':
-      return extractApiErrorMessage(err, 'Please verify attendee fields and payment method.')
-    case 'forbidden':
-      return 'You do not have permission to issue walk-in tickets for this event.'
-    default:
-      return extractApiErrorMessage(err, 'Could not complete walk-in sale.')
+  if (code === 'forbidden') {
+    return t('dashboardDesk.feedback.walkInForbidden')
   }
+  return extractApiErrorMessage(err, t('dashboardDesk.feedback.walkInFailed'))
 }
 
 async function loadEvents(): Promise<void> {
@@ -162,7 +157,7 @@ async function loadEvents(): Promise<void> {
       selectedEventId.value = list[0].id
     }
   } catch (err) {
-    pageError.value = extractApiErrorMessage(err, 'Failed to load events.')
+    pageError.value = extractApiErrorMessage(err, t('dashboardDesk.feedback.loadEventsFailed'))
   } finally {
     loadingEvents.value = false
   }
@@ -197,7 +192,7 @@ async function loadAttendees(): Promise<void> {
       limit: 50,
     })
   } catch (err) {
-    pageError.value = extractApiErrorMessage(err, 'Failed to load attendees.')
+    pageError.value = extractApiErrorMessage(err, t('dashboardDesk.feedback.loadAttendeesFailed'))
     attendees.value = []
   } finally {
     loadingAttendees.value = false
@@ -232,9 +227,11 @@ async function presentBadgeResult(badge: DeskBadge): Promise<void> {
 
   const label = badge.badge_label || badge.ticket_type_name
   const sectionSuffix = badge.section ? ` · ${badge.section}` : ''
-  const reprintSuffix = badge.reprint ? ' (Already checked in)' : ''
+  const reprintSuffix = badge.reprint ? t('dashboardDesk.feedback.alreadyCheckedInParen') : ''
   bannerNotice.value = {
-    title: badge.checked_in_at ? `Entry Approved — ${badge.attendee_name}` : `Ticket Issued — ${badge.attendee_name}`,
+    title: badge.checked_in_at
+      ? t('dashboardDesk.feedback.entryApproved', { name: badge.attendee_name })
+      : t('dashboardDesk.feedback.ticketIssued', { name: badge.attendee_name }),
     detail: `${label}${sectionSuffix}${reprintSuffix}`,
   }
 }
@@ -248,7 +245,7 @@ async function handlePrintOrCheckIn(attendee: DeskAttendee): Promise<void> {
     await loadAttendees()
     await presentBadgeResult(badge)
   } catch (err) {
-    pageError.value = extractApiErrorMessage(err, 'Failed to prepare attendee badge.')
+    pageError.value = extractApiErrorMessage(err, t('dashboardDesk.feedback.prepareBadgeFailed'))
   } finally {
     printingTicketId.value = null
   }
@@ -273,7 +270,7 @@ async function submitEditAttendee(): Promise<void> {
   if (!editingAttendee.value) return
   const trimmedName = editForm.attendee_name.trim()
   if (!trimmedName) {
-    editError.value = 'Attendee name is required.'
+    editError.value = t('dashboardDesk.feedback.nameRequired')
     return
   }
 
@@ -287,19 +284,19 @@ async function submitEditAttendee(): Promise<void> {
     })
     closeEditModal()
     bannerNotice.value = {
-      title: 'Attendee Updated',
-      detail: `Saved profile changes for ${trimmedName}.`,
+      title: t('dashboardDesk.feedback.attendeeUpdatedTitle'),
+      detail: t('dashboardDesk.feedback.attendeeUpdatedDetail', { name: trimmedName }),
     }
     await loadAttendees()
   } catch (err) {
-    editError.value = extractApiErrorMessage(err, 'Failed to update attendee details.')
+    editError.value = extractApiErrorMessage(err, t('dashboardDesk.feedback.attendeeUpdateFailed'))
   } finally {
     editSubmitting.value = false
   }
 }
 
 function syncDefaultPaymentMethod(tierId: string): void {
-  const tier = ticketTypes.value.find((t) => t.id === tierId)
+  const tier = ticketTypes.value.find((item) => item.id === tierId)
   if (!tier) return
   if (tier.price_minor === 0) {
     walkInForm.payment_method = 'free'
@@ -316,11 +313,11 @@ async function openWalkInModal(): Promise<void> {
   walkInForm.attendee_company = ''
   walkInForm.attendee_title = ''
   walkInForm.mark_checked_in = true
-  walkInIdempotencyKey.value = generateIdempotencyKey()
+  walkInRequestKey.value = generateRequestKey()
 
   await loadTicketTypes()
   const firstAvailable =
-    ticketTypes.value.find((t) => t.is_active && t.remaining_quota > 0) ?? ticketTypes.value[0]
+    ticketTypes.value.find((item) => item.is_active && item.remaining_quota > 0) ?? ticketTypes.value[0]
   walkInForm.ticket_type_id = firstAvailable?.id ?? ''
   syncDefaultPaymentMethod(walkInForm.ticket_type_id)
   walkInModalOpen.value = true
@@ -336,15 +333,15 @@ async function submitWalkInSale(): Promise<void> {
   const name = walkInForm.attendee_name.trim()
   const email = walkInForm.attendee_email.trim()
   if (!walkInForm.ticket_type_id) {
-    walkInError.value = 'Please select a ticket tier.'
+    walkInError.value = t('dashboardDesk.feedback.selectTierRequired')
     return
   }
   if (!name) {
-    walkInError.value = 'Attendee name is required.'
+    walkInError.value = t('dashboardDesk.feedback.nameRequired')
     return
   }
   if (!email || !email.includes('@')) {
-    walkInError.value = 'A valid attendee email is required.'
+    walkInError.value = t('dashboardDesk.feedback.validEmailRequired')
     return
   }
 
@@ -367,7 +364,7 @@ async function submitWalkInSale(): Promise<void> {
       attendee_title: collectCompanyInfo.value ? walkInForm.attendee_title.trim() || null : null,
       payment_method: paymentMethod,
       mark_checked_in: walkInForm.mark_checked_in,
-      idempotency_key: walkInIdempotencyKey.value || generateIdempotencyKey(),
+      idempotency_key: walkInRequestKey.value || generateRequestKey(),
     })
 
     closeWalkInModal()
@@ -438,9 +435,11 @@ onBeforeUnmount(() => {
     <div class="rounded-lg border border-slate-200 bg-white p-5">
       <div class="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
         <div>
-          <h1 class="text-xl font-semibold tracking-tight text-slate-900">On-Site Desk</h1>
+          <h1 class="text-xl font-semibold tracking-tight text-slate-900">
+            {{ t('dashboardDesk.title') }}
+          </h1>
           <p class="mt-1 text-sm text-slate-500">
-            Look up attendees, edit badge details, reprint A6 passes, and process box office walk-in sales.
+            {{ t('dashboardDesk.subtitle') }}
           </p>
         </div>
 
@@ -450,25 +449,25 @@ onBeforeUnmount(() => {
             :disabled="!selectedEvent || !allowWalkInSales"
             :title="
               allowWalkInSales
-                ? 'Issue a new walk-in ticket at the box office'
-                : 'Walk-in sales disabled for this event'
+                ? t('dashboardDesk.walkInTitleEnabled')
+                : t('dashboardDesk.walkInTitleDisabled')
             "
-            class="inline-flex items-center gap-1.5 rounded-md bg-slate-900 px-3.5 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-600"
+            class="inline-flex items-center gap-1.5 rounded-md bg-slate-900 px-3.5 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-600 cursor-pointer"
             @click="openWalkInModal"
           >
             <Plus class="h-4 w-4" />
-            <span>Walk-in Sale</span>
+            <span>{{ t('dashboardDesk.walkInSale') }}</span>
           </button>
           <p v-if="selectedEvent && !allowWalkInSales" class="text-xs text-slate-500">
-            Walk-in sales disabled for this event
+            {{ t('dashboardDesk.walkInDisabledHint') }}
           </p>
         </div>
       </div>
 
       <div class="mt-4 flex flex-col gap-3 border-t border-slate-100 pt-4 sm:flex-row sm:items-center sm:justify-between">
         <div class="flex items-center gap-2.5">
-          <label for="desk-event-select" class="text-xs font-medium uppercase tracking-wider text-slate-500">
-            Active Event
+          <label for="desk-event-select" class="text-xs font-medium text-slate-600">
+            {{ t('dashboardDesk.activeEvent') }}
           </label>
           <select
             id="desk-event-select"
@@ -476,9 +475,11 @@ onBeforeUnmount(() => {
             :disabled="loadingEvents || isScopedKiosk || events.length === 0"
             class="min-w-[240px] rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-900 focus:border-slate-900 focus:outline-none disabled:bg-slate-50 disabled:text-slate-600"
           >
-            <option v-if="events.length === 0" value="">No published events</option>
+            <option v-if="events.length === 0" value="">
+              {{ t('dashboardDesk.noPublishedEvents') }}
+            </option>
             <option v-for="ev in events" :key="ev.id" :value="ev.id">
-              {{ ev.title }} ({{ ev.event_type }})
+              {{ ev.title }} ({{ formatEventTypeLabel(ev.event_type) }})
             </option>
           </select>
         </div>
@@ -493,7 +494,11 @@ onBeforeUnmount(() => {
                 : 'border-sky-200 bg-sky-50 text-sky-700',
             ]"
           >
-            {{ requiresBadgePrinting ? 'Badge Printing' : 'Fast QR Entry' }}
+            {{
+              requiresBadgePrinting
+                ? t('dashboardDesk.badgePrinting')
+                : t('dashboardDesk.fastQrEntry')
+            }}
           </span>
           <span
             :class="[
@@ -503,7 +508,11 @@ onBeforeUnmount(() => {
                 : 'border-slate-200 bg-slate-50 text-slate-500',
             ]"
           >
-            {{ allowWalkInSales ? 'Walk-in Sales Enabled' : 'Walk-in Sales Disabled' }}
+            {{
+              allowWalkInSales
+                ? t('dashboardDesk.walkInEnabled')
+                : t('dashboardDesk.walkInDisabled')
+            }}
           </span>
           <span
             :class="[
@@ -513,7 +522,11 @@ onBeforeUnmount(() => {
                 : 'border-slate-200 bg-slate-50 text-slate-500',
             ]"
           >
-            {{ collectCompanyInfo ? 'Company Info' : 'Standard Profile' }}
+            {{
+              collectCompanyInfo
+                ? t('dashboardDesk.companyInfo')
+                : t('dashboardDesk.standardProfile')
+            }}
           </span>
         </div>
       </div>
@@ -542,10 +555,10 @@ onBeforeUnmount(() => {
       </div>
       <button
         type="button"
-        class="text-xs font-medium text-emerald-700 hover:text-emerald-900"
+        class="text-xs font-medium text-emerald-700 hover:text-emerald-900 cursor-pointer"
         @click="bannerNotice = null"
       >
-        Dismiss
+        {{ t('common.dismiss') }}
       </button>
     </div>
 
@@ -559,8 +572,8 @@ onBeforeUnmount(() => {
           <input
             v-model="searchQuery"
             type="search"
-            placeholder="Search attendee by name, email, or company..."
-            aria-label="Search attendees"
+            :placeholder="t('dashboardDesk.searchPlaceholder')"
+            :aria-label="t('dashboardDesk.searchAria')"
             class="w-full rounded-md border border-slate-300 bg-white py-2 pl-9 pr-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
             @input="scheduleAttendeeSearch"
           />
@@ -569,44 +582,44 @@ onBeforeUnmount(() => {
         <div class="flex items-center gap-2">
           <select
             v-model="statusFilter"
-            aria-label="Filter by ticket status"
+            :aria-label="t('dashboardDesk.statusFilterAria')"
             class="rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-800 focus:border-slate-900 focus:outline-none"
           >
-            <option value="all">All Statuses</option>
-            <option value="issued">Issued</option>
-            <option value="checked_in">Checked In</option>
-            <option value="cancelled">Cancelled</option>
+            <option value="all">{{ t('common.allStatuses') }}</option>
+            <option value="issued">{{ t('status.issued') }}</option>
+            <option value="checked_in">{{ t('status.checked_in') }}</option>
+            <option value="cancelled">{{ t('status.cancelled') }}</option>
           </select>
 
           <button
             type="button"
-            class="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+            class="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
             @click="triggerImmediateSearch"
           >
             <RefreshCw :class="['h-4 w-4', loadingAttendees ? 'animate-spin' : '']" />
-            <span>Refresh</span>
+            <span>{{ t('common.refresh') }}</span>
           </button>
         </div>
       </div>
 
       <!-- Attendees Table -->
       <div v-if="loadingAttendees && attendees.length === 0" class="p-8 text-center text-sm text-slate-500">
-        Loading attendees...
+        {{ t('dashboardDesk.loadingAttendees') }}
       </div>
 
       <div v-else-if="attendees.length === 0" class="p-8 text-center text-sm text-slate-500">
-        No attendees match the current filters.
+        {{ t('dashboardDesk.noAttendees') }}
       </div>
 
       <div v-else class="overflow-x-auto">
         <table class="min-w-full divide-y divide-slate-200 text-left text-sm">
-          <thead class="bg-slate-50 text-xs font-semibold uppercase tracking-wider text-slate-500">
+          <thead class="bg-slate-50 text-xs font-semibold text-slate-600">
             <tr>
-              <th scope="col" class="px-4 py-3">Attendee</th>
-              <th scope="col" class="px-4 py-3">Email</th>
-              <th scope="col" class="px-4 py-3">Ticket Segment</th>
-              <th scope="col" class="px-4 py-3">Status</th>
-              <th scope="col" class="px-4 py-3 text-right">Actions</th>
+              <th scope="col" class="px-4 py-3">{{ t('dashboardDesk.colAttendee') }}</th>
+              <th scope="col" class="px-4 py-3">{{ t('dashboardDesk.colEmail') }}</th>
+              <th scope="col" class="px-4 py-3">{{ t('dashboardDesk.colSegment') }}</th>
+              <th scope="col" class="px-4 py-3">{{ t('dashboardDesk.colStatus') }}</th>
+              <th scope="col" class="px-4 py-3 text-right">{{ t('dashboardDesk.colActions') }}</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-slate-100 bg-white">
@@ -639,7 +652,7 @@ onBeforeUnmount(() => {
               <td class="px-4 py-3 align-top">
                 <div class="flex flex-wrap items-center gap-1.5">
                   <span
-                    class="inline-flex items-center rounded bg-slate-900 px-2 py-0.5 text-xs font-semibold uppercase tracking-wide text-white"
+                    class="inline-flex items-center rounded bg-slate-900 px-2 py-0.5 text-xs font-medium text-white"
                   >
                     {{ attendee.badge_label || attendee.ticket_type_name }}
                   </span>
@@ -670,11 +683,11 @@ onBeforeUnmount(() => {
                   <button
                     type="button"
                     :disabled="attendee.status === 'cancelled'"
-                    class="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40"
+                    class="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
                     @click="openEditModal(attendee)"
                   >
                     <Pencil class="h-3.5 w-3.5" />
-                    <span>Edit</span>
+                    <span>{{ t('common.edit') }}</span>
                   </button>
 
                   <button
@@ -684,17 +697,27 @@ onBeforeUnmount(() => {
                       attendee.status === 'pending_payment' ||
                       printingTicketId === attendee.ticket_id
                     "
-                    class="inline-flex items-center gap-1 rounded-md bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-600"
+                    class="inline-flex items-center gap-1 rounded-md bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-600 cursor-pointer"
                     @click="handlePrintOrCheckIn(attendee)"
                   >
                     <Printer v-if="requiresBadgePrinting" class="h-3.5 w-3.5" />
                     <CheckCircle2 v-else class="h-3.5 w-3.5" />
-                    <span v-if="printingTicketId === attendee.ticket_id">Working...</span>
+                    <span v-if="printingTicketId === attendee.ticket_id">
+                      {{ t('common.working') }}
+                    </span>
                     <span v-else-if="attendee.status === 'checked_in'">
-                      {{ requiresBadgePrinting ? 'Reprint Badge' : 'Checked In' }}
+                      {{
+                        requiresBadgePrinting
+                          ? t('dashboardDesk.reprintBadge')
+                          : t('dashboardDesk.checkedIn')
+                      }}
                     </span>
                     <span v-else>
-                      {{ requiresBadgePrinting ? 'Print Badge' : 'Check In' }}
+                      {{
+                        requiresBadgePrinting
+                          ? t('dashboardDesk.printBadge')
+                          : t('dashboardDesk.checkIn')
+                      }}
                     </span>
                   </button>
                 </div>
@@ -706,7 +729,11 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Edit Attendee Modal -->
-    <BaseModal :open="editModalOpen" title="Edit Attendee Details" @close="closeEditModal">
+    <BaseModal
+      :open="editModalOpen"
+      :title="t('dashboardDesk.editModalTitle')"
+      @close="closeEditModal"
+    >
       <form class="space-y-4" @submit.prevent="submitEditAttendee">
         <div
           v-if="editError"
@@ -718,7 +745,7 @@ onBeforeUnmount(() => {
 
         <div>
           <label for="edit-attendee-name" class="block text-xs font-medium text-slate-700">
-            Attendee Name <span class="text-rose-600">*</span>
+            {{ t('dashboardDesk.attendeeNameLabel') }} <span class="text-rose-600">*</span>
           </label>
           <input
             id="edit-attendee-name"
@@ -732,28 +759,28 @@ onBeforeUnmount(() => {
 
         <div>
           <label for="edit-attendee-company" class="block text-xs font-medium text-slate-700">
-            Company / Organization
+            {{ t('dashboardDesk.companyLabel') }}
           </label>
           <input
             id="edit-attendee-company"
             v-model="editForm.attendee_company"
             type="text"
             maxlength="150"
-            placeholder="e.g. Acme Robotics"
+            :placeholder="t('dashboardDesk.companyPlaceholder')"
             class="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-slate-900 focus:outline-none"
           />
         </div>
 
         <div>
           <label for="edit-attendee-title" class="block text-xs font-medium text-slate-700">
-            Job Title
+            {{ t('dashboardDesk.jobTitleLabel') }}
           </label>
           <input
             id="edit-attendee-title"
             v-model="editForm.attendee_title"
             type="text"
             maxlength="120"
-            placeholder="e.g. VP of Engineering"
+            :placeholder="t('dashboardDesk.jobTitlePlaceholder')"
             class="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-slate-900 focus:outline-none"
           />
         </div>
@@ -761,24 +788,28 @@ onBeforeUnmount(() => {
         <div class="flex items-center justify-end gap-2 border-t border-slate-100 pt-4">
           <button
             type="button"
-            class="rounded-md border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+            class="rounded-md border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
             @click="closeEditModal"
           >
-            Cancel
+            {{ t('common.cancel') }}
           </button>
           <button
             type="submit"
             :disabled="editSubmitting"
-            class="rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+            class="rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
           >
-            {{ editSubmitting ? 'Saving...' : 'Save Changes' }}
+            {{ editSubmitting ? t('common.saving') : t('common.saveChanges') }}
           </button>
         </div>
       </form>
     </BaseModal>
 
     <!-- Walk-in Sale Modal -->
-    <BaseModal :open="walkInModalOpen" title="Box Office Walk-in Sale" @close="closeWalkInModal">
+    <BaseModal
+      :open="walkInModalOpen"
+      :title="t('dashboardDesk.walkInModalTitle')"
+      @close="closeWalkInModal"
+    >
       <form class="space-y-4" @submit.prevent="submitWalkInSale">
         <div
           v-if="walkInError"
@@ -790,7 +821,7 @@ onBeforeUnmount(() => {
 
         <div>
           <label for="walkin-tier" class="block text-xs font-medium text-slate-700">
-            Ticket Tier <span class="text-rose-600">*</span>
+            {{ t('dashboardDesk.ticketTierLabel') }} <span class="text-rose-600">*</span>
           </label>
           <select
             id="walkin-tier"
@@ -799,14 +830,18 @@ onBeforeUnmount(() => {
             :disabled="loadingTiers || ticketTypes.length === 0"
             class="mt-1 w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-slate-900 focus:outline-none"
           >
-            <option v-if="ticketTypes.length === 0" value="">No active ticket tiers available</option>
+            <option v-if="ticketTypes.length === 0" value="">
+              {{ t('dashboardDesk.noActiveTiers') }}
+            </option>
             <option
               v-for="tier in ticketTypes"
               :key="tier.id"
               :value="tier.id"
               :disabled="!tier.is_active || tier.remaining_quota <= 0"
             >
-              {{ tier.name }} — {{ formatMoney(tier.price_minor, tier.currency) }} ({{ tier.remaining_quota }} left)
+              {{ tier.name }} — {{ formatMoney(tier.price_minor, tier.currency) }} ({{
+                t('dashboardDesk.tierOptionLeft', { remaining: tier.remaining_quota })
+              }})
             </option>
           </select>
         </div>
@@ -814,7 +849,7 @@ onBeforeUnmount(() => {
         <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div>
             <label for="walkin-name" class="block text-xs font-medium text-slate-700">
-              Attendee Name <span class="text-rose-600">*</span>
+              {{ t('dashboardDesk.attendeeNameLabel') }} <span class="text-rose-600">*</span>
             </label>
             <input
               id="walkin-name"
@@ -822,14 +857,14 @@ onBeforeUnmount(() => {
               type="text"
               required
               maxlength="160"
-              placeholder="Full name"
+              :placeholder="t('dashboardDesk.fullNamePlaceholder')"
               class="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-slate-900 focus:outline-none"
             />
           </div>
 
           <div>
             <label for="walkin-email" class="block text-xs font-medium text-slate-700">
-              Attendee Email <span class="text-rose-600">*</span>
+              {{ t('dashboardDesk.attendeeEmailLabel') }} <span class="text-rose-600">*</span>
             </label>
             <input
               id="walkin-email"
@@ -837,7 +872,7 @@ onBeforeUnmount(() => {
               type="email"
               required
               maxlength="255"
-              placeholder="visitor@company.com"
+              :placeholder="t('dashboardDesk.emailPlaceholder')"
               class="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-slate-900 focus:outline-none"
             />
           </div>
@@ -846,28 +881,28 @@ onBeforeUnmount(() => {
         <div v-if="collectCompanyInfo" class="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div>
             <label for="walkin-company" class="block text-xs font-medium text-slate-700">
-              Company / Organization
+              {{ t('dashboardDesk.companyLabel') }}
             </label>
             <input
               id="walkin-company"
               v-model="walkInForm.attendee_company"
               type="text"
               maxlength="150"
-              placeholder="e.g. Nova Robotics"
+              :placeholder="t('dashboardDesk.walkInCompanyPlaceholder')"
               class="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-slate-900 focus:outline-none"
             />
           </div>
 
           <div>
             <label for="walkin-title" class="block text-xs font-medium text-slate-700">
-              Job Title
+              {{ t('dashboardDesk.jobTitleLabel') }}
             </label>
             <input
               id="walkin-title"
               v-model="walkInForm.attendee_title"
               type="text"
               maxlength="120"
-              placeholder="e.g. Solutions Architect"
+              :placeholder="t('dashboardDesk.walkInTitlePlaceholder')"
               class="mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-slate-900 focus:outline-none"
             />
           </div>
@@ -875,7 +910,9 @@ onBeforeUnmount(() => {
 
         <!-- Payment Method -->
         <div>
-          <span class="block text-xs font-medium text-slate-700">Payment Method</span>
+          <span class="block text-xs font-medium text-slate-700">
+            {{ t('dashboardDesk.paymentMethod') }}
+          </span>
           <div v-if="isSelectedTierPaid" class="mt-1.5 grid grid-cols-2 gap-2">
             <label
               :class="[
@@ -892,7 +929,7 @@ onBeforeUnmount(() => {
                 value="cash"
                 class="sr-only"
               />
-              <span>Cash</span>
+              <span>{{ t('dashboardDesk.cash') }}</span>
             </label>
 
             <label
@@ -910,15 +947,15 @@ onBeforeUnmount(() => {
                 value="pos"
                 class="sr-only"
               />
-              <span>POS Terminal</span>
+              <span>{{ t('dashboardDesk.posTerminal') }}</span>
             </label>
           </div>
           <div
             v-else
             class="mt-1.5 flex items-center justify-between rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-700"
           >
-            <span class="font-medium">Free Admission</span>
-            <span class="text-xs text-slate-500">Auto-selected for 0-price tier</span>
+            <span class="font-medium">{{ t('dashboardDesk.freeAdmission') }}</span>
+            <span class="text-xs text-slate-500">{{ t('dashboardDesk.freeAutoSelected') }}</span>
           </div>
         </div>
 
@@ -928,24 +965,30 @@ onBeforeUnmount(() => {
             type="checkbox"
             class="h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
           />
-          <span>Check in immediately</span>
+          <span>{{ t('dashboardDesk.checkInImmediately') }}</span>
         </label>
 
         <div class="flex items-center justify-end gap-2 border-t border-slate-100 pt-4">
           <button
             type="button"
-            class="rounded-md border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+            class="rounded-md border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
             @click="closeWalkInModal"
           >
-            Cancel
+            {{ t('common.cancel') }}
           </button>
           <button
             type="submit"
             :disabled="walkInSubmitting || !walkInForm.ticket_type_id"
-            class="inline-flex items-center gap-1.5 rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+            class="inline-flex items-center gap-1.5 rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
           >
             <TicketIcon class="h-4 w-4" />
-            <span>{{ walkInSubmitting ? 'Issuing...' : 'Issue Walk-in Ticket' }}</span>
+            <span>
+              {{
+                walkInSubmitting
+                  ? t('dashboardDesk.issuing')
+                  : t('dashboardDesk.issueWalkInTicket')
+              }}
+            </span>
           </button>
         </div>
       </form>
@@ -954,7 +997,11 @@ onBeforeUnmount(() => {
     <!-- A6 Badge PDF Preview Modal -->
     <BaseModal
       :open="badgeModalOpen"
-      :title="activeBadge?.reprint ? 'A6 Visitor Badge (Reprint)' : 'A6 Visitor Badge Ready'"
+      :title="
+        activeBadge?.reprint
+          ? t('dashboardDesk.badgeModalTitleReprint')
+          : t('dashboardDesk.badgeModalTitleReady')
+      "
       max-width-class="max-w-2xl"
       @close="closeBadgeModal"
     >
@@ -964,7 +1011,7 @@ onBeforeUnmount(() => {
             <div class="flex flex-wrap items-center gap-2">
               <span class="text-sm font-semibold text-slate-900">{{ activeBadge.attendee_name }}</span>
               <span
-                class="rounded bg-slate-900 px-2 py-0.5 text-xs font-semibold uppercase tracking-wide text-white"
+                class="rounded bg-slate-900 px-2 py-0.5 text-xs font-medium text-white"
               >
                 {{ activeBadge.badge_label || activeBadge.ticket_type_name }}
               </span>
@@ -978,7 +1025,7 @@ onBeforeUnmount(() => {
                 v-if="activeBadge.reprint"
                 class="rounded border border-amber-300 bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-800"
               >
-                Reprint
+                {{ t('dashboardDesk.reprintTag') }}
               </span>
             </div>
             <p
@@ -994,33 +1041,37 @@ onBeforeUnmount(() => {
           </div>
 
           <span class="text-xs font-medium text-slate-500">
-            Channel: {{ paymentChannelLabel(activeBadge.payment_channel) }}
+            {{
+              t('dashboardDesk.channelLabel', {
+                channel: paymentChannelLabel(activeBadge.payment_channel),
+              })
+            }}
           </span>
         </div>
 
         <iframe
           ref="badgeIframeRef"
           :src="activeBadgePdf.blobUrl"
-          title="A6 Visitor Badge PDF Preview"
+          :title="t('dashboardDesk.badgeIframeTitle')"
           class="h-[460px] w-full rounded-md border border-slate-200 bg-slate-100"
         />
 
         <div class="flex items-center justify-end gap-2 border-t border-slate-100 pt-3">
           <button
             type="button"
-            class="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+            class="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
             @click="handleDownloadPdf"
           >
             <Download class="h-4 w-4" />
-            <span>Download PDF</span>
+            <span>{{ t('dashboardDesk.downloadPdf') }}</span>
           </button>
           <button
             type="button"
-            class="inline-flex items-center gap-1.5 rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800"
+            class="inline-flex items-center gap-1.5 rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 cursor-pointer"
             @click="handlePrintIframe"
           >
             <Printer class="h-4 w-4" />
-            <span>Print Badge</span>
+            <span>{{ t('dashboardDesk.printBadge') }}</span>
           </button>
         </div>
       </div>
