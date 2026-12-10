@@ -15,10 +15,18 @@ class AddExhibitorStaffRequest extends FormRequest
 
     protected function prepareForValidation(): void
     {
+        $merged = [];
+
         if (is_string($this->input('email'))) {
-            $this->merge([
-                'email' => strtolower(trim($this->input('email'))),
-            ]);
+            $merged['email'] = strtolower(trim($this->input('email')));
+        }
+
+        if (! $this->has('full_name') && is_string($this->input('name'))) {
+            $merged['full_name'] = trim($this->input('name'));
+        }
+
+        if ($merged !== []) {
+            $this->merge($merged);
         }
     }
 
@@ -30,7 +38,7 @@ class AddExhibitorStaffRequest extends FormRequest
         return [
             'full_name' => ['required', 'string', 'max:255'],
             'email' => ['required', 'string', 'email:rfc', 'max:255'],
-            'title' => ['required', 'string', 'max:255'],
+            'title' => ['sometimes', 'nullable', 'string', 'max:255'],
         ];
     }
 }

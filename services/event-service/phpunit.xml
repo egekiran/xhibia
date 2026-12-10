@@ -35,6 +35,7 @@
         <env name="MONGODB_DATABASE" value="xhibia_catalog_test"/>
         <env name="JWT_ISSUER" value="xhibia-auth"/>
         <env name="AUTH_SERVICE_PUBLIC_KEY_URL" value="http://auth-service:8001/api/v1/auth/public-key"/>
+        <env name="RABBITMQ_ENABLED" value="false"/>
         <env name="MAIL_MAILER" value="array"/>
         <env name="QUEUE_CONNECTION" value="sync"/>
         <env name="SESSION_DRIVER" value="array"/>

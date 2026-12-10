@@ -6,6 +6,8 @@ import zlib
 from datetime import UTC, datetime
 from uuid import uuid4
 
+from app.config import Settings
+from app.mailer import TicketMailer
 from app.pdf_generator import TicketPdfGenerator
 from app.schemas import TicketIssuedPayload
 
@@ -106,3 +108,69 @@ def test_ticket_issued_payload_supports_legacy_messages_without_segment_fields()
     assert ticket.section is None
     assert ticket.perks == []
     assert ticket.badge_label is None
+    assert ticket.pass_kind == "standard"
+    assert ticket.invited_by is None
+
+
+def test_official_invitation_formatting_for_invitee_pdf_and_email() -> None:
+    ticket = TicketIssuedPayload(
+        event_type="ticket.issued",
+        ticket_id=uuid4(),
+        event_id=uuid4(),
+        ticket_type_id=uuid4(),
+        ticket_type_name="Exhibitor Guest Invitation",
+        badge_label="Guest",
+        pass_kind="invitee",
+        invited_by="Nova Robotics",
+        user_id=uuid4(),
+        attendee_name="Leyla Guest",
+        attendee_email="leyla@partner.io",
+        qr_token="xhb_invitee_qr_token_001",
+        issued_at=datetime.now(UTC),
+    )
+
+    pdf_bytes = TicketPdfGenerator().generate(ticket)
+    decoded = _extract_pdf_text_streams(pdf_bytes)
+
+    assert b"OFFICIAL INVITATION // SCAN AT GATE" in decoded
+    assert b"You are invited by Nova Robotics" in decoded
+    assert b"(GUEST)" in decoded
+
+    mailer = TicketMailer(Settings())
+    msg = mailer._build_message(ticket, pdf_bytes)
+    assert msg["Subject"] == "Official Invitation from Nova Robotics — Xhibia"
+    plain_body = msg.get_body(preferencelist=("plain",))
+    assert plain_body is not None
+    assert "You are invited by Nova Robotics" in plain_body.get_content()
+
+
+def test_exhibitor_staff_pass_formatting_for_staff_pdf_and_email() -> None:
+    ticket = TicketIssuedPayload(
+        event_type="ticket.issued",
+        ticket_id=uuid4(),
+        event_id=uuid4(),
+        ticket_type_id=uuid4(),
+        ticket_type_name="Exhibitor Staff Pass",
+        badge_label="Exhibitor",
+        pass_kind="staff",
+        invited_by="Nova Robotics",
+        user_id=uuid4(),
+        attendee_name="Emre Staff",
+        attendee_email="emre@nova.io",
+        qr_token="xhb_staff_qr_token_001",
+        issued_at=datetime.now(UTC),
+    )
+
+    pdf_bytes = TicketPdfGenerator().generate(ticket)
+    decoded = _extract_pdf_text_streams(pdf_bytes)
+
+    assert b"EXHIBITOR STAFF PASS // SCAN AT GATE" in decoded
+    assert b"EXHIBITOR: Nova Robotics" in decoded
+    assert b"(EXHIBITOR)" in decoded
+
+    mailer = TicketMailer(Settings())
+    msg = mailer._build_message(ticket, pdf_bytes)
+    assert msg["Subject"] == "Exhibitor Staff Pass — Nova Robotics"
+    plain_body = msg.get_body(preferencelist=("plain",))
+    assert plain_body is not None
+    assert "exhibitor staff pass for Nova Robotics" in plain_body.get_content()

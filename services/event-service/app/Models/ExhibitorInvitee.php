@@ -16,6 +16,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  * @property string $full_name
  * @property string $email
  * @property string|null $company_name
+ * @property string|null $title
  * @property CarbonImmutable|null $created_at
  * @property CarbonImmutable|null $updated_at
  * @property-read Event $event
@@ -38,6 +39,7 @@ class ExhibitorInvitee extends Model
         'full_name',
         'email',
         'company_name',
+        'title',
     ];
 
     /**

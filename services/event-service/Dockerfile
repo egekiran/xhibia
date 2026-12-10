@@ -18,14 +18,16 @@ RUN composer install \
     --prefer-dist \
     --optimize-autoloader \
     --no-scripts \
-    --ignore-platform-req=ext-mongodb
+    --ignore-platform-req=ext-mongodb \
+    --ignore-platform-req=ext-sockets \
+    --ignore-platform-req=ext-bcmath
 
 # -----------------------------------------------------------------------------
 # Stage 2: Production runtime (FrankenPHP on internal port 8002)
 # -----------------------------------------------------------------------------
 FROM dunglas/frankenphp:1-php8.4-alpine AS runtime
 
-RUN install-php-extensions pdo_pgsql pgsql opcache mongodb
+RUN install-php-extensions pdo_pgsql pgsql opcache mongodb sockets bcmath
 
 WORKDIR /app
 

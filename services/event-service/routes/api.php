@@ -41,13 +41,25 @@ Route::prefix('v1')->group(function (): void {
             ->whereUuid('event')
             ->middleware(['role:super_admin,organizer', 'event.context']);
 
+        Route::patch('/exhibitors/{exhibitor}/quotas', [ExhibitorController::class, 'updateQuotas'])
+            ->whereUuid('exhibitor')
+            ->middleware(['role:super_admin,organizer', 'event.context']);
+
+        Route::get('/exhibitors/{exhibitor}/staff', [ExhibitorController::class, 'listStaff'])
+            ->whereUuid('exhibitor')
+            ->middleware(['role:super_admin,organizer,exhibitor', 'event.context']);
+
         Route::post('/exhibitors/{exhibitor}/staff', [ExhibitorController::class, 'addStaff'])
             ->whereUuid('exhibitor')
-            ->middleware(['role:organizer,exhibitor', 'event.context']);
+            ->middleware(['role:super_admin,organizer,exhibitor', 'event.context']);
+
+        Route::get('/exhibitors/{exhibitor}/invitees', [ExhibitorController::class, 'listInvitees'])
+            ->whereUuid('exhibitor')
+            ->middleware(['role:super_admin,organizer,exhibitor', 'event.context']);
 
         Route::post('/exhibitors/{exhibitor}/invitees', [ExhibitorController::class, 'addInvitee'])
             ->whereUuid('exhibitor')
-            ->middleware(['role:organizer,exhibitor', 'event.context']);
+            ->middleware(['role:super_admin,organizer,exhibitor', 'event.context']);
 
         Route::post('/exhibitors/{exhibitor}/products', [ProductController::class, 'store'])
             ->whereUuid('exhibitor')

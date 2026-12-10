@@ -313,4 +313,46 @@ func TestPostgresQuotaLockingAndRedisCheckInIntegration(t *testing.T) {
 	}); err != domain.ErrSoldOut {
 		t.Fatalf("expected ErrSoldOut on second walk-in, got %v", err)
 	}
+
+	// Step 3A: Verify atomic find-or-create system ticket_type & idempotency for exhibitor pass issuance.
+	exhibitorID := uuid.New()
+	guestCompany := "Partner Inc"
+	guestTitle := "VP Sales"
+	passRes1, err := repo.IssueExhibitorPass(ctx, repository.IssueExhibitorPassParams{
+		EventID:         eventID,
+		ExhibitorID:     exhibitorID,
+		IdempotencyKey:  "pg-exhibitor-invitee-1",
+		TicketTypeName:  "Exhibitor Guest Invitation",
+		BadgeLabel:      "Guest",
+		AttendeeName:    "Guest Invitee",
+		AttendeeEmail:   "guest@partner.test",
+		AttendeeCompany: &guestCompany,
+		AttendeeTitle:   &guestTitle,
+		GenerateQR: func(ticketID, evID uuid.UUID) (string, error) {
+			return "qr-guest-" + ticketID.String(), nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("IssueExhibitorPass failed: %v", err)
+	}
+	if passRes1.AlreadyExists || passRes1.Ticket.BadgeLabel == nil || *passRes1.Ticket.BadgeLabel != "Guest" ||
+		passRes1.Ticket.PaymentChannel != domain.PaymentChannelFree {
+		t.Fatalf("unexpected exhibitor pass result: %+v", passRes1)
+	}
+	// Replay with same idempotency_key returns existing ticket cleanly.
+	passResReplay, err := repo.IssueExhibitorPass(ctx, repository.IssueExhibitorPassParams{
+		EventID:        eventID,
+		ExhibitorID:    exhibitorID,
+		IdempotencyKey: "pg-exhibitor-invitee-1",
+		TicketTypeName: "Exhibitor Guest Invitation",
+		BadgeLabel:     "Guest",
+		AttendeeName:   "Guest Invitee",
+		AttendeeEmail:  "guest@partner.test",
+		GenerateQR: func(ticketID, evID uuid.UUID) (string, error) {
+			return "qr-guest-replay-" + ticketID.String(), nil
+		},
+	})
+	if err != nil || !passResReplay.AlreadyExists || passResReplay.Ticket.ID != passRes1.Ticket.ID {
+		t.Fatalf("expected idempotent replay on exhibitor pass, got %+v (%v)", passResReplay, err)
+	}
 }

@@ -464,6 +464,9 @@ func (r *simpleRepo) CreateWalkInTicket(_ context.Context, params repository.Cre
 		},
 	}, nil
 }
+func (r *simpleRepo) IssueExhibitorPass(_ context.Context, _ repository.IssueExhibitorPassParams) (repository.IssueExhibitorPassResult, error) {
+	return repository.IssueExhibitorPassResult{}, nil
+}
 
 func generateTestRSA(t *testing.T) (*rsa.PrivateKey, string) {
 	t.Helper()

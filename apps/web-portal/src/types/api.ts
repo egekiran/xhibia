@@ -75,6 +75,36 @@ export interface Exhibitor {
   description: string | null
   website: string | null
   status: ExhibitorStatus
+  staff_quota: number
+  invitee_quota: number
+  staff_count: number
+  invitee_count: number
+  created_at: string
+  updated_at: string
+}
+
+export interface ExhibitorStaff {
+  id: string
+  event_id: string
+  exhibitor_id: string
+  name: string
+  full_name: string
+  email: string
+  title: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface ExhibitorInvitee {
+  id: string
+  event_id: string
+  exhibitor_id: string
+  name: string
+  full_name: string
+  email: string
+  company: string | null
+  company_name: string | null
+  title: string | null
   created_at: string
   updated_at: string
 }

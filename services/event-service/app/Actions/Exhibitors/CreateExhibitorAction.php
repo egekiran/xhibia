@@ -28,7 +28,7 @@ final readonly class CreateExhibitorAction
     ): Exhibitor {
         $this->authorization->assertCanManageEvent($event, $actorUserId, $actorRole, $jwtEventId);
 
-        return Exhibitor::query()->create([
+        $exhibitor = Exhibitor::query()->create([
             'event_id' => $event->id,
             'owner_user_id' => isset($data['owner_user_id']) ? (string) $data['owner_user_id'] : null,
             'company_name' => trim((string) $data['company_name']),
@@ -38,6 +38,14 @@ final readonly class CreateExhibitorAction
             'status' => isset($data['status'])
                 ? ExhibitorStatus::from((string) $data['status'])
                 : ExhibitorStatus::Pending,
+            'staff_quota' => isset($data['staff_quota'])
+                ? (int) $data['staff_quota']
+                : Exhibitor::DEFAULT_STAFF_QUOTA,
+            'invitee_quota' => isset($data['invitee_quota'])
+                ? (int) $data['invitee_quota']
+                : Exhibitor::DEFAULT_INVITEE_QUOTA,
         ]);
+
+        return $exhibitor->loadCount(['staff', 'invitees']);
     }
 }

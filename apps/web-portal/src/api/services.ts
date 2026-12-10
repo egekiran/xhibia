@@ -10,6 +10,8 @@ import type {
   EventStatus,
   EventType,
   Exhibitor,
+  ExhibitorInvitee,
+  ExhibitorStaff,
   ExhibitorStatus,
   PaginatedResponse,
   PaymentRecord,
@@ -53,6 +55,26 @@ export interface CreateExhibitorPayload {
   description?: string | null
   website?: string | null
   status?: ExhibitorStatus
+  staff_quota?: number
+  invitee_quota?: number
+}
+
+export interface UpdateExhibitorQuotasPayload {
+  staff_quota?: number
+  invitee_quota?: number
+}
+
+export interface AddExhibitorStaffPayload {
+  name: string
+  email: string
+  title?: string | null
+}
+
+export interface AddExhibitorInviteePayload {
+  name: string
+  email: string
+  company?: string | null
+  title?: string | null
 }
 
 export interface UpsertProductPayload {
@@ -166,6 +188,53 @@ export const eventsApi = {
   async createExhibitor(eventId: string, payload: CreateExhibitorPayload): Promise<Exhibitor> {
     const res = await apiClient.post<ApiEnvelope<Exhibitor>>(
       `/events/${eventId}/exhibitors`,
+      payload,
+    )
+    return res.data.data
+  },
+
+  async updateExhibitorQuotas(
+    exhibitorId: string,
+    payload: UpdateExhibitorQuotasPayload,
+  ): Promise<Exhibitor> {
+    const res = await apiClient.patch<ApiEnvelope<Exhibitor>>(
+      `/exhibitors/${encodeURIComponent(exhibitorId)}/quotas`,
+      payload,
+    )
+    return res.data.data
+  },
+
+  async listExhibitorStaff(exhibitorId: string): Promise<ExhibitorStaff[]> {
+    const res = await apiClient.get<ApiEnvelope<ExhibitorStaff[]>>(
+      `/exhibitors/${encodeURIComponent(exhibitorId)}/staff`,
+    )
+    return res.data.data
+  },
+
+  async addExhibitorStaff(
+    exhibitorId: string,
+    payload: AddExhibitorStaffPayload,
+  ): Promise<ExhibitorStaff> {
+    const res = await apiClient.post<ApiEnvelope<ExhibitorStaff>>(
+      `/exhibitors/${encodeURIComponent(exhibitorId)}/staff`,
+      payload,
+    )
+    return res.data.data
+  },
+
+  async listExhibitorInvitees(exhibitorId: string): Promise<ExhibitorInvitee[]> {
+    const res = await apiClient.get<ApiEnvelope<ExhibitorInvitee[]>>(
+      `/exhibitors/${encodeURIComponent(exhibitorId)}/invitees`,
+    )
+    return res.data.data
+  },
+
+  async addExhibitorInvitee(
+    exhibitorId: string,
+    payload: AddExhibitorInviteePayload,
+  ): Promise<ExhibitorInvitee> {
+    const res = await apiClient.post<ApiEnvelope<ExhibitorInvitee>>(
+      `/exhibitors/${encodeURIComponent(exhibitorId)}/invitees`,
       payload,
     )
     return res.data.data

@@ -56,6 +56,7 @@ type TicketStore interface {
 	UpdateDeskAttendee(ctx context.Context, params repository.UpdateDeskAttendeeParams) (domain.Ticket, error)
 	GetOrPrintDeskBadge(ctx context.Context, ticketID uuid.UUID, markCheckedIn bool) (domain.DeskBadge, bool, error)
 	CreateWalkInTicket(ctx context.Context, params repository.CreateWalkInTicketParams) (repository.CreateWalkInTicketResult, error)
+	IssueExhibitorPass(ctx context.Context, params repository.IssueExhibitorPassParams) (repository.IssueExhibitorPassResult, error)
 }
 
 type PaymentGateway interface {
@@ -732,7 +733,77 @@ func (s *TicketingService) generateQRToken(ticketID, eventID uuid.UUID) (string,
 	return "xhb_" + nonceHex + "_" + sigHex, nil
 }
 
+func (s *TicketingService) HandleExhibitorPassRequested(ctx context.Context, payload domain.ExhibitorPassRequestedEvent) (domain.Ticket, bool, error) {
+	idemKey := strings.TrimSpace(payload.IdempotencyKey)
+	exhibitorName := strings.TrimSpace(payload.ExhibitorName)
+	attendeeName := strings.TrimSpace(payload.AttendeeName)
+	attendeeEmail := strings.ToLower(strings.TrimSpace(payload.AttendeeEmail))
+
+	if idemKey == "" || payload.EventID == uuid.Nil || payload.ExhibitorID == uuid.Nil || exhibitorName == "" ||
+		attendeeName == "" || utf8.RuneCountInString(attendeeName) > maxAttendeeNameLength ||
+		attendeeEmail == "" || !strings.Contains(attendeeEmail, "@") {
+		return domain.Ticket{}, false, domain.ErrInvalidInput
+	}
+
+	var ticketTypeName string
+	var badgeLabel string
+	switch payload.PassKind {
+	case domain.PassKindStaff:
+		ticketTypeName = "Exhibitor Staff Pass"
+		badgeLabel = "Exhibitor"
+	case domain.PassKindInvitee:
+		ticketTypeName = "Exhibitor Guest Invitation"
+		badgeLabel = "Guest"
+	default:
+		return domain.Ticket{}, false, domain.ErrInvalidInput
+	}
+
+	company, err := normalizeOptionalString(payload.AttendeeCompany, maxAttendeeCompanyLength)
+	if err != nil {
+		return domain.Ticket{}, false, err
+	}
+	if company == nil && payload.PassKind == domain.PassKindStaff {
+		defaultCompany := exhibitorName
+		if utf8.RuneCountInString(defaultCompany) > maxAttendeeCompanyLength {
+			defaultCompany = string([]rune(defaultCompany)[:maxAttendeeCompanyLength])
+		}
+		company = &defaultCompany
+	}
+
+	title, err := normalizeOptionalString(payload.AttendeeTitle, maxAttendeeTitleLength)
+	if err != nil {
+		return domain.Ticket{}, false, err
+	}
+
+	res, err := s.repo.IssueExhibitorPass(ctx, repository.IssueExhibitorPassParams{
+		EventID:         payload.EventID,
+		ExhibitorID:     payload.ExhibitorID,
+		IdempotencyKey:  idemKey,
+		TicketTypeName:  ticketTypeName,
+		BadgeLabel:      badgeLabel,
+		AttendeeName:    attendeeName,
+		AttendeeEmail:   attendeeEmail,
+		AttendeeCompany: company,
+		AttendeeTitle:   title,
+		GenerateQR:      s.generateQRToken,
+	})
+	if err != nil {
+		return domain.Ticket{}, false, err
+	}
+
+	if !res.AlreadyExists {
+		s.metrics.RecordTicketIssued(metrics.TicketTypeFree)
+		s.publishTicketIssuedWithPassMeta(ctx, res.Ticket, string(payload.PassKind), &exhibitorName)
+	}
+
+	return res.Ticket, res.AlreadyExists, nil
+}
+
 func (s *TicketingService) publishTicketIssued(ctx context.Context, ticket domain.Ticket) {
+	s.publishTicketIssuedWithPassMeta(ctx, ticket, string(domain.PassKindStandard), nil)
+}
+
+func (s *TicketingService) publishTicketIssuedWithPassMeta(ctx context.Context, ticket domain.Ticket, passKind string, invitedBy *string) {
 	qrToken := ""
 	if ticket.QRToken != nil {
 		qrToken = *ticket.QRToken
@@ -752,6 +823,8 @@ func (s *TicketingService) publishTicketIssued(ctx context.Context, ticket domai
 		Section:        ticket.Section,
 		Perks:          perks,
 		BadgeLabel:     ticket.BadgeLabel,
+		PassKind:       passKind,
+		InvitedBy:      invitedBy,
 		UserID:         ticket.UserID,
 		AttendeeName:   ticket.AttendeeName,
 		AttendeeEmail:  ticket.AttendeeEmail,

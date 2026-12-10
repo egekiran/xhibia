@@ -143,6 +143,27 @@ type DeskBadge struct {
 	Reprint         bool           `json:"reprint"`
 }
 
+type PassKind string
+
+const (
+	PassKindStandard PassKind = "standard"
+	PassKindStaff    PassKind = "staff"
+	PassKindInvitee  PassKind = "invitee"
+)
+
+type ExhibitorPassRequestedEvent struct {
+	EventType       string    `json:"event_type"`
+	IdempotencyKey  string    `json:"idempotency_key"`
+	EventID         uuid.UUID `json:"event_id"`
+	ExhibitorID     uuid.UUID `json:"exhibitor_id"`
+	ExhibitorName   string    `json:"exhibitor_name"`
+	PassKind        PassKind  `json:"pass_kind"`
+	AttendeeName    string    `json:"attendee_name"`
+	AttendeeEmail   string    `json:"attendee_email"`
+	AttendeeCompany *string   `json:"attendee_company"`
+	AttendeeTitle   *string   `json:"attendee_title"`
+}
+
 type TicketIssuedEvent struct {
 	EventType      string    `json:"event_type"`
 	TicketID       uuid.UUID `json:"ticket_id"`
@@ -152,6 +173,8 @@ type TicketIssuedEvent struct {
 	Section        *string   `json:"section"`
 	Perks          []string  `json:"perks"`
 	BadgeLabel     *string   `json:"badge_label"`
+	PassKind       string    `json:"pass_kind,omitempty"`
+	InvitedBy      *string   `json:"invited_by,omitempty"`
 	UserID         uuid.UUID `json:"user_id"`
 	AttendeeName   string    `json:"attendee_name"`
 	AttendeeEmail  string    `json:"attendee_email"`

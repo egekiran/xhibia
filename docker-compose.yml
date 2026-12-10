@@ -178,11 +178,20 @@ services:
       QUEUE_CONNECTION: sync
       JWT_ISSUER: ${JWT_ISSUER:-xhibia-auth}
       AUTH_SERVICE_PUBLIC_KEY_URL: http://auth-service:8001/api/v1/auth/public-key
+      RABBITMQ_ENABLED: "true"
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: 5672
+      RABBITMQ_USER: ${RABBITMQ_DEFAULT_USER:?RABBITMQ_DEFAULT_USER must be set in .env}
+      RABBITMQ_PASSWORD: ${RABBITMQ_DEFAULT_PASS:?RABBITMQ_DEFAULT_PASS must be set in .env}
+      RABBITMQ_VHOST: ${RABBITMQ_DEFAULT_VHOST:?RABBITMQ_DEFAULT_VHOST must be set in .env}
+      RABBITMQ_EXCHANGE: xhibia.events
       RUN_MIGRATIONS: "true"
     depends_on:
       postgres:
         condition: service_healthy
       mongodb:
+        condition: service_healthy
+      rabbitmq:
         condition: service_healthy
       auth-service:
         condition: service_healthy

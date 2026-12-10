@@ -22,6 +22,10 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
  * @property string|null $description
  * @property string|null $website
  * @property ExhibitorStatus $status
+ * @property int $staff_quota
+ * @property int $invitee_quota
+ * @property int|null $staff_count
+ * @property int|null $invitee_count
  * @property CarbonImmutable|null $created_at
  * @property CarbonImmutable|null $updated_at
  * @property-read Event $event
@@ -33,9 +37,19 @@ class Exhibitor extends Model
 
     use HasUuids;
 
+    public const int DEFAULT_STAFF_QUOTA = 5;
+
+    public const int DEFAULT_INVITEE_QUOTA = 10;
+
     public $incrementing = false;
 
     protected $keyType = 'string';
+
+    /** @var array<string, mixed> */
+    protected $attributes = [
+        'staff_quota' => self::DEFAULT_STAFF_QUOTA,
+        'invitee_quota' => self::DEFAULT_INVITEE_QUOTA,
+    ];
 
     /** @var list<string> */
     protected $fillable = [
@@ -46,6 +60,8 @@ class Exhibitor extends Model
         'description',
         'website',
         'status',
+        'staff_quota',
+        'invitee_quota',
     ];
 
     /**
@@ -55,6 +71,8 @@ class Exhibitor extends Model
     {
         return [
             'status' => ExhibitorStatus::class,
+            'staff_quota' => 'integer',
+            'invitee_quota' => 'integer',
         ];
     }
 

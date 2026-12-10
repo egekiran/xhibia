@@ -64,6 +64,24 @@ type CreateWalkInTicketResult struct {
 	AlreadyExists bool
 }
 
+type IssueExhibitorPassParams struct {
+	EventID         uuid.UUID
+	ExhibitorID     uuid.UUID
+	IdempotencyKey  string
+	TicketTypeName  string
+	BadgeLabel      string
+	AttendeeName    string
+	AttendeeEmail   string
+	AttendeeCompany *string
+	AttendeeTitle   *string
+	GenerateQR      func(ticketID, eventID uuid.UUID) (string, error)
+}
+
+type IssueExhibitorPassResult struct {
+	Ticket        domain.Ticket
+	AlreadyExists bool
+}
+
 type ReserveTicketResult struct {
 	Ticket        domain.Ticket
 	TicketType    domain.TicketType
@@ -1100,6 +1118,145 @@ func (r *PostgresTicketRepository) CreateWalkInTicket(ctx context.Context, param
 		Badge:         ticketToDeskBadge(ticket, false),
 		AlreadyExists: false,
 	}, nil
+}
+
+// IssueExhibitorPass atomically finds or creates a complimentary system ticket_type for the event
+// and idempotently issues a free QR ticket for an exhibitor staff member or guest invitee.
+func (r *PostgresTicketRepository) IssueExhibitorPass(ctx context.Context, params IssueExhibitorPassParams) (IssueExhibitorPassResult, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return IssueExhibitorPassResult{}, fmt.Errorf("begin exhibitor pass tx: %w", err)
+	}
+	defer rollbackTx(ctx, tx)
+
+	existing, err := getTicketByIdempotencyKeyTx(ctx, tx, params.IdempotencyKey)
+	if err == nil {
+		if existing.EventID != params.EventID {
+			return IssueExhibitorPassResult{}, domain.ErrIdempotencyConflict
+		}
+		if commitErr := tx.Commit(ctx); commitErr != nil {
+			return IssueExhibitorPassResult{}, fmt.Errorf("commit idempotent exhibitor pass lookup: %w", commitErr)
+		}
+		return IssueExhibitorPassResult{
+			Ticket:        existing,
+			AlreadyExists: true,
+		}, nil
+	}
+	if !errors.Is(err, domain.ErrNotFound) {
+		return IssueExhibitorPassResult{}, err
+	}
+
+	// Serialize system ticket_type find-or-create per (event_id, ticket_type_name).
+	lockKey := params.EventID.String() + ":" + params.TicketTypeName
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, lockKey); err != nil {
+		return IssueExhibitorPassResult{}, fmt.Errorf("acquire system ticket_type advisory lock: %w", err)
+	}
+
+	row := tx.QueryRow(ctx, `
+		SELECT id, event_id, name, price_minor, currency, quota, sold_count, is_active,
+		       section, perks, badge_label, sales_starts_at, sales_ends_at, max_per_user,
+		       created_at, updated_at
+		FROM ticket_types
+		WHERE event_id = $1 AND name = $2
+		ORDER BY created_at ASC
+		LIMIT 1
+		FOR UPDATE
+	`, params.EventID, params.TicketTypeName)
+
+	tt, err := scanTicketType(row)
+	if err != nil {
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return IssueExhibitorPassResult{}, fmt.Errorf("find system exhibitor ticket type: %w", err)
+		}
+
+		badgeLabel := params.BadgeLabel
+		createdRow := tx.QueryRow(ctx, `
+			INSERT INTO ticket_types (
+				id, event_id, name, price_minor, currency, quota, sold_count, is_active,
+				section, perks, badge_label
+			)
+			VALUES ($1, $2, $3, 0, 'TRY', 100000, 0, FALSE, NULL, '[]'::jsonb, $4)
+			RETURNING id, event_id, name, price_minor, currency, quota, sold_count, is_active,
+			          section, perks, badge_label, sales_starts_at, sales_ends_at, max_per_user,
+			          created_at, updated_at
+		`, uuid.New(), params.EventID, params.TicketTypeName, &badgeLabel)
+
+		tt, err = scanTicketType(createdRow)
+		if err != nil {
+			return IssueExhibitorPassResult{}, fmt.Errorf("create system exhibitor ticket type: %w", err)
+		}
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE ticket_types
+		SET sold_count = sold_count + 1,
+		    quota = GREATEST(quota, sold_count + 1),
+		    updated_at = NOW()
+		WHERE id = $1
+	`, tt.ID); err != nil {
+		return IssueExhibitorPassResult{}, fmt.Errorf("increment system exhibitor pass sold_count: %w", err)
+	}
+
+	ticketID := uuid.New()
+	qrToken, qrErr := params.GenerateQR(ticketID, params.EventID)
+	if qrErr != nil {
+		return IssueExhibitorPassResult{}, fmt.Errorf("generate qr token for exhibitor pass: %w", qrErr)
+	}
+
+	insertRow := tx.QueryRow(ctx, `
+		INSERT INTO tickets (
+			id, event_id, ticket_type_id, user_id, idempotency_key,
+			attendee_name, attendee_email, attendee_company, attendee_title,
+			payment_id, payment_channel, issued_by_user_id, status, qr_token, checked_in_at
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULL, $10, $11, $12, $13, NULL)
+		RETURNING id, event_id, ticket_type_id, user_id, idempotency_key,
+		          attendee_name, attendee_email, attendee_company, attendee_title,
+		          payment_id, payment_channel, issued_by_user_id, status, qr_token,
+		          checked_in_at, created_at, updated_at
+	`, ticketID, params.EventID, tt.ID, params.ExhibitorID, params.IdempotencyKey,
+		params.AttendeeName, params.AttendeeEmail, params.AttendeeCompany, params.AttendeeTitle,
+		string(domain.PaymentChannelFree), params.ExhibitorID, string(domain.TicketStatusIssued), qrToken)
+
+	ticket, err := scanTicket(insertRow)
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			if rbErr := tx.Rollback(ctx); rbErr != nil && !errors.Is(rbErr, pgx.ErrTxClosed) {
+				return IssueExhibitorPassResult{}, fmt.Errorf("rollback exhibitor pass unique conflict: %w", rbErr)
+			}
+			fetched, fetchErr := r.GetTicketByIDOrIdempotency(ctx, params.IdempotencyKey)
+			if fetchErr != nil {
+				return IssueExhibitorPassResult{}, fetchErr
+			}
+			if fetched.EventID != params.EventID {
+				return IssueExhibitorPassResult{}, domain.ErrIdempotencyConflict
+			}
+			return IssueExhibitorPassResult{
+				Ticket:        fetched,
+				AlreadyExists: true,
+			}, nil
+		}
+		return IssueExhibitorPassResult{}, fmt.Errorf("insert exhibitor pass ticket: %w", err)
+	}
+
+	ticket.TicketTypeName = tt.Name
+	ticket.Section = tt.Section
+	ticket.Perks = tt.Perks
+	ticket.BadgeLabel = tt.BadgeLabel
+
+	if err := tx.Commit(ctx); err != nil {
+		return IssueExhibitorPassResult{}, fmt.Errorf("commit exhibitor pass tx: %w", err)
+	}
+
+	return IssueExhibitorPassResult{
+		Ticket:        ticket,
+		AlreadyExists: false,
+	}, nil
+}
+
+func (r *PostgresTicketRepository) GetTicketByIDOrIdempotency(ctx context.Context, key string) (domain.Ticket, error) {
+	return r.GetTicketByIdempotencyKey(ctx, key)
 }
 
 func ticketToDeskBadge(ticket domain.Ticket, reprint bool) domain.DeskBadge {

@@ -7,11 +7,13 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/egekiran/xhibia/services/ticketing-service/internal/auth"
 	"github.com/egekiran/xhibia/services/ticketing-service/internal/config"
+	"github.com/egekiran/xhibia/services/ticketing-service/internal/domain"
 	"github.com/egekiran/xhibia/services/ticketing-service/internal/grpcclient"
 	"github.com/egekiran/xhibia/services/ticketing-service/internal/handler"
 	"github.com/egekiran/xhibia/services/ticketing-service/internal/messaging"
@@ -122,6 +124,40 @@ func main() {
 	httpHandler := handler.NewHandler(ticketingSvc, ticketRepo, checkinStore, rmqPublisher, logger)
 	router := handler.NewRouter(httpHandler, jwtVerifier, promMetrics)
 
+	// 6. Start RabbitMQ consumer for exhibitor.pass_requested (with graceful shutdown).
+	passConsumer := messaging.NewExhibitorPassConsumer(
+		messaging.ConsumerConfig{
+			URL:        cfg.RabbitMQURL(),
+			Exchange:   cfg.RabbitMQExchange,
+			DLX:        cfg.RabbitMQDLX,
+			Queue:      cfg.RabbitMQExhibitorQueue,
+			DLQ:        cfg.RabbitMQExhibitorDLQ,
+			RoutingKey: cfg.RabbitMQExhibitorRoutingKey,
+			Prefetch:   10,
+		},
+		func(msgCtx context.Context, payload domain.ExhibitorPassRequestedEvent) error {
+			ticket, alreadyExists, handleErr := ticketingSvc.HandleExhibitorPassRequested(msgCtx, payload)
+			if handleErr != nil {
+				return handleErr
+			}
+			logger.Info("processed exhibitor.pass_requested",
+				"ticket_id", ticket.ID,
+				"event_id", ticket.EventID,
+				"pass_kind", payload.PassKind,
+				"idempotent_replay", alreadyExists,
+			)
+			return nil
+		},
+		logger,
+	)
+
+	var consumerWG sync.WaitGroup
+	consumerWG.Add(1)
+	go func() {
+		defer consumerWG.Done()
+		passConsumer.Run(ctx)
+	}()
+
 	srv := &http.Server{
 		Addr:              cfg.HTTPAddr(),
 		Handler:           router,
@@ -142,6 +178,8 @@ func main() {
 
 	select {
 	case serveErr := <-errCh:
+		stop()
+		consumerWG.Wait()
 		if serveErr != nil {
 			logger.Error("http server failed", "error", serveErr)
 			os.Exit(1)
@@ -153,5 +191,6 @@ func main() {
 		if shutdownErr := srv.Shutdown(shutdownCtx); shutdownErr != nil {
 			logger.Error("graceful shutdown failed", "error", shutdownErr)
 		}
+		consumerWG.Wait()
 	}
 }

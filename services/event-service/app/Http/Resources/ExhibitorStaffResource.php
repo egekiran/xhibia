@@ -22,6 +22,7 @@ class ExhibitorStaffResource extends JsonResource
             'id' => $this->id,
             'event_id' => $this->event_id,
             'exhibitor_id' => $this->exhibitor_id,
+            'name' => $this->full_name,
             'full_name' => $this->full_name,
             'email' => $this->email,
             'title' => $this->title,

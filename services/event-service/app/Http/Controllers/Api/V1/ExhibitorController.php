@@ -7,16 +7,22 @@ namespace App\Http\Controllers\Api\V1;
 use App\Actions\Exhibitors\AddExhibitorInviteeAction;
 use App\Actions\Exhibitors\AddExhibitorStaffAction;
 use App\Actions\Exhibitors\CreateExhibitorAction;
+use App\Actions\Exhibitors\ListExhibitorInviteesAction;
+use App\Actions\Exhibitors\ListExhibitorStaffAction;
+use App\Actions\Exhibitors\UpdateExhibitorQuotasAction;
 use App\Enums\UserRole;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Exhibitors\AddExhibitorInviteeRequest;
 use App\Http\Requests\Exhibitors\AddExhibitorStaffRequest;
 use App\Http\Requests\Exhibitors\CreateExhibitorRequest;
+use App\Http\Requests\Exhibitors\UpdateExhibitorQuotasRequest;
 use App\Http\Resources\ExhibitorInviteeResource;
 use App\Http\Resources\ExhibitorResource;
 use App\Http\Resources\ExhibitorStaffResource;
 use App\Models\Event;
 use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Http\Resources\Json\AnonymousResourceCollection;
 use Symfony\Component\HttpFoundation\Response;
 
 class ExhibitorController extends Controller
@@ -39,6 +45,37 @@ class ExhibitorController extends Controller
             ->setStatusCode(Response::HTTP_CREATED);
     }
 
+    public function updateQuotas(
+        UpdateExhibitorQuotasRequest $request,
+        string $exhibitor,
+        UpdateExhibitorQuotasAction $action,
+    ): ExhibitorResource {
+        $updated = $action->execute(
+            exhibitorId: $exhibitor,
+            data: $request->validated(),
+            actorUserId: (string) $request->attributes->get('auth_user_id'),
+            actorRole: UserRole::from((string) $request->attributes->get('auth_role')),
+            jwtEventId: $this->nullableString($request->attributes->get('auth_event_id')),
+        );
+
+        return new ExhibitorResource($updated);
+    }
+
+    public function listStaff(
+        Request $request,
+        string $exhibitor,
+        ListExhibitorStaffAction $action,
+    ): AnonymousResourceCollection {
+        $staff = $action->execute(
+            exhibitorId: $exhibitor,
+            actorUserId: (string) $request->attributes->get('auth_user_id'),
+            actorRole: UserRole::from((string) $request->attributes->get('auth_role')),
+            jwtEventId: $this->nullableString($request->attributes->get('auth_event_id')),
+        );
+
+        return ExhibitorStaffResource::collection($staff);
+    }
+
     public function addStaff(
         AddExhibitorStaffRequest $request,
         string $exhibitor,
@@ -55,6 +92,21 @@ class ExhibitorController extends Controller
         return (new ExhibitorStaffResource($staff))
             ->response()
             ->setStatusCode(Response::HTTP_CREATED);
+    }
+
+    public function listInvitees(
+        Request $request,
+        string $exhibitor,
+        ListExhibitorInviteesAction $action,
+    ): AnonymousResourceCollection {
+        $invitees = $action->execute(
+            exhibitorId: $exhibitor,
+            actorUserId: (string) $request->attributes->get('auth_user_id'),
+            actorRole: UserRole::from((string) $request->attributes->get('auth_role')),
+            jwtEventId: $this->nullableString($request->attributes->get('auth_event_id')),
+        );
+
+        return ExhibitorInviteeResource::collection($invitees);
     }
 
     public function addInvitee(

@@ -22,7 +22,15 @@ class TicketPdfGenerator:
 
         page_width, page_height = landscape(A5)
         pdf = canvas.Canvas(pdf_buffer, pagesize=(page_width, page_height))
-        pdf.setTitle(f"Xhibia Ticket - {ticket.ticket_id}")
+        if ticket.pass_kind == "invitee":
+            pdf.setTitle(f"Xhibia Official Invitation - {ticket.ticket_id}")
+            header_subtitle = "OFFICIAL INVITATION // SCAN AT GATE"
+        elif ticket.pass_kind == "staff":
+            pdf.setTitle(f"Xhibia Exhibitor Staff Pass - {ticket.ticket_id}")
+            header_subtitle = "EXHIBITOR STAFF PASS // SCAN AT GATE"
+        else:
+            pdf.setTitle(f"Xhibia Ticket - {ticket.ticket_id}")
+            header_subtitle = "ADMISSION PASS // SCAN AT GATE"
         pdf.setAuthor("Xhibia Platform")
 
         # Background card & border.
@@ -52,7 +60,7 @@ class TicketPdfGenerator:
         pdf.drawRightString(
             card_x + card_w - 10 * mm,
             header_y + 8.5 * mm,
-            "ADMISSION PASS // SCAN AT GATE",
+            header_subtitle,
         )
 
         # Divider between details and QR section.
@@ -73,9 +81,13 @@ class TicketPdfGenerator:
         pdf.setFillColor(colors.white)
         pdf.drawString(left_x + 5 * mm, pill_y + 2.6 * mm, badge_text)
 
-        # Secondary tier name and optional section line.
+        # Secondary tier name, host/exhibitor attribution, and optional section line.
         meta_parts: list[str] = []
-        if ticket.badge_label and ticket.badge_label.lower() != ticket.ticket_type_name.lower():
+        if ticket.pass_kind == "invitee" and ticket.invited_by:
+            meta_parts.append(f"You are invited by {ticket.invited_by[:36]}")
+        elif ticket.pass_kind == "staff" and ticket.invited_by:
+            meta_parts.append(f"EXHIBITOR: {ticket.invited_by[:36]}")
+        elif ticket.badge_label and ticket.badge_label.lower() != ticket.ticket_type_name.lower():
             meta_parts.append(ticket.ticket_type_name[:34])
         if ticket.section:
             meta_parts.append(f"SECTION: {ticket.section[:36]}")

@@ -22,9 +22,12 @@ class ExhibitorInviteeResource extends JsonResource
             'id' => $this->id,
             'event_id' => $this->event_id,
             'exhibitor_id' => $this->exhibitor_id,
+            'name' => $this->full_name,
             'full_name' => $this->full_name,
             'email' => $this->email,
+            'company' => $this->company_name,
             'company_name' => $this->company_name,
+            'title' => $this->title,
             'created_at' => $this->created_at?->toISOString(),
             'updated_at' => $this->updated_at?->toISOString(),
         ];

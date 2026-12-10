@@ -21,6 +21,7 @@ class ExternalEventController extends Controller
         $exhibitors = Exhibitor::query()
             ->where('event_id', $eventId)
             ->where('status', ExhibitorStatus::Approved)
+            ->withCount(['staff', 'invitees'])
             ->orderBy('company_name')
             ->paginate($perPage);
 

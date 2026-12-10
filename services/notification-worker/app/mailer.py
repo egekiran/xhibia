@@ -37,10 +37,57 @@ class TicketMailer:
         msg = EmailMessage()
         msg["From"] = formataddr((self._settings.smtp_from_name, self._settings.smtp_from_email))
         msg["To"] = str(ticket.attendee_email)
-        msg["Subject"] = f"Your Xhibia Ticket — {ticket.ticket_type_name}"
 
         issued_at_str = ticket.issued_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
+        host_name = ticket.invited_by or "an Exhibitor"
 
+        if ticket.pass_kind == "invitee":
+            msg["Subject"] = (
+                f"Official Invitation from {ticket.invited_by} — Xhibia"
+                if ticket.invited_by
+                else "Official Invitation — Xhibia"
+            )
+            header_subtitle = "OFFICIAL INVITATION"
+            intro_plain = (
+                f"You are invited by {host_name}. "
+                "Your official guest QR invitation is attached as a PDF."
+            )
+            intro_html = (
+                f"You are invited by <strong>{html.escape(host_name)}</strong>. "
+                "Your official guest QR invitation is attached as a PDF."
+            )
+            host_label = "Invited By"
+            attachment_name = f"xhibia-invitation-{ticket.ticket_id}.pdf"
+        elif ticket.pass_kind == "staff":
+            msg["Subject"] = (
+                f"Exhibitor Staff Pass — {ticket.invited_by}"
+                if ticket.invited_by
+                else f"Exhibitor Staff Pass — {ticket.ticket_type_name}"
+            )
+            header_subtitle = "EXHIBITOR STAFF PASS"
+            intro_plain = (
+                f"Your exhibitor staff pass for {host_name} has been issued "
+                "and your scannable QR pass is attached as a PDF."
+            )
+            intro_html = (
+                f"Your exhibitor staff pass for <strong>{html.escape(host_name)}</strong> "
+                "has been issued and your scannable QR pass is attached as a PDF."
+            )
+            host_label = "Exhibitor"
+            attachment_name = f"xhibia-staff-pass-{ticket.ticket_id}.pdf"
+        else:
+            msg["Subject"] = f"Your Xhibia Ticket — {ticket.ticket_type_name}"
+            header_subtitle = "ADMISSION PASS CONFIRMATION"
+            intro_plain = f"Your ticket ({ticket.ticket_type_name}) has been issued."
+            intro_html = (
+                "Your ticket has been issued and your scannable QR pass is attached as a PDF."
+            )
+            host_label = None
+            attachment_name = f"xhibia-ticket-{ticket.ticket_id}.pdf"
+
+        host_plain = (
+            f"{host_label}: {ticket.invited_by}\n" if host_label and ticket.invited_by else ""
+        )
         section_plain = f"Section: {ticket.section}\n" if ticket.section else ""
         badge_plain = f"Badge: {ticket.display_badge_label}\n"
         perks_plain = (
@@ -49,7 +96,8 @@ class TicketMailer:
 
         plain_body = (
             f"Hello {ticket.attendee_name},\n\n"
-            f"Your ticket ({ticket.ticket_type_name}) has been issued.\n"
+            f"{intro_plain}\n"
+            f"{host_plain}"
             f"{badge_plain}"
             f"{section_plain}"
             f"{perks_plain}"
@@ -67,6 +115,15 @@ class TicketMailer:
         safe_badge = html.escape(ticket.display_badge_label)
         safe_ticket_id = html.escape(str(ticket.ticket_id))
         safe_event_id = html.escape(str(ticket.event_id))
+        host_row = (
+            f"""
+          <tr>
+            <td style="padding: 6px 0; color: #64748b;">{html.escape(host_label)}</td>
+            <td style="padding: 6px 0; font-weight: 600;">{html.escape(ticket.invited_by)}</td>
+          </tr>"""
+            if host_label and ticket.invited_by
+            else ""
+        )
         section_row = (
             f"""
           <tr>
@@ -95,13 +152,14 @@ class TicketMailer:
       <div style="background: #0f172a; color: #ffffff; padding: 20px 24px;">
         <h1 style="margin: 0; font-size: 18px; letter-spacing: 0.08em;">XHIBIA</h1>
         <p style="margin: 4px 0 0; font-size: 12px; color: #94a3b8;">
-          ADMISSION PASS CONFIRMATION
+          {header_subtitle}
         </p>
       </div>
       <div style="padding: 24px;">
         <p style="margin-top: 0;">Hello <strong>{safe_name}</strong>,</p>
-        <p>Your ticket has been issued and your scannable QR pass is attached as a PDF.</p>
+        <p>{intro_html}</p>
         <table style="width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 14px;">
+          {host_row}
           <tr>
             <td style="padding: 6px 0; color: #64748b;">Ticket Type</td>
             <td style="padding: 6px 0; font-weight: 600;">{safe_type}</td>
@@ -136,6 +194,6 @@ class TicketMailer:
             pdf_bytes,
             maintype="application",
             subtype="pdf",
-            filename=f"xhibia-ticket-{ticket.ticket_id}.pdf",
+            filename=attachment_name,
         )
         return msg

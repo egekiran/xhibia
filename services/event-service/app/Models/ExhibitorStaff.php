@@ -15,7 +15,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  * @property string $exhibitor_id
  * @property string $full_name
  * @property string $email
- * @property string $title
+ * @property string|null $title
  * @property CarbonImmutable|null $created_at
  * @property CarbonImmutable|null $updated_at
  * @property-read Event $event

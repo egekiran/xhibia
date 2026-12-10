@@ -27,6 +27,8 @@ class CreateExhibitorRequest extends FormRequest
             'description' => ['sometimes', 'nullable', 'string'],
             'website' => ['sometimes', 'nullable', 'url', 'max:255'],
             'status' => ['sometimes', 'string', Rule::enum(ExhibitorStatus::class)],
+            'staff_quota' => ['sometimes', 'integer', 'min:0', 'max:10000'],
+            'invitee_quota' => ['sometimes', 'integer', 'min:0', 'max:10000'],
         ];
     }
 }

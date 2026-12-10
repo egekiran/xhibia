@@ -27,12 +27,16 @@ type Config struct {
 	RedisPassword string
 	RedisDB       int
 
-	RabbitMQHost     string
-	RabbitMQPort     int
-	RabbitMQUser     string
-	RabbitMQPassword string
-	RabbitMQVHost    string
-	RabbitMQExchange string
+	RabbitMQHost                string
+	RabbitMQPort                int
+	RabbitMQUser                string
+	RabbitMQPassword            string
+	RabbitMQVHost               string
+	RabbitMQExchange            string
+	RabbitMQDLX                 string
+	RabbitMQExhibitorQueue      string
+	RabbitMQExhibitorDLQ        string
+	RabbitMQExhibitorRoutingKey string
 
 	PaymentGRPCAddr    string
 	PaymentGRPCTimeout time.Duration
@@ -94,12 +98,16 @@ func Load() (*Config, error) {
 		RedisPassword: getEnv("REDIS_PASSWORD", ""),
 		RedisDB:       redisDB,
 
-		RabbitMQHost:     getEnv("RABBITMQ_HOST", "rabbitmq"),
-		RabbitMQPort:     rmqPort,
-		RabbitMQUser:     getEnv("RABBITMQ_USER", "xhibia"),
-		RabbitMQPassword: getEnv("RABBITMQ_PASSWORD", ""),
-		RabbitMQVHost:    getEnv("RABBITMQ_VHOST", "/"),
-		RabbitMQExchange: getEnv("RABBITMQ_EXCHANGE", "xhibia.events"),
+		RabbitMQHost:                getEnv("RABBITMQ_HOST", "rabbitmq"),
+		RabbitMQPort:                rmqPort,
+		RabbitMQUser:                getEnv("RABBITMQ_USER", "xhibia"),
+		RabbitMQPassword:            getEnv("RABBITMQ_PASSWORD", ""),
+		RabbitMQVHost:               getEnv("RABBITMQ_VHOST", "/"),
+		RabbitMQExchange:            getEnv("RABBITMQ_EXCHANGE", "xhibia.events"),
+		RabbitMQDLX:                 getEnv("RABBITMQ_DLX", "xhibia.dlx"),
+		RabbitMQExhibitorQueue:      getEnv("RABBITMQ_EXHIBITOR_QUEUE", "ticketing.exhibitor_passes"),
+		RabbitMQExhibitorDLQ:        getEnv("RABBITMQ_EXHIBITOR_DLQ", "ticketing.exhibitor_passes.dlq"),
+		RabbitMQExhibitorRoutingKey: getEnv("RABBITMQ_EXHIBITOR_ROUTING_KEY", "exhibitor.pass_requested"),
 
 		PaymentGRPCAddr:    getEnv("PAYMENT_GRPC_ADDR", "payment-service:50051"),
 		PaymentGRPCTimeout: time.Duration(grpcTimeoutSec) * time.Second,

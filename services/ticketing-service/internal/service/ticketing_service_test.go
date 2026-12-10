@@ -519,6 +519,89 @@ func (m *memoryTicketStore) CreateWalkInTicket(_ context.Context, params reposit
 	}, nil
 }
 
+func (m *memoryTicketStore) IssueExhibitorPass(_ context.Context, params repository.IssueExhibitorPassParams) (repository.IssueExhibitorPassResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if id, ok := m.byIdem[params.IdempotencyKey]; ok {
+		existing := m.tickets[id]
+		if existing.EventID != params.EventID {
+			return repository.IssueExhibitorPassResult{}, domain.ErrIdempotencyConflict
+		}
+		return repository.IssueExhibitorPassResult{
+			Ticket:        existing,
+			AlreadyExists: true,
+		}, nil
+	}
+
+	var matchedTT domain.TicketType
+	found := false
+	for _, tt := range m.ticketTypes {
+		if tt.EventID == params.EventID && tt.Name == params.TicketTypeName {
+			matchedTT = tt
+			found = true
+			break
+		}
+	}
+	now := time.Now().UTC()
+	if !found {
+		label := params.BadgeLabel
+		matchedTT = domain.TicketType{
+			ID:         uuid.New(),
+			EventID:    params.EventID,
+			Name:       params.TicketTypeName,
+			PriceMinor: 0,
+			Currency:   "TRY",
+			Quota:      100000,
+			SoldCount:  0,
+			IsActive:   false,
+			Perks:      []string{},
+			BadgeLabel: &label,
+			CreatedAt:  now,
+			UpdatedAt:  now,
+		}
+	}
+	matchedTT.SoldCount++
+	matchedTT.Remaining = max(0, matchedTT.Quota-matchedTT.SoldCount)
+	m.ticketTypes[matchedTT.ID] = matchedTT
+
+	ticketID := uuid.New()
+	qrToken, err := params.GenerateQR(ticketID, params.EventID)
+	if err != nil {
+		return repository.IssueExhibitorPassResult{}, err
+	}
+	exID := params.ExhibitorID
+	ticket := domain.Ticket{
+		ID:              ticketID,
+		EventID:         params.EventID,
+		TicketTypeID:    matchedTT.ID,
+		TicketTypeName:  matchedTT.Name,
+		Section:         matchedTT.Section,
+		Perks:           []string{},
+		BadgeLabel:      matchedTT.BadgeLabel,
+		UserID:          params.ExhibitorID,
+		IdempotencyKey:  params.IdempotencyKey,
+		AttendeeName:    params.AttendeeName,
+		AttendeeEmail:   params.AttendeeEmail,
+		AttendeeCompany: params.AttendeeCompany,
+		AttendeeTitle:   params.AttendeeTitle,
+		PaymentChannel:  domain.PaymentChannelFree,
+		IssuedByUserID:  &exID,
+		Status:          domain.TicketStatusIssued,
+		QRToken:         &qrToken,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}
+	m.tickets[ticketID] = ticket
+	m.byIdem[params.IdempotencyKey] = ticketID
+	m.byQR[qrToken] = ticketID
+
+	return repository.IssueExhibitorPassResult{
+		Ticket:        ticket,
+		AlreadyExists: false,
+	}, nil
+}
+
 func memTicketToDeskBadge(t domain.Ticket) domain.DeskBadge {
 	perks := t.Perks
 	if perks == nil {
@@ -1610,5 +1693,113 @@ func TestWalkInTicketSalesValidationCapacityIdempotencyAndRedis(t *testing.T) {
 
 	if pub.countByRoutingKey("ticket.issued") != 3 {
 		t.Fatalf("expected 3 ticket.issued events published for 3 walk-ins, got %d", pub.countByRoutingKey("ticket.issued"))
+	}
+}
+
+func TestHandleExhibitorPassRequestedStaffInviteeAndIdempotency(t *testing.T) {
+	ctx := context.Background()
+	store := newMemoryTicketStore()
+	checkin := newMemoryCheckinStore()
+	pub := &spyPublisher{}
+	svc := service.NewTicketingService(store, newStubPaymentGateway(), pub, checkin, "test-secret", nil)
+
+	eventID := uuid.New()
+	exhibitorID := uuid.New()
+
+	// 1. Staff pass -> system "Exhibitor Staff Pass", badge_label="Exhibitor", company defaults to exhibitor_name.
+	staffTicket, replay, err := svc.HandleExhibitorPassRequested(ctx, domain.ExhibitorPassRequestedEvent{
+		EventType:      "exhibitor.pass_requested",
+		IdempotencyKey: "exhibitor-staff:111",
+		EventID:        eventID,
+		ExhibitorID:    exhibitorID,
+		ExhibitorName:  "Helios Robotics",
+		PassKind:       domain.PassKindStaff,
+		AttendeeName:   "Elif Staff",
+		AttendeeEmail:  "elif@helios.io",
+		AttendeeTitle:  strPtr("Booth Manager"),
+	})
+	if err != nil {
+		t.Fatalf("HandleExhibitorPassRequested (staff) failed: %v", err)
+	}
+	if replay || staffTicket.TicketTypeName != "Exhibitor Staff Pass" ||
+		staffTicket.BadgeLabel == nil || *staffTicket.BadgeLabel != "Exhibitor" ||
+		staffTicket.AttendeeCompany == nil || *staffTicket.AttendeeCompany != "Helios Robotics" ||
+		staffTicket.PaymentChannel != domain.PaymentChannelFree ||
+		staffTicket.Status != domain.TicketStatusIssued || staffTicket.QRToken == nil {
+		t.Fatalf("unexpected staff ticket: %+v", staffTicket)
+	}
+
+	// Verify ticket.issued published with pass_kind=staff & invited_by="Helios Robotics".
+	lastStaff, ok := pub.lastByRoutingKey(service.RoutingKeyTicketIssued)
+	if !ok {
+		t.Fatalf("expected ticket.issued published for staff")
+	}
+	staffEvt, ok := lastStaff.(domain.TicketIssuedEvent)
+	if !ok || staffEvt.PassKind != "staff" || staffEvt.InvitedBy == nil || *staffEvt.InvitedBy != "Helios Robotics" {
+		t.Fatalf("unexpected staff ticket.issued payload: %+v", lastStaff)
+	}
+
+	// 2. Idempotent redelivery of same staff message -> returns same ticket, no duplicate ticket.issued publish.
+	replayedTicket, wasReplay, err := svc.HandleExhibitorPassRequested(ctx, domain.ExhibitorPassRequestedEvent{
+		EventType:      "exhibitor.pass_requested",
+		IdempotencyKey: "exhibitor-staff:111",
+		EventID:        eventID,
+		ExhibitorID:    exhibitorID,
+		ExhibitorName:  "Helios Robotics",
+		PassKind:       domain.PassKindStaff,
+		AttendeeName:   "Elif Staff",
+		AttendeeEmail:  "elif@helios.io",
+	})
+	if err != nil || !wasReplay || replayedTicket.ID != staffTicket.ID {
+		t.Fatalf("expected idempotent replay returning same ticket, got ticket=%+v replay=%v err=%v", replayedTicket, wasReplay, err)
+	}
+	if pub.countByRoutingKey(service.RoutingKeyTicketIssued) != 1 {
+		t.Fatalf("expected still 1 ticket.issued after redelivery, got %d", pub.countByRoutingKey(service.RoutingKeyTicketIssued))
+	}
+
+	// 3. Invitee pass -> system "Exhibitor Guest Invitation", badge_label="Guest", preserves invitee company/title.
+	inviteeTicket, invReplay, err := svc.HandleExhibitorPassRequested(ctx, domain.ExhibitorPassRequestedEvent{
+		EventType:       "exhibitor.pass_requested",
+		IdempotencyKey:  "exhibitor-invitee:222",
+		EventID:         eventID,
+		ExhibitorID:     exhibitorID,
+		ExhibitorName:   "Helios Robotics",
+		PassKind:        domain.PassKindInvitee,
+		AttendeeName:    "Deniz Guest",
+		AttendeeEmail:   "deniz@partner.io",
+		AttendeeCompany: strPtr("Partner Corp"),
+		AttendeeTitle:   strPtr("CTO"),
+	})
+	if err != nil {
+		t.Fatalf("HandleExhibitorPassRequested (invitee) failed: %v", err)
+	}
+	if invReplay || inviteeTicket.TicketTypeName != "Exhibitor Guest Invitation" ||
+		inviteeTicket.BadgeLabel == nil || *inviteeTicket.BadgeLabel != "Guest" ||
+		inviteeTicket.AttendeeCompany == nil || *inviteeTicket.AttendeeCompany != "Partner Corp" {
+		t.Fatalf("unexpected invitee ticket: %+v", inviteeTicket)
+	}
+	lastInv, _ := pub.lastByRoutingKey(service.RoutingKeyTicketIssued)
+	invEvt := lastInv.(domain.TicketIssuedEvent)
+	if invEvt.PassKind != "invitee" || invEvt.InvitedBy == nil || *invEvt.InvitedBy != "Helios Robotics" {
+		t.Fatalf("unexpected invitee ticket.issued payload: %+v", invEvt)
+	}
+
+	// System ticket types must stay hidden from public active ticket types list.
+	publicTiers, err := svc.ListActiveTicketTypes(ctx, eventID)
+	if err != nil || len(publicTiers) != 0 {
+		t.Fatalf("expected system exhibitor pass tiers to remain hidden from public checkout, got %+v (%v)", publicTiers, err)
+	}
+
+	// Invalid pass_kind rejected with ErrInvalidInput.
+	if _, _, err := svc.HandleExhibitorPassRequested(ctx, domain.ExhibitorPassRequestedEvent{
+		IdempotencyKey: "bad-kind",
+		EventID:        eventID,
+		ExhibitorID:    exhibitorID,
+		ExhibitorName:  "Helios Robotics",
+		PassKind:       "invalid",
+		AttendeeName:   "Test",
+		AttendeeEmail:  "test@example.com",
+	}); !errors.Is(err, domain.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for invalid pass_kind, got %v", err)
 	}
 }

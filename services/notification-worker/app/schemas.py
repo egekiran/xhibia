@@ -21,6 +21,8 @@ class TicketIssuedPayload(BaseModel):
     section: str | None = Field(default=None, max_length=100)
     perks: list[str] = Field(default_factory=list)
     badge_label: str | None = Field(default=None, max_length=50)
+    pass_kind: Literal["standard", "staff", "invitee"] = Field(default="standard")
+    invited_by: str | None = Field(default=None, max_length=255)
     user_id: UUID
     attendee_name: str = Field(min_length=1, max_length=255)
     attendee_email: str = Field(min_length=3, max_length=255)
@@ -42,7 +44,7 @@ class TicketIssuedPayload(BaseModel):
             return stripped if stripped else "General Admission"
         return str(value)
 
-    @field_validator("section", "badge_label", mode="before")
+    @field_validator("section", "badge_label", "invited_by", mode="before")
     @classmethod
     def normalize_optional_text(cls, value: object) -> str | None:
         if value is None:
@@ -50,6 +52,16 @@ class TicketIssuedPayload(BaseModel):
         if isinstance(value, str):
             stripped = value.strip()
             return stripped if stripped else None
+        return str(value)
+
+    @field_validator("pass_kind", mode="before")
+    @classmethod
+    def normalize_pass_kind(cls, value: object) -> str:
+        if value is None:
+            return "standard"
+        if isinstance(value, str):
+            normalized = value.strip().lower()
+            return normalized if normalized else "standard"
         return str(value)
 
     @field_validator("perks", mode="before")
