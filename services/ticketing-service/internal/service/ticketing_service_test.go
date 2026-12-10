@@ -417,8 +417,129 @@ func (m *memoryTicketStore) GetOrPrintDeskBadge(_ context.Context, ticketID uuid
 		Perks:           t.Perks,
 		QRToken:         t.QRToken,
 		CheckedInAt:     t.CheckedInAt,
+		PaymentChannel:  t.PaymentChannel,
 		Reprint:         reprint,
 	}, markedNow, nil
+}
+
+func (m *memoryTicketStore) CreateWalkInTicket(_ context.Context, params repository.CreateWalkInTicketParams) (repository.CreateWalkInTicketResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if id, ok := m.byIdem[params.IdempotencyKey]; ok {
+		existing := m.tickets[id]
+		if existing.EventID != params.EventID {
+			return repository.CreateWalkInTicketResult{}, domain.ErrIdempotencyConflict
+		}
+		return repository.CreateWalkInTicketResult{
+			Ticket:        existing,
+			Badge:         memTicketToDeskBadge(existing),
+			AlreadyExists: true,
+		}, nil
+	}
+
+	tt, ok := m.ticketTypes[params.TicketTypeID]
+	if !ok || tt.EventID != params.EventID {
+		return repository.CreateWalkInTicketResult{}, domain.ErrNotFound
+	}
+	if !tt.IsActive {
+		return repository.CreateWalkInTicketResult{}, domain.ErrTicketInactive
+	}
+	if tt.PriceMinor == 0 && params.PaymentMethod != domain.PaymentChannelFree {
+		return repository.CreateWalkInTicketResult{}, domain.ErrInvalidInput
+	}
+	if tt.PriceMinor > 0 && params.PaymentMethod != domain.PaymentChannelCash && params.PaymentMethod != domain.PaymentChannelPOS {
+		return repository.CreateWalkInTicketResult{}, domain.ErrInvalidInput
+	}
+	if maxCap, hasCap := m.eventCapacities[params.EventID]; hasCap {
+		totalSold := 0
+		for _, other := range m.ticketTypes {
+			if other.EventID == params.EventID {
+				totalSold += other.SoldCount
+			}
+		}
+		if totalSold >= maxCap {
+			return repository.CreateWalkInTicketResult{}, domain.ErrEventCapacityReached
+		}
+	}
+	if tt.SoldCount >= tt.Quota {
+		return repository.CreateWalkInTicketResult{}, domain.ErrSoldOut
+	}
+
+	tt.SoldCount++
+	tt.Remaining = tt.Quota - tt.SoldCount
+	m.ticketTypes[tt.ID] = tt
+
+	now := time.Now().UTC()
+	ticketID := uuid.New()
+	qrToken, err := params.GenerateQR(ticketID, params.EventID)
+	if err != nil {
+		return repository.CreateWalkInTicketResult{}, err
+	}
+	status := domain.TicketStatusIssued
+	var checkedInAt *time.Time
+	if params.MarkCheckedIn {
+		status = domain.TicketStatusCheckedIn
+		checkedInAt = &now
+	}
+	perks := make([]string, len(tt.Perks))
+	copy(perks, tt.Perks)
+	opID := params.OperatorUserID
+	ticket := domain.Ticket{
+		ID:              ticketID,
+		EventID:         params.EventID,
+		TicketTypeID:    tt.ID,
+		TicketTypeName:  tt.Name,
+		Section:         tt.Section,
+		Perks:           perks,
+		BadgeLabel:      tt.BadgeLabel,
+		UserID:          params.OperatorUserID,
+		IdempotencyKey:  params.IdempotencyKey,
+		AttendeeName:    params.AttendeeName,
+		AttendeeEmail:   params.AttendeeEmail,
+		AttendeeCompany: params.AttendeeCompany,
+		AttendeeTitle:   params.AttendeeTitle,
+		PaymentChannel:  params.PaymentMethod,
+		IssuedByUserID:  &opID,
+		Status:          status,
+		QRToken:         &qrToken,
+		CheckedInAt:     checkedInAt,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}
+	m.tickets[ticketID] = ticket
+	m.byIdem[params.IdempotencyKey] = ticketID
+	m.byQR[qrToken] = ticketID
+
+	return repository.CreateWalkInTicketResult{
+		Ticket:        ticket,
+		TicketType:    tt,
+		Badge:         memTicketToDeskBadge(ticket),
+		AlreadyExists: false,
+	}, nil
+}
+
+func memTicketToDeskBadge(t domain.Ticket) domain.DeskBadge {
+	perks := t.Perks
+	if perks == nil {
+		perks = []string{}
+	}
+	return domain.DeskBadge{
+		TicketID:        t.ID,
+		EventID:         t.EventID,
+		AttendeeName:    t.AttendeeName,
+		AttendeeEmail:   t.AttendeeEmail,
+		AttendeeCompany: t.AttendeeCompany,
+		AttendeeTitle:   t.AttendeeTitle,
+		TicketTypeName:  t.TicketTypeName,
+		BadgeLabel:      t.BadgeLabel,
+		Section:         t.Section,
+		Perks:           perks,
+		QRToken:         t.QRToken,
+		CheckedInAt:     t.CheckedInAt,
+		PaymentChannel:  t.PaymentChannel,
+		Reprint:         false,
+	}
 }
 
 type memoryCheckinStore struct {
@@ -1286,5 +1407,208 @@ func TestDeskSearchAttendeeEditBadgeReprintAndRedisConsistency(t *testing.T) {
 	}
 	if !badge2.Reprint || badge2.CheckedInAt == nil {
 		t.Fatalf("expected reprint=true on second desk badge print, got %+v", badge2)
+	}
+}
+
+func TestWalkInTicketSalesValidationCapacityIdempotencyAndRedis(t *testing.T) {
+	ctx := context.Background()
+	store := newMemoryTicketStore()
+	checkin := newMemoryCheckinStore()
+	pub := &spyPublisher{}
+	svc := service.NewTicketingService(store, newStubPaymentGateway(), pub, checkin, "test-secret", nil)
+
+	eventID := uuid.New()
+	otherEventID := uuid.New()
+	admin := &auth.Claims{UserID: uuid.New(), Email: "admin@xhibia.test", Role: domain.RoleSuperAdmin}
+	kiosk := &auth.Claims{UserID: uuid.New(), Email: "desk@xhibia.test", Role: domain.RoleKiosk, EventID: &eventID}
+	otherKiosk := &auth.Claims{UserID: uuid.New(), Email: "other@xhibia.test", Role: domain.RoleKiosk, EventID: &otherEventID}
+
+	freeTier, err := svc.CreateTicketType(ctx, admin, service.CreateTicketTypeInput{
+		EventID:    eventID,
+		Name:       "Standard Visitor",
+		PriceMinor: 0,
+		Currency:   "TRY",
+		Quota:      5,
+		BadgeLabel: strPtr("Visitor"),
+		Section:    strPtr("Main Hall"),
+	})
+	if err != nil {
+		t.Fatalf("create free tier: %v", err)
+	}
+	paidTier, err := svc.CreateTicketType(ctx, admin, service.CreateTicketTypeInput{
+		EventID:    eventID,
+		Name:       "VIP Walk-in",
+		PriceMinor: 75000,
+		Currency:   "TRY",
+		Quota:      2,
+		BadgeLabel: strPtr("VIP"),
+		Section:    strPtr("VIP Lounge"),
+		Perks:      []string{"Fast Track"},
+	})
+	if err != nil {
+		t.Fatalf("create paid tier: %v", err)
+	}
+
+	boolPtr := func(v bool) *bool { return &v }
+
+	// Cross-event kiosk forbidden.
+	if _, err := svc.CreateWalkInTicket(ctx, otherKiosk, service.CreateWalkInTicketInput{
+		EventID:        eventID,
+		TicketTypeID:   freeTier.ID,
+		AttendeeName:   "Blocked User",
+		AttendeeEmail:  "blocked@xhibia.test",
+		PaymentMethod:  "free",
+		MarkCheckedIn:  boolPtr(true),
+		IdempotencyKey: "walkin-forbidden",
+	}); !errors.Is(err, domain.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden for cross-event kiosk, got %v", err)
+	}
+
+	// Payment method mismatch: cash on free tier -> ErrInvalidInput; free on paid tier -> ErrInvalidInput.
+	if _, err := svc.CreateWalkInTicket(ctx, kiosk, service.CreateWalkInTicketInput{
+		EventID:        eventID,
+		TicketTypeID:   freeTier.ID,
+		AttendeeName:   "Mismatch One",
+		AttendeeEmail:  "m1@xhibia.test",
+		PaymentMethod:  "cash",
+		MarkCheckedIn:  boolPtr(true),
+		IdempotencyKey: "walkin-mismatch-1",
+	}); !errors.Is(err, domain.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for cash on free tier, got %v", err)
+	}
+	if _, err := svc.CreateWalkInTicket(ctx, kiosk, service.CreateWalkInTicketInput{
+		EventID:        eventID,
+		TicketTypeID:   paidTier.ID,
+		AttendeeName:   "Mismatch Two",
+		AttendeeEmail:  "m2@xhibia.test",
+		PaymentMethod:  "free",
+		MarkCheckedIn:  boolPtr(true),
+		IdempotencyKey: "walkin-mismatch-2",
+	}); !errors.Is(err, domain.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for free on paid tier, got %v", err)
+	}
+
+	// Set event capacity = 3 so we can verify capacity across tiers.
+	maxCap := 3
+	if _, err := svc.SetEventCapacity(ctx, admin, eventID, &maxCap); err != nil {
+		t.Fatalf("set event capacity: %v", err)
+	}
+
+	// 1. Free walk-in with mark_checked_in = false -> status issued, checked_in_at nil.
+	freeBadge, err := svc.CreateWalkInTicket(ctx, kiosk, service.CreateWalkInTicketInput{
+		EventID:         eventID,
+		TicketTypeID:    freeTier.ID,
+		AttendeeName:    "Ali Free",
+		AttendeeEmail:   "ali@free.test",
+		AttendeeCompany: strPtr("  Free Co  "),
+		AttendeeTitle:   strPtr("  Guest  "),
+		PaymentMethod:   "free",
+		MarkCheckedIn:   boolPtr(false),
+		IdempotencyKey:  "walkin-free-1",
+	})
+	if err != nil {
+		t.Fatalf("free walk-in failed: %v", err)
+	}
+	if freeBadge.CheckedInAt != nil || freeBadge.PaymentChannel != domain.PaymentChannelFree || freeBadge.Reprint || freeBadge.QRToken == nil {
+		t.Fatalf("unexpected free walk-in badge: %+v", freeBadge)
+	}
+	if freeBadge.AttendeeCompany == nil || *freeBadge.AttendeeCompany != "Free Co" {
+		t.Fatalf("expected trimmed company, got %+v", freeBadge.AttendeeCompany)
+	}
+
+	// 2. Paid Cash walk-in with mark_checked_in omitted (defaults to true) -> checked_in immediately + Redis updated.
+	cashBadge, err := svc.CreateWalkInTicket(ctx, kiosk, service.CreateWalkInTicketInput{
+		EventID:         eventID,
+		TicketTypeID:    paidTier.ID,
+		AttendeeName:    "Ece Cash",
+		AttendeeEmail:   "ece@cash.test",
+		AttendeeCompany: strPtr("Cash Corp"),
+		AttendeeTitle:   strPtr("CFO"),
+		PaymentMethod:   "cash",
+		IdempotencyKey:  "walkin-cash-1",
+	})
+	if err != nil {
+		t.Fatalf("cash walk-in failed: %v", err)
+	}
+	if cashBadge.CheckedInAt == nil || cashBadge.PaymentChannel != domain.PaymentChannelCash || cashBadge.Reprint || cashBadge.QRToken == nil {
+		t.Fatalf("unexpected cash walk-in badge: %+v", cashBadge)
+	}
+	// Duplicate scan via kiosk must fail with ErrAlreadyCheckedIn (Redis + DB consistent).
+	if _, err := svc.ScanCheckIn(ctx, kiosk, service.CheckinScanInput{
+		QRToken: *cashBadge.QRToken,
+		EventID: eventID,
+	}); !errors.Is(err, domain.ErrAlreadyCheckedIn) {
+		t.Fatalf("expected ErrAlreadyCheckedIn after checked-in walk-in, got %v", err)
+	}
+
+	// Idempotent replay with same key returns same ticket without consuming extra quota or publishing again.
+	pubCountBefore := pub.countByRoutingKey("ticket.issued")
+	replayBadge, err := svc.CreateWalkInTicket(ctx, kiosk, service.CreateWalkInTicketInput{
+		EventID:        eventID,
+		TicketTypeID:   paidTier.ID,
+		AttendeeName:   "Ece Cash",
+		AttendeeEmail:  "ece@cash.test",
+		PaymentMethod:  "cash",
+		MarkCheckedIn:  boolPtr(true),
+		IdempotencyKey: "walkin-cash-1",
+	})
+	if err != nil {
+		t.Fatalf("idempotent walk-in replay failed: %v", err)
+	}
+	if replayBadge.TicketID != cashBadge.TicketID {
+		t.Fatalf("expected same ticket id on replay, got %s vs %s", replayBadge.TicketID, cashBadge.TicketID)
+	}
+	if pub.countByRoutingKey("ticket.issued") != pubCountBefore {
+		t.Fatalf("expected no duplicate ticket.issued publish on idempotent replay")
+	}
+
+	// 3. Paid POS walk-in fills paid tier quota (2/2) and event capacity (3/3).
+	posBadge, err := svc.CreateWalkInTicket(ctx, kiosk, service.CreateWalkInTicketInput{
+		EventID:        eventID,
+		TicketTypeID:   paidTier.ID,
+		AttendeeName:   "Can POS",
+		AttendeeEmail:  "can@pos.test",
+		PaymentMethod:  "pos",
+		MarkCheckedIn:  boolPtr(true),
+		IdempotencyKey: "walkin-pos-1",
+	})
+	if err != nil {
+		t.Fatalf("pos walk-in failed: %v", err)
+	}
+	if posBadge.PaymentChannel != domain.PaymentChannelPOS {
+		t.Fatalf("expected payment_channel=pos, got %s", posBadge.PaymentChannel)
+	}
+
+	// 4. Event capacity (3/3) now blocks even the free tier which still has quota.
+	if _, err := svc.CreateWalkInTicket(ctx, kiosk, service.CreateWalkInTicketInput{
+		EventID:        eventID,
+		TicketTypeID:   freeTier.ID,
+		AttendeeName:   "Overflow Free",
+		AttendeeEmail:  "overflow@free.test",
+		PaymentMethod:  "free",
+		MarkCheckedIn:  boolPtr(true),
+		IdempotencyKey: "walkin-overflow-cap",
+	}); !errors.Is(err, domain.ErrEventCapacityReached) {
+		t.Fatalf("expected ErrEventCapacityReached, got %v", err)
+	}
+
+	// Clear event capacity -> paid tier still enforces its own quota (2/2 -> ErrSoldOut).
+	if _, err := svc.SetEventCapacity(ctx, admin, eventID, nil); err != nil {
+		t.Fatalf("clear capacity: %v", err)
+	}
+	if _, err := svc.CreateWalkInTicket(ctx, kiosk, service.CreateWalkInTicketInput{
+		EventID:        eventID,
+		TicketTypeID:   paidTier.ID,
+		AttendeeName:   "Overflow Paid",
+		AttendeeEmail:  "overflow@paid.test",
+		PaymentMethod:  "cash",
+		MarkCheckedIn:  boolPtr(true),
+		IdempotencyKey: "walkin-overflow-tier",
+	}); !errors.Is(err, domain.ErrSoldOut) {
+		t.Fatalf("expected ErrSoldOut on full paid tier, got %v", err)
+	}
+
+	if pub.countByRoutingKey("ticket.issued") != 3 {
+		t.Fatalf("expected 3 ticket.issued events published for 3 walk-ins, got %d", pub.countByRoutingKey("ticket.issued"))
 	}
 }

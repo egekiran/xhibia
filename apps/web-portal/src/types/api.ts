@@ -123,6 +123,10 @@ export interface TicketType {
 
 export type TicketStatus = 'pending_payment' | 'issued' | 'cancelled' | 'checked_in'
 
+export type PaymentChannel = 'online' | 'cash' | 'pos' | 'free'
+
+export type WalkInPaymentMethod = 'free' | 'cash' | 'pos'
+
 export interface Ticket {
   id: string
   event_id: string
@@ -138,11 +142,48 @@ export interface Ticket {
   attendee_company?: string | null
   attendee_title?: string | null
   payment_id: string | null
+  payment_channel?: PaymentChannel
+  issued_by_user_id?: string | null
   status: TicketStatus
   qr_token: string | null
   checked_in_at: string | null
   created_at: string
   updated_at: string
+}
+
+export interface DeskAttendee {
+  ticket_id: string
+  event_id: string
+  ticket_type_id: string
+  attendee_name: string
+  attendee_email: string
+  attendee_company: string | null
+  attendee_title: string | null
+  status: TicketStatus
+  checked_in_at: string | null
+  qr_token: string | null
+  ticket_type_name: string
+  badge_label: string | null
+  section: string | null
+  payment_channel: PaymentChannel
+  created_at: string
+}
+
+export interface DeskBadge {
+  ticket_id: string
+  event_id: string
+  attendee_name: string
+  attendee_email: string
+  attendee_company: string | null
+  attendee_title: string | null
+  ticket_type_name: string
+  badge_label: string | null
+  section: string | null
+  perks: string[]
+  qr_token: string | null
+  checked_in_at: string | null
+  payment_channel: PaymentChannel
+  reprint: boolean
 }
 
 export type PaymentStatus = 'pending' | 'paid' | 'failed' | 'refunded'

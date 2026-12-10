@@ -258,4 +258,59 @@ func TestPostgresQuotaLockingAndRedisCheckInIntegration(t *testing.T) {
 	if err != nil || marked2 || !badge2.Reprint {
 		t.Fatalf("expected second desk print to return reprint=true, got badge=%+v marked=%v err=%v", badge2, marked2, err)
 	}
+
+	// Step 2B: Verify walk-in box office creation (cash payment, checked in, idempotency).
+	paidWalkInType, err := repo.CreateTicketType(ctx, domain.TicketType{
+		EventID:    eventID,
+		Name:       "Door Pass",
+		PriceMinor: 25000,
+		Currency:   "TRY",
+		Quota:      1,
+		IsActive:   true,
+	})
+	if err != nil {
+		t.Fatalf("CreateTicketType for walk-in: %v", err)
+	}
+	opID := uuid.New()
+	walkInCompany := "WalkIn Corp"
+	walkInTitle := "Founder"
+	walkInRes, err := repo.CreateWalkInTicket(ctx, repository.CreateWalkInTicketParams{
+		EventID:         eventID,
+		TicketTypeID:    paidWalkInType.ID,
+		OperatorUserID:  opID,
+		AttendeeName:    "Door Visitor",
+		AttendeeEmail:   "door@xhibia.test",
+		AttendeeCompany: &walkInCompany,
+		AttendeeTitle:   &walkInTitle,
+		PaymentMethod:   domain.PaymentChannelCash,
+		MarkCheckedIn:   true,
+		IdempotencyKey:  "pg-walkin-1",
+		GenerateQR: func(ticketID, evID uuid.UUID) (string, error) {
+			return "qr-walkin-" + ticketID.String(), nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateWalkInTicket failed: %v", err)
+	}
+	if walkInRes.AlreadyExists || walkInRes.Ticket.PaymentChannel != domain.PaymentChannelCash ||
+		walkInRes.Ticket.IssuedByUserID == nil || *walkInRes.Ticket.IssuedByUserID != opID ||
+		walkInRes.Badge.CheckedInAt == nil || walkInRes.Badge.Reprint {
+		t.Fatalf("unexpected walk-in postgres result: %+v", walkInRes)
+	}
+	// Quota (1) exhausted -> next walk-in fails with ErrSoldOut.
+	if _, err := repo.CreateWalkInTicket(ctx, repository.CreateWalkInTicketParams{
+		EventID:        eventID,
+		TicketTypeID:   paidWalkInType.ID,
+		OperatorUserID: opID,
+		AttendeeName:   "Second Visitor",
+		AttendeeEmail:  "door2@xhibia.test",
+		PaymentMethod:  domain.PaymentChannelPOS,
+		MarkCheckedIn:  true,
+		IdempotencyKey: "pg-walkin-2",
+		GenerateQR: func(ticketID, evID uuid.UUID) (string, error) {
+			return "qr-walkin-" + ticketID.String(), nil
+		},
+	}); err != domain.ErrSoldOut {
+		t.Fatalf("expected ErrSoldOut on second walk-in, got %v", err)
+	}
 }

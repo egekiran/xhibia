@@ -1,6 +1,8 @@
 import { apiClient } from '@/api/client'
 import type {
   ApiEnvelope,
+  DeskAttendee,
+  DeskBadge,
   EventApiKeyCreated,
   EventCapacity,
   EventItem,
@@ -15,6 +17,7 @@ import type {
   ProductAttributeValue,
   Ticket,
   TicketType,
+  WalkInPaymentMethod,
 } from '@/types/api'
 
 export interface CreateEventPayload {
@@ -83,6 +86,30 @@ export interface PurchaseTicketPayload {
   attendee_email: string
   attendee_company?: string | null
   attendee_title?: string | null
+  idempotency_key: string
+}
+
+export interface ListDeskAttendeesParams {
+  q?: string
+  status?: 'valid' | 'issued' | 'checked_in' | 'cancelled'
+  limit?: number
+}
+
+export interface UpdateDeskAttendeePayload {
+  attendee_name?: string
+  attendee_company?: string | null
+  attendee_title?: string | null
+}
+
+export interface CreateWalkInTicketPayload {
+  event_id: string
+  ticket_type_id: string
+  attendee_name: string
+  attendee_email: string
+  attendee_company?: string | null
+  attendee_title?: string | null
+  payment_method: WalkInPaymentMethod
+  mark_checked_in?: boolean
   idempotency_key: string
 }
 
@@ -209,6 +236,43 @@ export const ticketingApi = {
 
   async listMyTickets(): Promise<Ticket[]> {
     const res = await apiClient.get<ApiEnvelope<Ticket[]>>('/tickets/my')
+    return res.data.data
+  },
+}
+
+export const deskApi = {
+  async listDeskAttendees(
+    eventId: string,
+    params?: ListDeskAttendeesParams,
+  ): Promise<DeskAttendee[]> {
+    const res = await apiClient.get<ApiEnvelope<DeskAttendee[]>>(
+      `/desk/events/${encodeURIComponent(eventId)}/attendees`,
+      { params },
+    )
+    return res.data.data
+  },
+
+  async updateDeskAttendee(
+    ticketId: string,
+    payload: UpdateDeskAttendeePayload,
+  ): Promise<Ticket> {
+    const res = await apiClient.patch<ApiEnvelope<Ticket>>(
+      `/desk/tickets/${encodeURIComponent(ticketId)}/attendee`,
+      payload,
+    )
+    return res.data.data
+  },
+
+  async printDeskBadge(ticketId: string, markCheckedIn = true): Promise<DeskBadge> {
+    const res = await apiClient.post<ApiEnvelope<DeskBadge>>(
+      `/desk/tickets/${encodeURIComponent(ticketId)}/badge`,
+      { mark_checked_in: markCheckedIn },
+    )
+    return res.data.data
+  },
+
+  async createWalkInTicket(payload: CreateWalkInTicketPayload): Promise<DeskBadge> {
+    const res = await apiClient.post<ApiEnvelope<DeskBadge>>('/desk/walk-in', payload)
     return res.data.data
   },
 }

@@ -355,8 +355,114 @@ func (r *simpleRepo) GetOrPrintDeskBadge(_ context.Context, ticketID uuid.UUID, 
 		Perks:           t.Perks,
 		QRToken:         t.QRToken,
 		CheckedInAt:     t.CheckedInAt,
+		PaymentChannel:  t.PaymentChannel,
 		Reprint:         reprint,
 	}, markedNow, nil
+}
+func (r *simpleRepo) CreateWalkInTicket(_ context.Context, params repository.CreateWalkInTicketParams) (repository.CreateWalkInTicketResult, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, existing := range r.tickets {
+		if existing.IdempotencyKey == params.IdempotencyKey {
+			if existing.EventID != params.EventID {
+				return repository.CreateWalkInTicketResult{}, domain.ErrIdempotencyConflict
+			}
+			return repository.CreateWalkInTicketResult{
+				Ticket: existing,
+				Badge: domain.DeskBadge{
+					TicketID:        existing.ID,
+					EventID:         existing.EventID,
+					AttendeeName:    existing.AttendeeName,
+					AttendeeEmail:   existing.AttendeeEmail,
+					AttendeeCompany: existing.AttendeeCompany,
+					AttendeeTitle:   existing.AttendeeTitle,
+					TicketTypeName:  existing.TicketTypeName,
+					BadgeLabel:      existing.BadgeLabel,
+					Section:         existing.Section,
+					Perks:           existing.Perks,
+					QRToken:         existing.QRToken,
+					CheckedInAt:     existing.CheckedInAt,
+					PaymentChannel:  existing.PaymentChannel,
+					Reprint:         false,
+				},
+				AlreadyExists: true,
+			}, nil
+		}
+	}
+	tt, ok := r.ticketTypes[params.TicketTypeID]
+	if !ok || tt.EventID != params.EventID {
+		return repository.CreateWalkInTicketResult{}, domain.ErrNotFound
+	}
+	if tt.PriceMinor == 0 && params.PaymentMethod != domain.PaymentChannelFree {
+		return repository.CreateWalkInTicketResult{}, domain.ErrInvalidInput
+	}
+	if tt.PriceMinor > 0 && params.PaymentMethod != domain.PaymentChannelCash && params.PaymentMethod != domain.PaymentChannelPOS {
+		return repository.CreateWalkInTicketResult{}, domain.ErrInvalidInput
+	}
+	if tt.SoldCount >= tt.Quota {
+		return repository.CreateWalkInTicketResult{}, domain.ErrSoldOut
+	}
+	tt.SoldCount++
+	tt.Remaining = tt.Quota - tt.SoldCount
+	r.ticketTypes[tt.ID] = tt
+
+	id := uuid.New()
+	tok, err := params.GenerateQR(id, params.EventID)
+	if err != nil {
+		return repository.CreateWalkInTicketResult{}, err
+	}
+	now := time.Now().UTC()
+	status := domain.TicketStatusIssued
+	var checkedInAt *time.Time
+	if params.MarkCheckedIn {
+		status = domain.TicketStatusCheckedIn
+		checkedInAt = &now
+	}
+	opID := params.OperatorUserID
+	t := domain.Ticket{
+		ID:              id,
+		EventID:         params.EventID,
+		TicketTypeID:    tt.ID,
+		TicketTypeName:  tt.Name,
+		Section:         tt.Section,
+		Perks:           tt.Perks,
+		BadgeLabel:      tt.BadgeLabel,
+		UserID:          params.OperatorUserID,
+		IdempotencyKey:  params.IdempotencyKey,
+		AttendeeName:    params.AttendeeName,
+		AttendeeEmail:   params.AttendeeEmail,
+		AttendeeCompany: params.AttendeeCompany,
+		AttendeeTitle:   params.AttendeeTitle,
+		PaymentChannel:  params.PaymentMethod,
+		IssuedByUserID:  &opID,
+		Status:          status,
+		QRToken:         &tok,
+		CheckedInAt:     checkedInAt,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}
+	r.tickets[id] = t
+	r.byQR[tok] = id
+	return repository.CreateWalkInTicketResult{
+		Ticket:     t,
+		TicketType: tt,
+		Badge: domain.DeskBadge{
+			TicketID:        t.ID,
+			EventID:         t.EventID,
+			AttendeeName:    t.AttendeeName,
+			AttendeeEmail:   t.AttendeeEmail,
+			AttendeeCompany: t.AttendeeCompany,
+			AttendeeTitle:   t.AttendeeTitle,
+			TicketTypeName:  t.TicketTypeName,
+			BadgeLabel:      t.BadgeLabel,
+			Section:         t.Section,
+			Perks:           t.Perks,
+			QRToken:         t.QRToken,
+			CheckedInAt:     t.CheckedInAt,
+			PaymentChannel:  t.PaymentChannel,
+			Reprint:         false,
+		},
+	}, nil
 }
 
 func generateTestRSA(t *testing.T) (*rsa.PrivateKey, string) {
@@ -709,5 +815,67 @@ func TestHTTPHandlersHealthRBACAndKioskDoubleScan(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &deskBadgeResp); err != nil || !deskBadgeResp.Data.Reprint ||
 		deskBadgeResp.Data.AttendeeCompany == nil || *deskBadgeResp.Data.AttendeeCompany != "Xhibia Corp" {
 		t.Fatalf("expected reprint=true with updated company, got %+v (%v)", deskBadgeResp.Data, err)
+	}
+
+	// 9. Walk-in Box Office Sale: visitor -> 403, kiosk -> 201 Created with payment_channel and checked_in_at.
+	paidTTBody := mustMarshal(t, map[string]any{
+		"event_id":    eventID.String(),
+		"name":        "Door VIP",
+		"price_minor": 50000,
+		"currency":    "TRY",
+		"quota":       5,
+		"badge_label": "VIP",
+		"section":     "Main Floor",
+	})
+	reqPaidTT := httptest.NewRequest(http.MethodPost, "/api/v1/tickets/types", bytes.NewReader(paidTTBody))
+	reqPaidTT.Header.Set("Authorization", "Bearer "+organizerToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, reqPaidTT)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 creating paid tier, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var paidTTResp struct {
+		Data domain.TicketType `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &paidTTResp); err != nil {
+		t.Fatalf("decode paid tier: %v", err)
+	}
+
+	walkInBody := mustMarshal(t, map[string]any{
+		"event_id":         eventID.String(),
+		"ticket_type_id":   paidTTResp.Data.ID.String(),
+		"attendee_name":    "Walkin Guest",
+		"attendee_email":   "walkin@xhibia.test",
+		"attendee_company": "Door Co",
+		"attendee_title":   "Buyer",
+		"payment_method":   "cash",
+		"idempotency_key":  "http-walkin-1",
+	})
+	reqWalkInForbidden := httptest.NewRequest(http.MethodPost, "/api/v1/desk/walk-in", bytes.NewReader(walkInBody))
+	reqWalkInForbidden.Header.Set("Authorization", "Bearer "+visitorToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, reqWalkInForbidden)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for visitor calling walk-in, got %d", rec.Code)
+	}
+
+	reqWalkIn := httptest.NewRequest(http.MethodPost, "/api/v1/desk/walk-in", bytes.NewReader(walkInBody))
+	reqWalkIn.Header.Set("Authorization", "Bearer "+kioskToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, reqWalkIn)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 creating walk-in ticket, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var walkInResp struct {
+		Data domain.DeskBadge `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &walkInResp); err != nil {
+		t.Fatalf("decode walk-in response: %v", err)
+	}
+	if walkInResp.Data.PaymentChannel != domain.PaymentChannelCash ||
+		walkInResp.Data.CheckedInAt == nil ||
+		walkInResp.Data.Reprint ||
+		walkInResp.Data.QRToken == nil {
+		t.Fatalf("unexpected walk-in badge payload: %+v", walkInResp.Data)
 	}
 }

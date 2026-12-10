@@ -57,6 +57,9 @@ func NewRouter(h *Handler, verifier *auth.Verifier, m *metrics.Metrics) http.Han
 
 			r.With(auth.RequireRoles(domain.RoleSuperAdmin, domain.RoleOrganizer, domain.RoleKiosk)).
 				Post("/desk/tickets/{ticket_id}/badge", h.PrintDeskBadge)
+
+			r.With(auth.RequireRoles(domain.RoleSuperAdmin, domain.RoleOrganizer, domain.RoleKiosk)).
+				Post("/desk/walk-in", h.CreateWalkInTicket)
 		})
 	})
 

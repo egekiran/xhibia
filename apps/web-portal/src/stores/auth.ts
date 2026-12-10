@@ -15,8 +15,12 @@ export const useAuthStore = defineStore('auth', () => {
     return user.value !== null && roles.includes(user.value.role)
   }
 
-  const canAccessDashboard = computed(() => hasRole('super_admin', 'organizer', 'exhibitor'))
+  const canAccessDashboard = computed(() =>
+    hasRole('super_admin', 'organizer', 'exhibitor', 'kiosk'),
+  )
   const canManageEvents = computed(() => hasRole('super_admin', 'organizer'))
+  const canManageCatalog = computed(() => hasRole('super_admin', 'organizer', 'exhibitor'))
+  const canOperateDesk = computed(() => hasRole('super_admin', 'organizer', 'kiosk'))
 
   function clearSession(): void {
     tokenStorage.clear()
@@ -106,6 +110,8 @@ export const useAuthStore = defineStore('auth', () => {
     role,
     canAccessDashboard,
     canManageEvents,
+    canManageCatalog,
+    canOperateDesk,
     hasRole,
     initialize,
     fetchMe,

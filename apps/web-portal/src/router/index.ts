@@ -48,14 +48,16 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/dashboard',
     component: () => import('@/views/dashboard/DashboardLayout.vue'),
-    meta: { requiresAuth: true, roles: ['super_admin', 'organizer', 'exhibitor'] },
+    meta: { requiresAuth: true, roles: ['super_admin', 'organizer', 'exhibitor', 'kiosk'] },
     children: [
       {
         path: '',
         name: 'dashboard-index',
         redirect: () => {
           const auth = useAuthStore()
-          return auth.canManageEvents ? '/dashboard/events' : '/dashboard/catalog'
+          if (auth.canManageEvents) return '/dashboard/events'
+          if (auth.canOperateDesk) return '/dashboard/desk'
+          return '/dashboard/catalog'
         },
       },
       {
@@ -63,6 +65,12 @@ const routes: RouteRecordRaw[] = [
         name: 'dashboard-events',
         component: () => import('@/views/dashboard/DashboardEventsView.vue'),
         meta: { requiresAuth: true, roles: ['super_admin', 'organizer'] },
+      },
+      {
+        path: 'desk',
+        name: 'dashboard-desk',
+        component: () => import('@/views/dashboard/DashboardDeskView.vue'),
+        meta: { requiresAuth: true, roles: ['super_admin', 'organizer', 'kiosk'] },
       },
       {
         path: 'catalog',

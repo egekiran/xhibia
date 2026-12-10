@@ -478,6 +478,62 @@ func (h *Handler) PrintDeskBadge(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"data": badge})
 }
 
+type createWalkInTicketRequest struct {
+	EventID         string  `json:"event_id"`
+	TicketTypeID    string  `json:"ticket_type_id"`
+	AttendeeName    string  `json:"attendee_name"`
+	AttendeeEmail   string  `json:"attendee_email"`
+	AttendeeCompany *string `json:"attendee_company"`
+	AttendeeTitle   *string `json:"attendee_title"`
+	PaymentMethod   string  `json:"payment_method"`
+	MarkCheckedIn   *bool   `json:"mark_checked_in"`
+	IdempotencyKey  string  `json:"idempotency_key"`
+}
+
+func (h *Handler) CreateWalkInTicket(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.ClaimsFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "Unauthenticated.")
+		return
+	}
+
+	var req createWalkInTicketRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+
+	eventID, err := uuid.Parse(req.EventID)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "invalid_input", "event_id must be a valid UUID.")
+		return
+	}
+
+	ticketTypeID, err := uuid.Parse(req.TicketTypeID)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "invalid_input", "ticket_type_id must be a valid UUID.")
+		return
+	}
+
+	badge, err := h.svc.CreateWalkInTicket(r.Context(), claims, service.CreateWalkInTicketInput{
+		EventID:         eventID,
+		TicketTypeID:    ticketTypeID,
+		AttendeeName:    req.AttendeeName,
+		AttendeeEmail:   req.AttendeeEmail,
+		AttendeeCompany: req.AttendeeCompany,
+		AttendeeTitle:   req.AttendeeTitle,
+		PaymentMethod:   req.PaymentMethod,
+		MarkCheckedIn:   req.MarkCheckedIn,
+		IdempotencyKey:  req.IdempotencyKey,
+	})
+	if err != nil {
+		h.handleDomainError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, map[string]any{"data": badge})
+}
+
 func (h *Handler) handleDomainError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, domain.ErrInvalidInput):

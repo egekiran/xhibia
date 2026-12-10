@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { CalendarCog, Package } from 'lucide-vue-next'
+import { CalendarCog, Package, ScanLine } from 'lucide-vue-next'
 import { useAuthStore } from '@/stores/auth'
 
 const auth = useAuthStore()
@@ -24,6 +24,17 @@ const auth = useAuthStore()
           </RouterLink>
 
           <RouterLink
+            v-if="auth.canOperateDesk"
+            to="/dashboard/desk"
+            class="flex items-center gap-2 rounded-md px-2.5 py-2 font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+            active-class="bg-slate-900 text-white hover:bg-slate-900 hover:text-white"
+          >
+            <ScanLine class="h-4 w-4" />
+            <span>On-Site Desk</span>
+          </RouterLink>
+
+          <RouterLink
+            v-if="auth.canManageCatalog"
             to="/dashboard/catalog"
             class="flex items-center gap-2 rounded-md px-2.5 py-2 font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900"
             active-class="bg-slate-900 text-white hover:bg-slate-900 hover:text-white"

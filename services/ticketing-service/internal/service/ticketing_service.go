@@ -55,6 +55,7 @@ type TicketStore interface {
 	ListDeskAttendees(ctx context.Context, params repository.ListDeskAttendeesParams) ([]domain.DeskAttendee, error)
 	UpdateDeskAttendee(ctx context.Context, params repository.UpdateDeskAttendeeParams) (domain.Ticket, error)
 	GetOrPrintDeskBadge(ctx context.Context, ticketID uuid.UUID, markCheckedIn bool) (domain.DeskBadge, bool, error)
+	CreateWalkInTicket(ctx context.Context, params repository.CreateWalkInTicketParams) (repository.CreateWalkInTicketResult, error)
 }
 
 type PaymentGateway interface {
@@ -128,6 +129,18 @@ type UpdateDeskAttendeeInput struct {
 type PrintDeskBadgeInput struct {
 	TicketID      uuid.UUID
 	MarkCheckedIn bool
+}
+
+type CreateWalkInTicketInput struct {
+	EventID         uuid.UUID
+	TicketTypeID    uuid.UUID
+	AttendeeName    string
+	AttendeeEmail   string
+	AttendeeCompany *string
+	AttendeeTitle   *string
+	PaymentMethod   string
+	MarkCheckedIn   *bool
+	IdempotencyKey  string
 }
 
 type CheckinScanInput struct {
@@ -604,6 +617,103 @@ func (s *TicketingService) PrintDeskBadge(ctx context.Context, claims *auth.Clai
 	}
 
 	return badge, nil
+}
+
+func (s *TicketingService) CreateWalkInTicket(ctx context.Context, claims *auth.Claims, input CreateWalkInTicketInput) (domain.DeskBadge, error) {
+	if input.EventID == uuid.Nil || input.TicketTypeID == uuid.Nil {
+		return domain.DeskBadge{}, domain.ErrInvalidInput
+	}
+	if !canOperateEventDesk(claims, input.EventID) {
+		return domain.DeskBadge{}, domain.ErrForbidden
+	}
+
+	name := strings.TrimSpace(input.AttendeeName)
+	email := strings.ToLower(strings.TrimSpace(input.AttendeeEmail))
+	idemKey := strings.TrimSpace(input.IdempotencyKey)
+	if name == "" || utf8.RuneCountInString(name) > maxAttendeeNameLength || !strings.Contains(email, "@") || idemKey == "" {
+		return domain.DeskBadge{}, domain.ErrInvalidInput
+	}
+
+	var method domain.PaymentChannel
+	switch strings.ToLower(strings.TrimSpace(input.PaymentMethod)) {
+	case string(domain.PaymentChannelFree):
+		method = domain.PaymentChannelFree
+	case string(domain.PaymentChannelCash):
+		method = domain.PaymentChannelCash
+	case string(domain.PaymentChannelPOS):
+		method = domain.PaymentChannelPOS
+	default:
+		return domain.DeskBadge{}, domain.ErrInvalidInput
+	}
+
+	company, err := normalizeOptionalString(input.AttendeeCompany, maxAttendeeCompanyLength)
+	if err != nil {
+		return domain.DeskBadge{}, err
+	}
+	title, err := normalizeOptionalString(input.AttendeeTitle, maxAttendeeTitleLength)
+	if err != nil {
+		return domain.DeskBadge{}, err
+	}
+
+	markCheckedIn := true
+	if input.MarkCheckedIn != nil {
+		markCheckedIn = *input.MarkCheckedIn
+	}
+
+	res, err := s.repo.CreateWalkInTicket(ctx, repository.CreateWalkInTicketParams{
+		EventID:         input.EventID,
+		TicketTypeID:    input.TicketTypeID,
+		OperatorUserID:  claims.UserID,
+		IdempotencyKey:  idemKey,
+		AttendeeName:    name,
+		AttendeeEmail:   email,
+		AttendeeCompany: company,
+		AttendeeTitle:   title,
+		PaymentMethod:   method,
+		MarkCheckedIn:   markCheckedIn,
+		GenerateQR:      s.generateQRToken,
+	})
+	if err != nil {
+		return domain.DeskBadge{}, err
+	}
+
+	if res.AlreadyExists {
+		return res.Badge, nil
+	}
+
+	if res.TicketType.PriceMinor == 0 {
+		s.metrics.RecordTicketIssued(metrics.TicketTypeFree)
+	} else {
+		s.metrics.RecordTicketIssued(metrics.TicketTypePaid)
+	}
+
+	s.publishTicketIssued(ctx, res.Ticket)
+
+	if res.Badge.CheckedInAt != nil && res.Badge.QRToken != nil && *res.Badge.QRToken != "" {
+		s.metrics.RecordCheckinScan(metrics.CheckinResultSuccess)
+		if markErr := s.checkinStore.MarkCheckedIn(ctx, *res.Badge.QRToken, checkinDoneTTL); markErr != nil {
+			s.logger.Warn("failed to set redis checkin marker for walk-in ticket", "ticket_id", res.Badge.TicketID, "error", markErr)
+		}
+		if pubErr := s.publisher.Publish(ctx, RoutingKeyCheckinRecorded, map[string]any{
+			"event_type":       RoutingKeyCheckinRecorded,
+			"ticket_id":        res.Badge.TicketID,
+			"event_id":         res.Badge.EventID,
+			"attendee_name":    res.Badge.AttendeeName,
+			"attendee_email":   res.Badge.AttendeeEmail,
+			"attendee_company": res.Badge.AttendeeCompany,
+			"attendee_title":   res.Badge.AttendeeTitle,
+			"ticket_type_name": res.Badge.TicketTypeName,
+			"section":          res.Badge.Section,
+			"perks":            res.Badge.Perks,
+			"badge_label":      res.Badge.BadgeLabel,
+			"payment_channel":  res.Badge.PaymentChannel,
+			"checked_in_at":    res.Badge.CheckedInAt,
+		}); pubErr != nil {
+			s.logger.Error("failed to publish checkin.recorded event for walk-in", "ticket_id", res.Badge.TicketID, "error", pubErr)
+		}
+	}
+
+	return res.Badge, nil
 }
 
 func (s *TicketingService) generateQRToken(ticketID, eventID uuid.UUID) (string, error) {
