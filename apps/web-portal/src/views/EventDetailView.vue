@@ -14,8 +14,8 @@ import { extractApiErrorMessage } from '@/api/client'
 import { eventsApi, ticketingApi } from '@/api/services'
 import EventTypeBadge from '@/components/EventTypeBadge.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
-import type { EventItem, Exhibitor, Product, TicketType } from '@/types/api'
-import { formatAttributeValue, formatDateRange, formatMoney } from '@/utils/format'
+import type { EventCapacity, EventItem, Exhibitor, Product, TicketType } from '@/types/api'
+import { formatAttributeValue, formatDateRange, formatDateTime, formatMoney } from '@/utils/format'
 
 type TabKey = 'tickets' | 'exhibitors' | 'products'
 
@@ -23,6 +23,7 @@ const route = useRoute()
 const slug = computed(() => String(route.params.slug ?? ''))
 
 const event = ref<EventItem | null>(null)
+const eventCapacity = ref<EventCapacity | null>(null)
 const ticketTypes = ref<TicketType[]>([])
 const exhibitors = ref<Exhibitor[]>([])
 const products = ref<Product[]>([])
@@ -85,6 +86,33 @@ function handleTabKeydown(e: KeyboardEvent, index: number): void {
   }
 }
 
+type TicketSaleState = 'available' | 'not_started' | 'ended' | 'sold_out'
+
+function getTicketSaleState(tt: TicketType): TicketSaleState {
+  const now = Date.now()
+  if (tt.sales_starts_at) {
+    const startMs = new Date(tt.sales_starts_at).getTime()
+    if (!Number.isNaN(startMs) && now < startMs) {
+      return 'not_started'
+    }
+  }
+  if (tt.sales_ends_at) {
+    const endMs = new Date(tt.sales_ends_at).getTime()
+    if (!Number.isNaN(endMs) && now > endMs) {
+      return 'ended'
+    }
+  }
+  if (
+    tt.remaining_quota <= 0 ||
+    (eventCapacity.value?.remaining !== null &&
+      eventCapacity.value?.remaining !== undefined &&
+      eventCapacity.value.remaining <= 0)
+  ) {
+    return 'sold_out'
+  }
+  return 'available'
+}
+
 async function loadEventDetail(): Promise<void> {
   if (!slug.value) return
   loading.value = true
@@ -95,21 +123,32 @@ async function loadEventDetail(): Promise<void> {
     const loadedEvent = await eventsApi.getBySlug(slug.value)
     event.value = loadedEvent
 
+    const capacityPromise = ticketingApi
+      .getEventCapacity(loadedEvent.id)
+      .catch(() => null)
+
     if (!loadedEvent.settings.has_exhibitors) {
       activeTab.value = 'tickets'
-      ticketTypes.value = await ticketingApi.listTicketTypes(loadedEvent.id)
+      const [loadedTypes, loadedCapacity] = await Promise.all([
+        ticketingApi.listTicketTypes(loadedEvent.id),
+        capacityPromise,
+      ])
+      ticketTypes.value = loadedTypes
+      eventCapacity.value = loadedCapacity
       exhibitors.value = []
       products.value = []
       return
     }
 
-    const [loadedTypes, loadedExhibitors, loadedProducts] = await Promise.all([
+    const [loadedTypes, loadedCapacity, loadedExhibitors, loadedProducts] = await Promise.all([
       ticketingApi.listTicketTypes(loadedEvent.id),
+      capacityPromise,
       eventsApi.listApprovedExhibitors(loadedEvent.slug),
       eventsApi.listProducts(loadedEvent.slug),
     ])
 
     ticketTypes.value = loadedTypes
+    eventCapacity.value = loadedCapacity
     exhibitors.value = loadedExhibitors
     products.value = loadedProducts
   } catch (err) {
@@ -248,6 +287,27 @@ watch(slug, loadEventDetail)
                   </div>
                   <p class="text-sm text-slate-500">
                     {{ tt.remaining_quota }} of {{ tt.quota }} remaining
+                    <span v-if="tt.max_per_user" class="ml-1.5 text-xs text-slate-500">
+                      · Max {{ tt.max_per_user }} per person
+                    </span>
+                  </p>
+                  <p
+                    v-if="getTicketSaleState(tt) === 'not_started' && tt.sales_starts_at"
+                    class="text-xs font-medium text-amber-700"
+                  >
+                    Sales open {{ formatDateTime(tt.sales_starts_at) }}
+                  </p>
+                  <p
+                    v-else-if="getTicketSaleState(tt) === 'ended' && tt.sales_ends_at"
+                    class="text-xs text-slate-500"
+                  >
+                    Sales closed {{ formatDateTime(tt.sales_ends_at) }}
+                  </p>
+                  <p
+                    v-else-if="tt.sales_ends_at"
+                    class="text-xs text-slate-500"
+                  >
+                    Sales close {{ formatDateTime(tt.sales_ends_at) }}
                   </p>
                   <ul
                     v-if="tt.perks && tt.perks.length > 0"
@@ -269,7 +329,7 @@ watch(slug, loadEventDetail)
                   </span>
 
                   <RouterLink
-                    v-if="tt.remaining_quota > 0"
+                    v-if="getTicketSaleState(tt) === 'available'"
                     :to="{
                       path: `/checkout/${tt.id}`,
                       query: { eventId: event.id, slug: event.slug },
@@ -279,12 +339,28 @@ watch(slug, loadEventDetail)
                     {{ tt.price_minor === 0 ? 'Get Ticket' : 'Buy Ticket' }}
                   </RouterLink>
                   <button
+                    v-else-if="getTicketSaleState(tt) === 'not_started'"
+                    type="button"
+                    disabled
+                    class="cursor-not-allowed rounded-md border border-amber-200 bg-amber-50 px-4 py-2 text-sm font-medium text-amber-800"
+                  >
+                    Sales Not Started
+                  </button>
+                  <button
+                    v-else-if="getTicketSaleState(tt) === 'ended'"
+                    type="button"
+                    disabled
+                    class="cursor-not-allowed rounded-md border border-slate-200 bg-slate-100 px-4 py-2 text-sm font-medium text-slate-500"
+                  >
+                    Sales Ended
+                  </button>
+                  <button
                     v-else
                     type="button"
                     disabled
                     class="cursor-not-allowed rounded-md border border-slate-200 bg-slate-100 px-4 py-2 text-sm font-medium text-slate-400"
                   >
-                    Sold out
+                    Sold Out
                   </button>
                 </div>
               </div>

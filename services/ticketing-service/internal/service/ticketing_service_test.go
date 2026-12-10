@@ -19,19 +19,21 @@ import (
 )
 
 type memoryTicketStore struct {
-	mu          sync.Mutex
-	ticketTypes map[uuid.UUID]domain.TicketType
-	tickets     map[uuid.UUID]domain.Ticket
-	byIdem      map[string]uuid.UUID
-	byQR        map[string]uuid.UUID
+	mu              sync.Mutex
+	ticketTypes     map[uuid.UUID]domain.TicketType
+	eventCapacities map[uuid.UUID]int
+	tickets         map[uuid.UUID]domain.Ticket
+	byIdem          map[string]uuid.UUID
+	byQR            map[string]uuid.UUID
 }
 
 func newMemoryTicketStore() *memoryTicketStore {
 	return &memoryTicketStore{
-		ticketTypes: make(map[uuid.UUID]domain.TicketType),
-		tickets:     make(map[uuid.UUID]domain.Ticket),
-		byIdem:      make(map[string]uuid.UUID),
-		byQR:        make(map[string]uuid.UUID),
+		ticketTypes:     make(map[uuid.UUID]domain.TicketType),
+		eventCapacities: make(map[uuid.UUID]int),
+		tickets:         make(map[uuid.UUID]domain.Ticket),
+		byIdem:          make(map[string]uuid.UUID),
+		byQR:            make(map[string]uuid.UUID),
 	}
 }
 
@@ -62,6 +64,43 @@ func (m *memoryTicketStore) ListActiveTicketTypes(_ context.Context, eventID uui
 	return out, nil
 }
 
+func (m *memoryTicketStore) SetEventCapacity(_ context.Context, eventID uuid.UUID, maxCapacity *int) (domain.EventCapacity, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if maxCapacity == nil {
+		delete(m.eventCapacities, eventID)
+	} else {
+		m.eventCapacities[eventID] = *maxCapacity
+	}
+	return m.buildEventCapacityLocked(eventID), nil
+}
+
+func (m *memoryTicketStore) GetEventCapacity(_ context.Context, eventID uuid.UUID) (domain.EventCapacity, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.buildEventCapacityLocked(eventID), nil
+}
+
+func (m *memoryTicketStore) buildEventCapacityLocked(eventID uuid.UUID) domain.EventCapacity {
+	totalSold := 0
+	for _, tt := range m.ticketTypes {
+		if tt.EventID == eventID {
+			totalSold += tt.SoldCount
+		}
+	}
+	capVal, ok := m.eventCapacities[eventID]
+	if !ok {
+		return domain.EventCapacity{EventID: eventID, TotalSold: totalSold}
+	}
+	rem := max(0, capVal-totalSold)
+	return domain.EventCapacity{
+		EventID:     eventID,
+		MaxCapacity: &capVal,
+		TotalSold:   totalSold,
+		Remaining:   &rem,
+	}
+}
+
 func (m *memoryTicketStore) ReserveAndCreateTicket(_ context.Context, params repository.ReserveTicketParams) (repository.ReserveTicketResult, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -80,6 +119,35 @@ func (m *memoryTicketStore) ReserveAndCreateTicket(_ context.Context, params rep
 	}
 	if !tt.IsActive {
 		return repository.ReserveTicketResult{}, domain.ErrTicketInactive
+	}
+	now := time.Now().UTC()
+	if tt.SalesStartsAt != nil && now.Before(*tt.SalesStartsAt) {
+		return repository.ReserveTicketResult{}, domain.ErrSalesNotStarted
+	}
+	if tt.SalesEndsAt != nil && now.After(*tt.SalesEndsAt) {
+		return repository.ReserveTicketResult{}, domain.ErrSalesEnded
+	}
+	if tt.MaxPerUser != nil {
+		owned := 0
+		for _, existing := range m.tickets {
+			if existing.TicketTypeID == tt.ID && existing.UserID == params.UserID && existing.Status != domain.TicketStatusCancelled {
+				owned++
+			}
+		}
+		if owned >= *tt.MaxPerUser {
+			return repository.ReserveTicketResult{}, domain.ErrPerUserLimitReached
+		}
+	}
+	if maxCap, hasCap := m.eventCapacities[params.EventID]; hasCap {
+		totalSold := 0
+		for _, other := range m.ticketTypes {
+			if other.EventID == params.EventID {
+				totalSold += other.SoldCount
+			}
+		}
+		if totalSold >= maxCap {
+			return repository.ReserveTicketResult{}, domain.ErrEventCapacityReached
+		}
 	}
 	if tt.SoldCount >= tt.Quota {
 		return repository.ReserveTicketResult{}, domain.ErrSoldOut
@@ -102,7 +170,6 @@ func (m *memoryTicketStore) ReserveAndCreateTicket(_ context.Context, params rep
 		m.byQR[tok] = ticketID
 	}
 
-	now := time.Now().UTC()
 	perks := make([]string, len(tt.Perks))
 	copy(perks, tt.Perks)
 	ticket := domain.Ticket{
@@ -804,5 +871,194 @@ func TestTicketTypeSegmentMetadataValidationAndPropagation(t *testing.T) {
 		badge.BadgeLabel == nil || *badge.BadgeLabel != "VIP" ||
 		len(badge.Perks) != 2 {
 		t.Fatalf("unexpected checkin badge metadata: %+v", badge)
+	}
+}
+
+func intPtr(v int) *int             { return &v }
+func timePtr(t time.Time) *time.Time { return &t }
+
+func TestSalesWindowsPerUserLimitAndEventCapacity(t *testing.T) {
+	ctx := context.Background()
+	store := newMemoryTicketStore()
+	pub := &spyPublisher{}
+	svc := service.NewTicketingService(store, newStubPaymentGateway(), pub, newMemoryCheckinStore(), "test-secret", nil)
+
+	eventID := uuid.New()
+	admin := &auth.Claims{UserID: uuid.New(), Email: "admin@xhibia.test", Role: domain.RoleSuperAdmin}
+	buyer1 := &auth.Claims{UserID: uuid.New(), Email: "b1@xhibia.test", Role: domain.RoleVisitor}
+	buyer2 := &auth.Claims{UserID: uuid.New(), Email: "b2@xhibia.test", Role: domain.RoleVisitor}
+	buyer3 := &auth.Claims{UserID: uuid.New(), Email: "b3@xhibia.test", Role: domain.RoleVisitor}
+
+	now := time.Now().UTC()
+
+	// Reject invalid sales window (end <= start) and invalid max_per_user (< 1).
+	if _, err := svc.CreateTicketType(ctx, admin, service.CreateTicketTypeInput{
+		EventID:       eventID,
+		Name:          "Bad Window",
+		PriceMinor:    0,
+		Currency:      "USD",
+		Quota:         10,
+		SalesStartsAt: timePtr(now.Add(2 * time.Hour)),
+		SalesEndsAt:   timePtr(now.Add(1 * time.Hour)),
+	}); !errors.Is(err, domain.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput when sales_ends_at <= sales_starts_at, got %v", err)
+	}
+	if _, err := svc.CreateTicketType(ctx, admin, service.CreateTicketTypeInput{
+		EventID:    eventID,
+		Name:       "Bad Limit",
+		PriceMinor: 0,
+		Currency:   "USD",
+		Quota:      10,
+		MaxPerUser: intPtr(0),
+	}); !errors.Is(err, domain.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for max_per_user=0, got %v", err)
+	}
+
+	// 1. Future sales window -> ErrSalesNotStarted.
+	futureTier, err := svc.CreateTicketType(ctx, admin, service.CreateTicketTypeInput{
+		EventID:       eventID,
+		Name:          "Future Tier",
+		PriceMinor:    0,
+		Currency:      "USD",
+		Quota:         10,
+		SalesStartsAt: timePtr(now.Add(1 * time.Hour)),
+	})
+	if err != nil {
+		t.Fatalf("create future tier: %v", err)
+	}
+	if _, err := svc.PurchaseTicket(ctx, buyer1, service.PurchaseTicketInput{
+		EventID:        eventID,
+		TicketTypeID:   futureTier.ID,
+		AttendeeName:   "Early Buyer",
+		AttendeeEmail:  "early@xhibia.test",
+		IdempotencyKey: "win-future-1",
+	}); !errors.Is(err, domain.ErrSalesNotStarted) {
+		t.Fatalf("expected ErrSalesNotStarted, got %v", err)
+	}
+
+	// 2. Past sales window -> ErrSalesEnded.
+	endedTier, err := svc.CreateTicketType(ctx, admin, service.CreateTicketTypeInput{
+		EventID:       eventID,
+		Name:          "Ended Tier",
+		PriceMinor:    0,
+		Currency:      "USD",
+		Quota:         10,
+		SalesStartsAt: timePtr(now.Add(-2 * time.Hour)),
+		SalesEndsAt:   timePtr(now.Add(-1 * time.Minute)),
+	})
+	if err != nil {
+		t.Fatalf("create ended tier: %v", err)
+	}
+	if _, err := svc.PurchaseTicket(ctx, buyer1, service.PurchaseTicketInput{
+		EventID:        eventID,
+		TicketTypeID:   endedTier.ID,
+		AttendeeName:   "Late Buyer",
+		AttendeeEmail:  "late@xhibia.test",
+		IdempotencyKey: "win-ended-1",
+	}); !errors.Is(err, domain.ErrSalesEnded) {
+		t.Fatalf("expected ErrSalesEnded, got %v", err)
+	}
+
+	// 3. Per-user purchase limit concurrency test (max_per_user = 1 with 8 concurrent requests).
+	limitedTier, err := svc.CreateTicketType(ctx, admin, service.CreateTicketTypeInput{
+		EventID:    eventID,
+		Name:       "One Per Person Tier",
+		PriceMinor: 0,
+		Currency:   "USD",
+		Quota:      20,
+		MaxPerUser: intPtr(1),
+	})
+	if err != nil {
+		t.Fatalf("create limited tier: %v", err)
+	}
+
+	var okCount atomic.Int32
+	var limitCount atomic.Int32
+	var wg sync.WaitGroup
+	const attempts = 8
+	wg.Add(attempts)
+	for i := range attempts {
+		go func(idx int) {
+			defer wg.Done()
+			_, buyErr := svc.PurchaseTicket(ctx, buyer1, service.PurchaseTicketInput{
+				EventID:        eventID,
+				TicketTypeID:   limitedTier.ID,
+				AttendeeName:   "Same User",
+				AttendeeEmail:  "b1@xhibia.test",
+				IdempotencyKey: fmt.Sprintf("per-user-race-%d", idx),
+			})
+			switch {
+			case buyErr == nil:
+				okCount.Add(1)
+			case errors.Is(buyErr, domain.ErrPerUserLimitReached):
+				limitCount.Add(1)
+			default:
+				t.Errorf("unexpected error in per-user race: %v", buyErr)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if okCount.Load() != 1 || limitCount.Load() != attempts-1 {
+		t.Fatalf("expected 1 ok and %d ErrPerUserLimitReached, got ok=%d limit=%d", attempts-1, okCount.Load(), limitCount.Load())
+	}
+
+	// 4. Event total capacity across two different tiers (already 1 sold above; set max_capacity=2).
+	secondTier, err := svc.CreateTicketType(ctx, admin, service.CreateTicketTypeInput{
+		EventID:    eventID,
+		Name:       "Second Tier",
+		PriceMinor: 0,
+		Currency:   "USD",
+		Quota:      20,
+	})
+	if err != nil {
+		t.Fatalf("create second tier: %v", err)
+	}
+
+	capRes, err := svc.SetEventCapacity(ctx, admin, eventID, intPtr(2))
+	if err != nil {
+		t.Fatalf("SetEventCapacity failed: %v", err)
+	}
+	if capRes.MaxCapacity == nil || *capRes.MaxCapacity != 2 || capRes.TotalSold != 1 || capRes.Remaining == nil || *capRes.Remaining != 1 {
+		t.Fatalf("unexpected event capacity summary: %+v", capRes)
+	}
+
+	// Buyer 2 takes the 2nd (and final) seat via secondTier -> succeeds.
+	if _, err := svc.PurchaseTicket(ctx, buyer2, service.PurchaseTicketInput{
+		EventID:        eventID,
+		TicketTypeID:   secondTier.ID,
+		AttendeeName:   "Buyer Two",
+		AttendeeEmail:  "b2@xhibia.test",
+		IdempotencyKey: "cap-seat-2",
+	}); err != nil {
+		t.Fatalf("expected 2nd seat to succeed, got %v", err)
+	}
+
+	// Buyer 3 tries limitedTier (which still has tier quota 19 left) -> blocked by ErrEventCapacityReached!
+	if _, err := svc.PurchaseTicket(ctx, buyer3, service.PurchaseTicketInput{
+		EventID:        eventID,
+		TicketTypeID:   limitedTier.ID,
+		AttendeeName:   "Buyer Three",
+		AttendeeEmail:  "b3@xhibia.test",
+		IdempotencyKey: "cap-seat-3",
+	}); !errors.Is(err, domain.ErrEventCapacityReached) {
+		t.Fatalf("expected ErrEventCapacityReached across tiers, got %v", err)
+	}
+
+	// Clearing event capacity (max_capacity = nil) allows buyer 3 to purchase.
+	cleared, err := svc.SetEventCapacity(ctx, admin, eventID, nil)
+	if err != nil {
+		t.Fatalf("clear event capacity: %v", err)
+	}
+	if cleared.MaxCapacity != nil || cleared.Remaining != nil || cleared.TotalSold != 2 {
+		t.Fatalf("unexpected cleared capacity: %+v", cleared)
+	}
+	if _, err := svc.PurchaseTicket(ctx, buyer3, service.PurchaseTicketInput{
+		EventID:        eventID,
+		TicketTypeID:   limitedTier.ID,
+		AttendeeName:   "Buyer Three",
+		AttendeeEmail:  "b3@xhibia.test",
+		IdempotencyKey: "cap-seat-3-after-clear",
+	}); err != nil {
+		t.Fatalf("expected purchase after clearing capacity to succeed, got %v", err)
 	}
 }

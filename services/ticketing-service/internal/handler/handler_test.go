@@ -79,10 +79,11 @@ func (c *simpleCheckin) MarkCheckedIn(_ context.Context, qr string, _ time.Durat
 }
 
 type simpleRepo struct {
-	mu          sync.Mutex
-	ticketTypes map[uuid.UUID]domain.TicketType
-	tickets     map[uuid.UUID]domain.Ticket
-	byQR        map[string]uuid.UUID
+	mu              sync.Mutex
+	ticketTypes     map[uuid.UUID]domain.TicketType
+	eventCapacities map[uuid.UUID]int
+	tickets         map[uuid.UUID]domain.Ticket
+	byQR            map[string]uuid.UUID
 }
 
 func (r *simpleRepo) CreateTicketType(_ context.Context, tt domain.TicketType) (domain.TicketType, error) {
@@ -103,12 +104,73 @@ func (r *simpleRepo) ListActiveTicketTypes(_ context.Context, eventID uuid.UUID)
 	}
 	return out, nil
 }
+func (r *simpleRepo) SetEventCapacity(_ context.Context, eventID uuid.UUID, maxCapacity *int) (domain.EventCapacity, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.eventCapacities == nil {
+		r.eventCapacities = make(map[uuid.UUID]int)
+	}
+	if maxCapacity == nil {
+		delete(r.eventCapacities, eventID)
+	} else {
+		r.eventCapacities[eventID] = *maxCapacity
+	}
+	return r.capacityLocked(eventID), nil
+}
+func (r *simpleRepo) GetEventCapacity(_ context.Context, eventID uuid.UUID) (domain.EventCapacity, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.capacityLocked(eventID), nil
+}
+func (r *simpleRepo) capacityLocked(eventID uuid.UUID) domain.EventCapacity {
+	sold := 0
+	for _, tt := range r.ticketTypes {
+		if tt.EventID == eventID {
+			sold += tt.SoldCount
+		}
+	}
+	capVal, ok := r.eventCapacities[eventID]
+	if !ok {
+		return domain.EventCapacity{EventID: eventID, TotalSold: sold}
+	}
+	rem := max(0, capVal-sold)
+	return domain.EventCapacity{EventID: eventID, MaxCapacity: &capVal, TotalSold: sold, Remaining: &rem}
+}
 func (r *simpleRepo) ReserveAndCreateTicket(_ context.Context, params repository.ReserveTicketParams) (repository.ReserveTicketResult, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	tt, ok := r.ticketTypes[params.TicketTypeID]
 	if !ok {
 		return repository.ReserveTicketResult{}, domain.ErrNotFound
+	}
+	now := time.Now().UTC()
+	if tt.SalesStartsAt != nil && now.Before(*tt.SalesStartsAt) {
+		return repository.ReserveTicketResult{}, domain.ErrSalesNotStarted
+	}
+	if tt.SalesEndsAt != nil && now.After(*tt.SalesEndsAt) {
+		return repository.ReserveTicketResult{}, domain.ErrSalesEnded
+	}
+	if tt.MaxPerUser != nil {
+		owned := 0
+		for _, existing := range r.tickets {
+			if existing.TicketTypeID == tt.ID && existing.UserID == params.UserID && existing.Status != domain.TicketStatusCancelled {
+				owned++
+			}
+		}
+		if owned >= *tt.MaxPerUser {
+			return repository.ReserveTicketResult{}, domain.ErrPerUserLimitReached
+		}
+	}
+	if maxCap, ok := r.eventCapacities[params.EventID]; ok {
+		totalSold := 0
+		for _, other := range r.ticketTypes {
+			if other.EventID == params.EventID {
+				totalSold += other.SoldCount
+			}
+		}
+		if totalSold >= maxCap {
+			return repository.ReserveTicketResult{}, domain.ErrEventCapacityReached
+		}
 	}
 	if tt.SoldCount >= tt.Quota {
 		return repository.ReserveTicketResult{}, domain.ErrSoldOut
@@ -259,9 +321,10 @@ func TestHTTPHandlersHealthRBACAndKioskDoubleScan(t *testing.T) {
 
 	verifier := auth.NewVerifier("xhibia-auth", authServer.URL, "", time.Hour, 2*time.Second)
 	repo := &simpleRepo{
-		ticketTypes: make(map[uuid.UUID]domain.TicketType),
-		tickets:     make(map[uuid.UUID]domain.Ticket),
-		byQR:        make(map[string]uuid.UUID),
+		ticketTypes:     make(map[uuid.UUID]domain.TicketType),
+		eventCapacities: make(map[uuid.UUID]int),
+		tickets:         make(map[uuid.UUID]domain.Ticket),
+		byQR:            make(map[string]uuid.UUID),
 	}
 	checkin := &simpleCheckin{locks: make(map[string]bool), done: make(map[string]bool)}
 	promMetrics := metrics.New()
@@ -427,5 +490,71 @@ func TestHTTPHandlersHealthRBACAndKioskDoubleScan(t *testing.T) {
 		if !strings.Contains(metricsBody, want) {
 			t.Fatalf("expected /metrics to contain %q, got:\n%s", want, metricsBody)
 		}
+	}
+
+	// 7. PUT/GET /api/v1/tickets/events/{event_id}/capacity + 400 sales_not_started + 409 per_user_limit_reached.
+	capReqBody := mustMarshal(t, map[string]any{"max_capacity": 10})
+	reqSetCap := httptest.NewRequest(http.MethodPut, "/api/v1/tickets/events/"+eventID.String()+"/capacity", bytes.NewReader(capReqBody))
+	reqSetCap.Header.Set("Authorization", "Bearer "+organizerToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, reqSetCap)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 setting event capacity, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/tickets/events/"+eventID.String()+"/capacity", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 getting event capacity, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var capResp struct {
+		Data domain.EventCapacity `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &capResp); err != nil {
+		t.Fatalf("decode capacity response: %v", err)
+	}
+	if capResp.Data.MaxCapacity == nil || *capResp.Data.MaxCapacity != 10 || capResp.Data.TotalSold != 1 || capResp.Data.Remaining == nil || *capResp.Data.Remaining != 9 {
+		t.Fatalf("unexpected capacity payload: %+v", capResp.Data)
+	}
+
+	// Future tier returns 400 sales_not_started.
+	futureBody := mustMarshal(t, map[string]any{
+		"event_id":        eventID.String(),
+		"name":            "Upcoming Release",
+		"price_minor":     0,
+		"currency":        "TRY",
+		"quota":           5,
+		"sales_starts_at": time.Now().UTC().Add(1 * time.Hour).Format(time.RFC3339),
+	})
+	reqFutureTT := httptest.NewRequest(http.MethodPost, "/api/v1/tickets/types", bytes.NewReader(futureBody))
+	reqFutureTT.Header.Set("Authorization", "Bearer "+organizerToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, reqFutureTT)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 creating future tier, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var futureTTResp struct {
+		Data domain.TicketType `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &futureTTResp); err != nil {
+		t.Fatalf("decode future tier: %v", err)
+	}
+	buyFuture := mustMarshal(t, map[string]any{
+		"event_id":        eventID.String(),
+		"ticket_type_id":  futureTTResp.Data.ID.String(),
+		"attendee_name":   "Too Early",
+		"attendee_email":  "early@xhibia.test",
+		"idempotency_key": "http-future-buy",
+	})
+	reqBuyFuture := httptest.NewRequest(http.MethodPost, "/api/v1/tickets/purchase", bytes.NewReader(buyFuture))
+	reqBuyFuture.Header.Set("Authorization", "Bearer "+visitorToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, reqBuyFuture)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 sales_not_started, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var futureErr map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &futureErr); err != nil || futureErr["error"] != "sales_not_started" {
+		t.Fatalf("expected error=sales_not_started, got %v (%v)", futureErr, err)
 	}
 }

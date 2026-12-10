@@ -20,7 +20,7 @@ import {
   EVENT_TYPE_OPTIONS,
   getPresetSettings,
 } from '@/utils/eventTypes'
-import { formatDateRange, formatMoney } from '@/utils/format'
+import { formatDateRange, formatDateTime, formatMoney } from '@/utils/format'
 
 const auth = useAuthStore()
 
@@ -48,6 +48,7 @@ const eventForm = reactive<{
   status: EventStatus
   event_type: EventType
   settings: EventSettings
+  max_capacity: string
 }>({
   organizer_id: auth.user?.id ?? '',
   title: '',
@@ -59,6 +60,7 @@ const eventForm = reactive<{
   status: 'published',
   event_type: 'exhibition',
   settings: getPresetSettings('exhibition'),
+  max_capacity: '',
 })
 
 function toLocalDateTimeInput(dateInput: Date | string): string {
@@ -86,6 +88,7 @@ function openCreateEventModal(): void {
   eventForm.status = 'published'
   eventForm.event_type = 'exhibition'
   Object.assign(eventForm.settings, getPresetSettings('exhibition'))
+  eventForm.max_capacity = ''
   showEventModal.value = true
 }
 
@@ -101,7 +104,15 @@ function openEditEventModal(event: EventItem): void {
   eventForm.status = event.status
   eventForm.event_type = event.event_type
   Object.assign(eventForm.settings, event.settings)
+  eventForm.max_capacity = event.max_capacity !== null ? String(event.max_capacity) : ''
   showEventModal.value = true
+}
+
+function parseOptionalPositiveInt(raw: string): number | null {
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  const parsed = Number.parseInt(trimmed, 10)
+  return Number.isFinite(parsed) && parsed >= 1 ? parsed : null
 }
 
 // Create Ticket Type Modal
@@ -118,6 +129,9 @@ const ticketTypeForm = reactive<{
   badge_label: string
   section: string
   perks: string[]
+  sales_starts_at: string
+  sales_ends_at: string
+  max_per_user: string
 }>({
   name: '',
   price_major: '0',
@@ -126,6 +140,9 @@ const ticketTypeForm = reactive<{
   badge_label: '',
   section: '',
   perks: [],
+  sales_starts_at: '',
+  sales_ends_at: '',
+  max_per_user: '',
 })
 
 // Generate API Key Modal
@@ -168,6 +185,12 @@ async function handleSaveEvent(): Promise<void> {
   errorMessage.value = null
   feedbackMessage.value = null
   try {
+    const maxCapacity = parseOptionalPositiveInt(eventForm.max_capacity)
+    if (eventForm.max_capacity.trim() && maxCapacity === null) {
+      errorMessage.value = 'Total venue capacity must be a positive whole number.'
+      return
+    }
+
     if (editingEvent.value) {
       const updated = await eventsApi.updateEvent(editingEvent.value.id, {
         title: eventForm.title.trim(),
@@ -178,7 +201,9 @@ async function handleSaveEvent(): Promise<void> {
         status: eventForm.status,
         event_type: eventForm.event_type,
         settings: { ...eventForm.settings },
+        max_capacity: maxCapacity,
       })
+      await ticketingApi.setEventCapacity(updated.id, maxCapacity)
       events.value = events.value.map((item) => (item.id === updated.id ? updated : item))
       if (selectedEventForTiers.value?.id === updated.id) {
         selectedEventForTiers.value = updated
@@ -198,7 +223,11 @@ async function handleSaveEvent(): Promise<void> {
         status: eventForm.status,
         event_type: eventForm.event_type,
         settings: { ...eventForm.settings },
+        max_capacity: maxCapacity,
       })
+      if (maxCapacity !== null) {
+        await ticketingApi.setEventCapacity(created.id, maxCapacity)
+      }
       events.value = [created, ...events.value]
       showEventModal.value = false
       feedbackMessage.value = `Event "${created.title}" created.`
@@ -235,6 +264,9 @@ function openTicketTypeModal(event: EventItem): void {
   ticketTypeForm.badge_label = ''
   ticketTypeForm.section = ''
   ticketTypeForm.perks = []
+  ticketTypeForm.sales_starts_at = ''
+  ticketTypeForm.sales_ends_at = ''
+  ticketTypeForm.max_per_user = ''
   perkDraft.value = ''
 }
 
@@ -260,6 +292,18 @@ async function handleCreateTicketType(): Promise<void> {
   errorMessage.value = null
   feedbackMessage.value = null
   try {
+    const maxPerUser = parseOptionalPositiveInt(ticketTypeForm.max_per_user)
+    if (ticketTypeForm.max_per_user.trim() && maxPerUser === null) {
+      errorMessage.value = 'Max per user must be a positive whole number.'
+      return
+    }
+    const salesStartsAt = ticketTypeForm.sales_starts_at
+      ? new Date(ticketTypeForm.sales_starts_at).toISOString()
+      : null
+    const salesEndsAt = ticketTypeForm.sales_ends_at
+      ? new Date(ticketTypeForm.sales_ends_at).toISOString()
+      : null
+
     const priceMinor = Math.round(Number.parseFloat(ticketTypeForm.price_major || '0') * 100)
     const created = await ticketingApi.createTicketType({
       event_id: ticketTypeModalEvent.value.id,
@@ -270,6 +314,9 @@ async function handleCreateTicketType(): Promise<void> {
       badge_label: ticketTypeForm.badge_label.trim() || null,
       section: ticketTypeForm.section.trim() || null,
       perks: [...ticketTypeForm.perks],
+      sales_starts_at: salesStartsAt,
+      sales_ends_at: salesEndsAt,
+      max_per_user: maxPerUser,
     })
     const target = ticketTypeModalEvent.value
     ticketTypeModalEvent.value = null
@@ -453,7 +500,12 @@ onMounted(loadEvents)
           <h2 class="text-sm font-semibold text-slate-900">
             Ticket Tiers — {{ selectedEventForTiers.title }}
           </h2>
-          <p class="text-xs text-slate-500">Live inventory from ticketing-service.</p>
+          <p class="text-xs text-slate-500">
+            Live inventory from ticketing-service.
+            <template v-if="selectedEventForTiers.max_capacity !== null">
+              · Total Venue Capacity: <strong>{{ selectedEventForTiers.max_capacity }}</strong>
+            </template>
+          </p>
         </div>
         <button
           type="button"
@@ -492,6 +544,19 @@ onMounted(loadEvents)
             </div>
             <p class="text-xs text-slate-500">
               Sold {{ tt.sold_count }} / {{ tt.quota }} ({{ tt.remaining_quota }} left)
+              <template v-if="tt.max_per_user"> · Max {{ tt.max_per_user }}/user</template>
+            </p>
+            <p
+              v-if="tt.sales_starts_at || tt.sales_ends_at"
+              class="text-[11px] text-slate-500"
+            >
+              <template v-if="tt.sales_starts_at">
+                Opens {{ formatDateTime(tt.sales_starts_at) }}
+              </template>
+              <template v-if="tt.sales_starts_at && tt.sales_ends_at"> · </template>
+              <template v-if="tt.sales_ends_at">
+                Closes {{ formatDateTime(tt.sales_ends_at) }}
+              </template>
             </p>
             <div v-if="tt.perks && tt.perks.length > 0" class="flex flex-wrap gap-1 pt-0.5">
               <span
@@ -633,17 +698,36 @@ onMounted(loadEvents)
           </div>
         </div>
 
-        <div v-if="!editingEvent">
-          <label for="evt-organizer" class="block text-sm font-medium text-slate-700">
-            Organizer User UUID
-          </label>
-          <input
-            id="evt-organizer"
-            v-model="eventForm.organizer_id"
-            type="text"
-            required
-            class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 font-mono text-xs focus:border-slate-900 focus:outline-none"
-          />
+        <div class="grid gap-3 sm:grid-cols-2">
+          <div>
+            <label for="evt-max-cap" class="block text-sm font-medium text-slate-700">
+              Total Venue Capacity (optional)
+            </label>
+            <input
+              id="evt-max-cap"
+              v-model="eventForm.max_capacity"
+              type="number"
+              min="1"
+              step="1"
+              placeholder="Unlimited (leave blank)"
+              class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
+            />
+            <p class="mt-1 text-[11px] text-slate-500">
+              Caps total tickets sold across all tiers combined.
+            </p>
+          </div>
+          <div v-if="!editingEvent">
+            <label for="evt-organizer" class="block text-sm font-medium text-slate-700">
+              Organizer User UUID
+            </label>
+            <input
+              id="evt-organizer"
+              v-model="eventForm.organizer_id"
+              type="text"
+              required
+              class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 font-mono text-xs focus:border-slate-900 focus:outline-none"
+            />
+          </div>
         </div>
 
         <div>
@@ -789,6 +873,45 @@ onMounted(loadEvents)
             <p class="mt-1 text-[11px] text-slate-500">
               Printed on passes and kiosk check-in banners when set.
             </p>
+          </div>
+        </div>
+
+        <div class="grid gap-3 sm:grid-cols-3">
+          <div>
+            <label for="tt-sales-start" class="block text-sm font-medium text-slate-700">
+              Sales Starts At
+            </label>
+            <input
+              id="tt-sales-start"
+              v-model="ticketTypeForm.sales_starts_at"
+              type="datetime-local"
+              class="mt-1 block w-full rounded-md border border-slate-300 px-2.5 py-2 text-xs focus:border-slate-900 focus:outline-none"
+            />
+          </div>
+          <div>
+            <label for="tt-sales-end" class="block text-sm font-medium text-slate-700">
+              Sales Ends At
+            </label>
+            <input
+              id="tt-sales-end"
+              v-model="ticketTypeForm.sales_ends_at"
+              type="datetime-local"
+              class="mt-1 block w-full rounded-md border border-slate-300 px-2.5 py-2 text-xs focus:border-slate-900 focus:outline-none"
+            />
+          </div>
+          <div>
+            <label for="tt-max-per-user" class="block text-sm font-medium text-slate-700">
+              Max Per User
+            </label>
+            <input
+              id="tt-max-per-user"
+              v-model="ticketTypeForm.max_per_user"
+              type="number"
+              min="1"
+              step="1"
+              placeholder="Unlimited"
+              class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
+            />
           </div>
         </div>
 

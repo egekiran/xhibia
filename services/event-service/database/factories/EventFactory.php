@@ -35,6 +35,7 @@ class EventFactory extends Factory
             'status' => EventStatus::Draft,
             'event_type' => EventType::Exhibition,
             'settings' => EventType::Exhibition->defaultSettings(),
+            'max_capacity' => null,
         ];
     }
 

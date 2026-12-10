@@ -377,4 +377,64 @@ class EventManagementTest extends EventTestCase
             ->assertUnprocessable()
             ->assertJsonValidationErrors(['settings.has_exhibitors']);
     }
+
+    public function test_event_max_capacity_validation_and_serialization(): void
+    {
+        $organizerId = Str::uuid()->toString();
+        $adminToken = $this->issueJwt(UserRole::SuperAdmin);
+        $organizerToken = $this->issueJwt(UserRole::Organizer, $organizerId);
+
+        // Reject invalid max_capacity (< 1) on create.
+        $this->withToken($adminToken)
+            ->postJson('/api/v1/events', [
+                'organizer_id' => $organizerId,
+                'title' => 'Zero Capacity Event',
+                'venue' => 'Hall C',
+                'starts_at' => CarbonImmutable::now()->addDays(10)->toISOString(),
+                'ends_at' => CarbonImmutable::now()->addDays(11)->toISOString(),
+                'max_capacity' => 0,
+            ])
+            ->assertUnprocessable()
+            ->assertJsonValidationErrors(['max_capacity']);
+
+        // Create published event with max_capacity = 500.
+        $createResponse = $this->withToken($adminToken)
+            ->postJson('/api/v1/events', [
+                'organizer_id' => $organizerId,
+                'title' => 'Capped Concert Hall',
+                'slug' => 'capped-concert-hall',
+                'venue' => 'Symphony Hall',
+                'starts_at' => CarbonImmutable::now()->addDays(10)->toISOString(),
+                'ends_at' => CarbonImmutable::now()->addDays(11)->toISOString(),
+                'status' => EventStatus::Published->value,
+                'event_type' => EventType::Concert->value,
+                'max_capacity' => 500,
+            ])
+            ->assertCreated()
+            ->assertJsonPath('data.max_capacity', 500);
+
+        $eventId = (string) $createResponse->json('data.id');
+
+        // Public endpoint exposes max_capacity.
+        $this->getJson('/api/v1/events/capped-concert-hall')
+            ->assertOk()
+            ->assertJsonPath('data.max_capacity', 500);
+
+        // Reject negative max_capacity on update.
+        $this->withToken($organizerToken)
+            ->patchJson("/api/v1/events/{$eventId}", ['max_capacity' => -10])
+            ->assertUnprocessable()
+            ->assertJsonValidationErrors(['max_capacity']);
+
+        // Organizer can update and clear max_capacity back to null.
+        $this->withToken($organizerToken)
+            ->patchJson("/api/v1/events/{$eventId}", ['max_capacity' => 750])
+            ->assertOk()
+            ->assertJsonPath('data.max_capacity', 750);
+
+        $this->withToken($organizerToken)
+            ->patchJson("/api/v1/events/{$eventId}", ['max_capacity' => null])
+            ->assertOk()
+            ->assertJsonPath('data.max_capacity', null);
+    }
 }

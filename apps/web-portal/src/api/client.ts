@@ -113,6 +113,16 @@ apiClient.interceptors.response.use(
   },
 )
 
+export function extractApiErrorCode(err: unknown): string | null {
+  if (axios.isAxiosError(err)) {
+    const data = err.response?.data as { error?: unknown } | undefined
+    if (typeof data?.error === 'string' && data.error.trim()) {
+      return data.error.trim()
+    }
+  }
+  return null
+}
+
 export function extractApiErrorMessage(err: unknown, fallback = 'Request failed. Please try again.'): string {
   if (axios.isAxiosError(err)) {
     const data = err.response?.data as

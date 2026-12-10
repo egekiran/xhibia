@@ -57,10 +57,16 @@ func (r *PostgresTicketRepository) CreateTicketType(ctx context.Context, tt doma
 	}
 
 	row := r.pool.QueryRow(ctx, `
-		INSERT INTO ticket_types (id, event_id, name, price_minor, currency, quota, sold_count, is_active, section, perks, badge_label)
-		VALUES ($1, $2, $3, $4, $5, $6, 0, $7, $8, $9::jsonb, $10)
-		RETURNING id, event_id, name, price_minor, currency, quota, sold_count, is_active, section, perks, badge_label, created_at, updated_at
-	`, tt.ID, tt.EventID, tt.Name, tt.PriceMinor, tt.Currency, tt.Quota, tt.IsActive, tt.Section, perksJSON, tt.BadgeLabel)
+		INSERT INTO ticket_types (
+			id, event_id, name, price_minor, currency, quota, sold_count, is_active,
+			section, perks, badge_label, sales_starts_at, sales_ends_at, max_per_user
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, 0, $7, $8, $9::jsonb, $10, $11, $12, $13)
+		RETURNING id, event_id, name, price_minor, currency, quota, sold_count, is_active,
+		          section, perks, badge_label, sales_starts_at, sales_ends_at, max_per_user,
+		          created_at, updated_at
+	`, tt.ID, tt.EventID, tt.Name, tt.PriceMinor, tt.Currency, tt.Quota, tt.IsActive,
+		tt.Section, perksJSON, tt.BadgeLabel, tt.SalesStartsAt, tt.SalesEndsAt, tt.MaxPerUser)
 
 	created, err := scanTicketType(row)
 	if err != nil {
@@ -71,7 +77,9 @@ func (r *PostgresTicketRepository) CreateTicketType(ctx context.Context, tt doma
 
 func (r *PostgresTicketRepository) ListActiveTicketTypes(ctx context.Context, eventID uuid.UUID) ([]domain.TicketType, error) {
 	rows, err := r.pool.Query(ctx, `
-		SELECT id, event_id, name, price_minor, currency, quota, sold_count, is_active, section, perks, badge_label, created_at, updated_at
+		SELECT id, event_id, name, price_minor, currency, quota, sold_count, is_active,
+		       section, perks, badge_label, sales_starts_at, sales_ends_at, max_per_user,
+		       created_at, updated_at
 		FROM ticket_types
 		WHERE event_id = $1 AND is_active = TRUE
 		ORDER BY price_minor ASC, created_at ASC
@@ -95,9 +103,87 @@ func (r *PostgresTicketRepository) ListActiveTicketTypes(ctx context.Context, ev
 	return types, nil
 }
 
-// ReserveAndCreateTicket atomically locks the ticket_type row with SELECT ... FOR UPDATE,
-// verifies remaining quota, increments sold_count, and creates either an issued free ticket
-// or a pending_payment paid ticket inside a single ACID transaction.
+func (r *PostgresTicketRepository) SetEventCapacity(ctx context.Context, eventID uuid.UUID, maxCapacity *int) (domain.EventCapacity, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return domain.EventCapacity{}, fmt.Errorf("begin set event capacity tx: %w", err)
+	}
+	defer rollbackTx(ctx, tx)
+
+	if maxCapacity == nil {
+		if _, err := tx.Exec(ctx, `DELETE FROM event_capacities WHERE event_id = $1`, eventID); err != nil {
+			return domain.EventCapacity{}, fmt.Errorf("clear event capacity: %w", err)
+		}
+	} else {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO event_capacities (event_id, max_capacity, updated_at)
+			VALUES ($1, $2, NOW())
+			ON CONFLICT (event_id)
+			DO UPDATE SET max_capacity = EXCLUDED.max_capacity, updated_at = NOW()
+		`, eventID, *maxCapacity); err != nil {
+			return domain.EventCapacity{}, fmt.Errorf("upsert event capacity: %w", err)
+		}
+	}
+
+	var totalSold int
+	if err := tx.QueryRow(ctx, `
+		SELECT COALESCE(SUM(sold_count), 0)
+		FROM ticket_types
+		WHERE event_id = $1
+	`, eventID).Scan(&totalSold); err != nil {
+		return domain.EventCapacity{}, fmt.Errorf("sum event sold_count: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return domain.EventCapacity{}, fmt.Errorf("commit set event capacity tx: %w", err)
+	}
+
+	return buildEventCapacity(eventID, maxCapacity, totalSold), nil
+}
+
+func (r *PostgresTicketRepository) GetEventCapacity(ctx context.Context, eventID uuid.UUID) (domain.EventCapacity, error) {
+	var maxCapVal int
+	var maxCapacity *int
+	err := r.pool.QueryRow(ctx, `
+		SELECT max_capacity
+		FROM event_capacities
+		WHERE event_id = $1
+	`, eventID).Scan(&maxCapVal)
+	if err == nil {
+		maxCapacity = &maxCapVal
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return domain.EventCapacity{}, fmt.Errorf("get event capacity: %w", err)
+	}
+
+	var totalSold int
+	if err := r.pool.QueryRow(ctx, `
+		SELECT COALESCE(SUM(sold_count), 0)
+		FROM ticket_types
+		WHERE event_id = $1
+	`, eventID).Scan(&totalSold); err != nil {
+		return domain.EventCapacity{}, fmt.Errorf("sum event sold_count: %w", err)
+	}
+
+	return buildEventCapacity(eventID, maxCapacity, totalSold), nil
+}
+
+func buildEventCapacity(eventID uuid.UUID, maxCapacity *int, totalSold int) domain.EventCapacity {
+	var remaining *int
+	if maxCapacity != nil {
+		rem := max(0, *maxCapacity-totalSold)
+		remaining = &rem
+	}
+	return domain.EventCapacity{
+		EventID:     eventID,
+		MaxCapacity: maxCapacity,
+		TotalSold:   totalSold,
+		Remaining:   remaining,
+	}
+}
+
+// ReserveAndCreateTicket atomically locks event capacity (if configured) and the ticket_type row
+// with SELECT ... FOR UPDATE, validates sales windows, per-user limits, overall event capacity,
+// and tier quota, increments sold_count, and creates the ticket inside a single ACID transaction.
 func (r *PostgresTicketRepository) ReserveAndCreateTicket(ctx context.Context, params ReserveTicketParams) (ReserveTicketResult, error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
@@ -120,9 +206,25 @@ func (r *PostgresTicketRepository) ReserveAndCreateTicket(ctx context.Context, p
 		return ReserveTicketResult{}, err
 	}
 
-	// Lock ticket type row to prevent overselling under concurrent requests.
+	// Lock event_capacities row first (if configured) to preserve strict lock hierarchy across tiers.
+	var eventMaxCap int
+	hasEventCap := false
+	if err := tx.QueryRow(ctx, `
+		SELECT max_capacity
+		FROM event_capacities
+		WHERE event_id = $1
+		FOR UPDATE
+	`, params.EventID).Scan(&eventMaxCap); err == nil {
+		hasEventCap = true
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return ReserveTicketResult{}, fmt.Errorf("lock event capacity: %w", err)
+	}
+
+	// Lock ticket type row to prevent overselling and serialize per-user limit checks.
 	row := tx.QueryRow(ctx, `
-		SELECT id, event_id, name, price_minor, currency, quota, sold_count, is_active, section, perks, badge_label, created_at, updated_at
+		SELECT id, event_id, name, price_minor, currency, quota, sold_count, is_active,
+		       section, perks, badge_label, sales_starts_at, sales_ends_at, max_per_user,
+		       created_at, updated_at
 		FROM ticket_types
 		WHERE id = $1 AND event_id = $2
 		FOR UPDATE
@@ -139,6 +241,46 @@ func (r *PostgresTicketRepository) ReserveAndCreateTicket(ctx context.Context, p
 	if !tt.IsActive {
 		return ReserveTicketResult{}, domain.ErrTicketInactive
 	}
+
+	// 1. Sales window enforcement.
+	now := time.Now().UTC()
+	if tt.SalesStartsAt != nil && now.Before(*tt.SalesStartsAt) {
+		return ReserveTicketResult{}, domain.ErrSalesNotStarted
+	}
+	if tt.SalesEndsAt != nil && now.After(*tt.SalesEndsAt) {
+		return ReserveTicketResult{}, domain.ErrSalesEnded
+	}
+
+	// 2. Per-user purchase limit enforcement (atomic under ticket_types FOR UPDATE lock).
+	if tt.MaxPerUser != nil {
+		var userOwnedCount int
+		if err := tx.QueryRow(ctx, `
+			SELECT COUNT(*)
+			FROM tickets
+			WHERE ticket_type_id = $1 AND user_id = $2 AND status != 'cancelled'
+		`, tt.ID, params.UserID).Scan(&userOwnedCount); err != nil {
+			return ReserveTicketResult{}, fmt.Errorf("count user tickets for tier: %w", err)
+		}
+		if userOwnedCount >= *tt.MaxPerUser {
+			return ReserveTicketResult{}, domain.ErrPerUserLimitReached
+		}
+	}
+
+	// 3. Optional overall event capacity enforcement (atomic under event_capacities FOR UPDATE lock).
+	if hasEventCap {
+		var totalSold int
+		if err := tx.QueryRow(ctx, `
+			SELECT COALESCE(SUM(sold_count), 0)
+			FROM ticket_types
+			WHERE event_id = $1
+		`, params.EventID).Scan(&totalSold); err != nil {
+			return ReserveTicketResult{}, fmt.Errorf("sum event sold_count: %w", err)
+		}
+		if totalSold >= eventMaxCap {
+			return ReserveTicketResult{}, domain.ErrEventCapacityReached
+		}
+	}
+
 	if tt.SoldCount >= tt.Quota {
 		return ReserveTicketResult{}, domain.ErrSoldOut
 	}
@@ -568,6 +710,9 @@ func scanTicketType(row rowScanner) (domain.TicketType, error) {
 		&tt.Section,
 		&rawPerks,
 		&tt.BadgeLabel,
+		&tt.SalesStartsAt,
+		&tt.SalesEndsAt,
+		&tt.MaxPerUser,
 		&tt.CreatedAt,
 		&tt.UpdatedAt,
 	); err != nil {

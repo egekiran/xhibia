@@ -88,15 +88,18 @@ func (h *Handler) Health(w http.ResponseWriter, r *http.Request) {
 }
 
 type createTicketTypeRequest struct {
-	EventID    string   `json:"event_id"`
-	Name       string   `json:"name"`
-	PriceMinor int64    `json:"price_minor"`
-	Currency   string   `json:"currency"`
-	Quota      int      `json:"quota"`
-	IsActive   *bool    `json:"is_active"`
-	Section    *string  `json:"section"`
-	Perks      []string `json:"perks"`
-	BadgeLabel *string  `json:"badge_label"`
+	EventID       string     `json:"event_id"`
+	Name          string     `json:"name"`
+	PriceMinor    int64      `json:"price_minor"`
+	Currency      string     `json:"currency"`
+	Quota         int        `json:"quota"`
+	IsActive      *bool      `json:"is_active"`
+	Section       *string    `json:"section"`
+	Perks         []string   `json:"perks"`
+	BadgeLabel    *string    `json:"badge_label"`
+	SalesStartsAt *time.Time `json:"sales_starts_at"`
+	SalesEndsAt   *time.Time `json:"sales_ends_at"`
+	MaxPerUser    *int       `json:"max_per_user"`
 }
 
 func (h *Handler) CreateTicketType(w http.ResponseWriter, r *http.Request) {
@@ -119,15 +122,18 @@ func (h *Handler) CreateTicketType(w http.ResponseWriter, r *http.Request) {
 	}
 
 	created, err := h.svc.CreateTicketType(r.Context(), claims, service.CreateTicketTypeInput{
-		EventID:    eventID,
-		Name:       req.Name,
-		PriceMinor: req.PriceMinor,
-		Currency:   req.Currency,
-		Quota:      req.Quota,
-		IsActive:   req.IsActive,
-		Section:    req.Section,
-		Perks:      req.Perks,
-		BadgeLabel: req.BadgeLabel,
+		EventID:       eventID,
+		Name:          req.Name,
+		PriceMinor:    req.PriceMinor,
+		Currency:      req.Currency,
+		Quota:         req.Quota,
+		IsActive:      req.IsActive,
+		Section:       req.Section,
+		Perks:         req.Perks,
+		BadgeLabel:    req.BadgeLabel,
+		SalesStartsAt: req.SalesStartsAt,
+		SalesEndsAt:   req.SalesEndsAt,
+		MaxPerUser:    req.MaxPerUser,
 	})
 	if err != nil {
 		h.handleDomainError(w, err)
@@ -152,6 +158,54 @@ func (h *Handler) ListTicketTypes(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{"data": types})
+}
+
+type setEventCapacityRequest struct {
+	MaxCapacity *int `json:"max_capacity"`
+}
+
+func (h *Handler) SetEventCapacity(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.ClaimsFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "Unauthenticated.")
+		return
+	}
+
+	eventID, err := uuid.Parse(chi.URLParam(r, "event_id"))
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "invalid_input", "event_id path parameter must be a valid UUID.")
+		return
+	}
+
+	var req setEventCapacityRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+
+	capacity, err := h.svc.SetEventCapacity(r.Context(), claims, eventID, req.MaxCapacity)
+	if err != nil {
+		h.handleDomainError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"data": capacity})
+}
+
+func (h *Handler) GetEventCapacity(w http.ResponseWriter, r *http.Request) {
+	eventID, err := uuid.Parse(chi.URLParam(r, "event_id"))
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "invalid_input", "event_id path parameter must be a valid UUID.")
+		return
+	}
+
+	capacity, err := h.svc.GetEventCapacity(r.Context(), eventID)
+	if err != nil {
+		h.handleDomainError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"data": capacity})
 }
 
 type purchaseTicketRequest struct {
@@ -296,6 +350,14 @@ func (h *Handler) handleDomainError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "invalid_state", "Ticket is not in a valid state for this operation.")
 	case errors.Is(err, domain.ErrIdempotencyConflict):
 		writeError(w, http.StatusConflict, "idempotency_conflict", "Idempotency key has already been used by another user.")
+	case errors.Is(err, domain.ErrSalesNotStarted):
+		writeError(w, http.StatusBadRequest, "sales_not_started", "Ticket sales have not started yet.")
+	case errors.Is(err, domain.ErrSalesEnded):
+		writeError(w, http.StatusBadRequest, "sales_ended", "Ticket sales have ended.")
+	case errors.Is(err, domain.ErrPerUserLimitReached):
+		writeError(w, http.StatusConflict, "per_user_limit_reached", "Maximum ticket limit per user reached for this tier.")
+	case errors.Is(err, domain.ErrEventCapacityReached):
+		writeError(w, http.StatusConflict, "event_capacity_reached", "Event total venue capacity has been reached.")
 	case errors.Is(err, domain.ErrPaymentUpstream):
 		writeError(w, http.StatusBadGateway, "payment_service_error", "Failed to communicate with payment service.")
 	default:

@@ -48,6 +48,7 @@ class UpdateEventRequest extends FormRequest
             'settings.requires_badge_printing' => ['sometimes', 'boolean'],
             'settings.allow_walk_in_sales' => ['sometimes', 'boolean'],
             'settings.collect_company_info' => ['sometimes', 'boolean'],
+            'max_capacity' => ['sometimes', 'nullable', 'integer', 'min:1'],
         ];
     }
 

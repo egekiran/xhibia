@@ -38,7 +38,7 @@ func TestPostgresQuotaLockingAndRedisCheckInIntegration(t *testing.T) {
 		t.Fatalf("run migrations: %v", err)
 	}
 
-	if _, err := pool.Exec(ctx, "TRUNCATE TABLE tickets, ticket_types"); err != nil {
+	if _, err := pool.Exec(ctx, "TRUNCATE TABLE tickets, ticket_types, event_capacities"); err != nil {
 		t.Fatalf("truncate tables: %v", err)
 	}
 
@@ -143,5 +143,89 @@ func TestPostgresQuotaLockingAndRedisCheckInIntegration(t *testing.T) {
 		if _, err := repo.CheckInByQRToken(ctx, qr, eventID); !errors.Is(err, domain.ErrAlreadyCheckedIn) {
 			t.Fatalf("expected ErrAlreadyCheckedIn on second postgres check-in, got %v", err)
 		}
+	}
+
+	// Verify real PostgreSQL sales windows, per-user limits, and cross-tier event total capacity.
+	capEventID := uuid.New()
+	maxCap := 2
+	capSummary, err := repo.SetEventCapacity(ctx, capEventID, &maxCap)
+	if err != nil {
+		t.Fatalf("SetEventCapacity failed: %v", err)
+	}
+	if capSummary.MaxCapacity == nil || *capSummary.MaxCapacity != 2 || capSummary.Remaining == nil || *capSummary.Remaining != 2 {
+		t.Fatalf("unexpected capacity summary: %+v", capSummary)
+	}
+
+	limitOne := 1
+	tierA, err := repo.CreateTicketType(ctx, domain.TicketType{
+		EventID:    capEventID,
+		Name:       "Tier A",
+		PriceMinor: 0,
+		Currency:   "TRY",
+		Quota:      10,
+		IsActive:   true,
+		MaxPerUser: &limitOne,
+	})
+	if err != nil {
+		t.Fatalf("create tier A: %v", err)
+	}
+	tierB, err := repo.CreateTicketType(ctx, domain.TicketType{
+		EventID:    capEventID,
+		Name:       "Tier B",
+		PriceMinor: 0,
+		Currency:   "TRY",
+		Quota:      10,
+		IsActive:   true,
+	})
+	if err != nil {
+		t.Fatalf("create tier B: %v", err)
+	}
+
+	sameUser := uuid.New()
+	if _, err := repo.ReserveAndCreateTicket(ctx, repository.ReserveTicketParams{
+		EventID:        capEventID,
+		TicketTypeID:   tierA.ID,
+		UserID:         sameUser,
+		IdempotencyKey: "pg-limit-1",
+		AttendeeName:   "User 1",
+		AttendeeEmail:  "u1@xhibia.test",
+		GenerateQR:     func(id, _ uuid.UUID) (string, error) { return "qr_" + id.String(), nil },
+	}); err != nil {
+		t.Fatalf("first tier A reserve failed: %v", err)
+	}
+	if _, err := repo.ReserveAndCreateTicket(ctx, repository.ReserveTicketParams{
+		EventID:        capEventID,
+		TicketTypeID:   tierA.ID,
+		UserID:         sameUser,
+		IdempotencyKey: "pg-limit-2",
+		AttendeeName:   "User 1 Duplicate",
+		AttendeeEmail:  "u1@xhibia.test",
+		GenerateQR:     func(id, _ uuid.UUID) (string, error) { return "qr_" + id.String(), nil },
+	}); !errors.Is(err, domain.ErrPerUserLimitReached) {
+		t.Fatalf("expected ErrPerUserLimitReached, got %v", err)
+	}
+
+	// Second seat via tierB succeeds, third seat via tierB hits ErrEventCapacityReached.
+	if _, err := repo.ReserveAndCreateTicket(ctx, repository.ReserveTicketParams{
+		EventID:        capEventID,
+		TicketTypeID:   tierB.ID,
+		UserID:         uuid.New(),
+		IdempotencyKey: "pg-cap-2",
+		AttendeeName:   "User 2",
+		AttendeeEmail:  "u2@xhibia.test",
+		GenerateQR:     func(id, _ uuid.UUID) (string, error) { return "qr_" + id.String(), nil },
+	}); err != nil {
+		t.Fatalf("second seat reserve failed: %v", err)
+	}
+	if _, err := repo.ReserveAndCreateTicket(ctx, repository.ReserveTicketParams{
+		EventID:        capEventID,
+		TicketTypeID:   tierB.ID,
+		UserID:         uuid.New(),
+		IdempotencyKey: "pg-cap-3",
+		AttendeeName:   "User 3",
+		AttendeeEmail:  "u3@xhibia.test",
+		GenerateQR:     func(id, _ uuid.UUID) (string, error) { return "qr_" + id.String(), nil },
+	}); !errors.Is(err, domain.ErrEventCapacityReached) {
+		t.Fatalf("expected ErrEventCapacityReached, got %v", err)
 	}
 }

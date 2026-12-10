@@ -76,6 +76,10 @@ final readonly class UpdateEventAction
                 );
             }
 
+            if (array_key_exists('max_capacity', $data)) {
+                $attributes['max_capacity'] = $data['max_capacity'] !== null ? (int) $data['max_capacity'] : null;
+            }
+
             if ($actorRole === UserRole::SuperAdmin && array_key_exists('organizer_id', $data)) {
                 $attributes['organizer_id'] = (string) $data['organizer_id'];
             }

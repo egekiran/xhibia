@@ -44,6 +44,7 @@ final readonly class CreateEventAction
                     : EventStatus::Draft,
                 'event_type' => $eventType,
                 'settings' => $eventType->resolveSettings($settingsOverrides),
+                'max_capacity' => isset($data['max_capacity']) ? (int) $data['max_capacity'] : null,
             ]);
         });
     }

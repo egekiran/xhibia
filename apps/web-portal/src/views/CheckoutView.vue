@@ -2,13 +2,13 @@
 import { computed, onMounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { ArrowLeft, CheckCircle2, CreditCard, XCircle } from 'lucide-vue-next'
-import { extractApiErrorMessage } from '@/api/client'
+import { extractApiErrorCode, extractApiErrorMessage } from '@/api/client'
 import { eventsApi, paymentsApi, ticketingApi } from '@/api/services'
 import QrCodeCanvas from '@/components/QrCodeCanvas.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
 import { useAuthStore } from '@/stores/auth'
 import type { EventItem, Ticket, TicketType } from '@/types/api'
-import { formatMoney } from '@/utils/format'
+import { formatDateTime, formatMoney } from '@/utils/format'
 
 type Step = 'attendee' | 'payment' | 'issued' | 'failed'
 
@@ -66,8 +66,52 @@ async function loadCheckoutData(): Promise<void> {
   }
 }
 
+const purchaseUnavailableReason = computed<string | null>(() => {
+  const tt = ticketType.value
+  if (!tt) return null
+  const now = Date.now()
+  if (tt.sales_starts_at) {
+    const startMs = new Date(tt.sales_starts_at).getTime()
+    if (!Number.isNaN(startMs) && now < startMs) {
+      return `Sales for this tier have not started yet. Sales open on ${formatDateTime(tt.sales_starts_at)}.`
+    }
+  }
+  if (tt.sales_ends_at) {
+    const endMs = new Date(tt.sales_ends_at).getTime()
+    if (!Number.isNaN(endMs) && now > endMs) {
+      return 'Sales for this ticket tier have ended.'
+    }
+  }
+  if (tt.remaining_quota <= 0) {
+    return 'This ticket tier is currently sold out.'
+  }
+  return null
+})
+
+function mapCheckoutError(err: unknown): string {
+  const code = extractApiErrorCode(err)
+  switch (code) {
+    case 'per_user_limit_reached':
+      return ticketType.value?.max_per_user
+        ? `You have reached the per-person limit of ${ticketType.value.max_per_user} ticket(s) for this tier.`
+        : 'You have reached the maximum number of tickets allowed per person for this tier.'
+    case 'sales_not_started':
+      return ticketType.value?.sales_starts_at
+        ? `Ticket sales have not started yet (opens ${formatDateTime(ticketType.value.sales_starts_at)}).`
+        : 'Ticket sales for this tier have not started yet.'
+    case 'sales_ended':
+      return 'Ticket sales for this tier have ended.'
+    case 'event_capacity_reached':
+      return 'This event has reached its total venue capacity and is no longer accepting new tickets.'
+    case 'sold_out':
+      return 'This ticket tier is sold out.'
+    default:
+      return extractApiErrorMessage(err, 'Unable to purchase ticket.')
+  }
+}
+
 async function handleReserveOrPurchase(): Promise<void> {
-  if (!ticketType.value) return
+  if (!ticketType.value || purchaseUnavailableReason.value) return
   errorMessage.value = null
   submitting.value = true
 
@@ -94,7 +138,7 @@ async function handleReserveOrPurchase(): Promise<void> {
 
     errorMessage.value = `Unexpected ticket status: ${ticket.status}`
   } catch (err) {
-    errorMessage.value = extractApiErrorMessage(err, 'Unable to purchase ticket.')
+    errorMessage.value = mapCheckoutError(err)
   } finally {
     submitting.value = false
   }
@@ -173,8 +217,21 @@ onMounted(loadCheckoutData)
           <p class="text-lg font-semibold text-slate-900">
             {{ formatMoney(ticketType.price_minor, ticketType.currency) }}
           </p>
-          <p class="text-xs text-slate-500">{{ ticketType.remaining_quota }} left</p>
+          <p class="text-xs text-slate-500">
+            {{ ticketType.remaining_quota }} left
+            <template v-if="ticketType.max_per_user">
+              · Max {{ ticketType.max_per_user }}/person
+            </template>
+          </p>
         </div>
+      </div>
+
+      <div
+        v-if="purchaseUnavailableReason && step === 'attendee'"
+        role="alert"
+        class="mt-4 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800"
+      >
+        {{ purchaseUnavailableReason }}
       </div>
 
       <div
@@ -220,8 +277,8 @@ onMounted(loadCheckoutData)
 
         <button
           type="submit"
-          :disabled="submitting"
-          class="w-full rounded-md bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-60"
+          :disabled="submitting || purchaseUnavailableReason !== null"
+          class="w-full rounded-md bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60"
         >
           {{
             submitting
@@ -269,8 +326,8 @@ onMounted(loadCheckoutData)
 
         <button
           type="submit"
-          :disabled="submitting"
-          class="w-full rounded-md bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-60"
+          :disabled="submitting || purchaseUnavailableReason !== null"
+          class="w-full rounded-md bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60"
         >
           {{ submitting ? 'Confirming payment...' : `Pay ${formatMoney(ticketType.price_minor, ticketType.currency)}` }}
         </button>

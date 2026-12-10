@@ -25,6 +25,7 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
  * @property EventStatus $status
  * @property EventType $event_type
  * @property array<string, bool>|null $settings
+ * @property int|null $max_capacity
  * @property CarbonImmutable|null $created_at
  * @property CarbonImmutable|null $updated_at
  */
@@ -56,6 +57,7 @@ class Event extends Model
         'status',
         'event_type',
         'settings',
+        'max_capacity',
     ];
 
     /**
@@ -69,6 +71,7 @@ class Event extends Model
             'status' => EventStatus::class,
             'event_type' => EventType::class,
             'settings' => 'array',
+            'max_capacity' => 'integer',
         ];
     }
 

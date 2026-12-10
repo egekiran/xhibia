@@ -42,8 +42,16 @@ export interface EventItem {
   status: EventStatus
   event_type: EventType
   settings: EventSettings
+  max_capacity: number | null
   created_at: string
   updated_at: string
+}
+
+export interface EventCapacity {
+  event_id: string
+  max_capacity: number | null
+  total_sold: number
+  remaining: number | null
 }
 
 export interface EventApiKeyCreated {
@@ -106,6 +114,9 @@ export interface TicketType {
   section: string | null
   perks: string[]
   badge_label: string | null
+  sales_starts_at: string | null
+  sales_ends_at: string | null
+  max_per_user: number | null
   created_at: string
   updated_at: string
 }

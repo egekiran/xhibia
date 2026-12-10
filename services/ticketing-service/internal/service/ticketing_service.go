@@ -38,6 +38,8 @@ const (
 type TicketStore interface {
 	CreateTicketType(ctx context.Context, tt domain.TicketType) (domain.TicketType, error)
 	ListActiveTicketTypes(ctx context.Context, eventID uuid.UUID) ([]domain.TicketType, error)
+	SetEventCapacity(ctx context.Context, eventID uuid.UUID, maxCapacity *int) (domain.EventCapacity, error)
+	GetEventCapacity(ctx context.Context, eventID uuid.UUID) (domain.EventCapacity, error)
 	ReserveAndCreateTicket(ctx context.Context, params repository.ReserveTicketParams) (repository.ReserveTicketResult, error)
 	SetPaymentID(ctx context.Context, ticketID, paymentID uuid.UUID) (domain.Ticket, error)
 	GetTicketByID(ctx context.Context, ticketID uuid.UUID) (domain.Ticket, error)
@@ -74,15 +76,18 @@ func (noopMetricsRecorder) RecordTicketIssued(string) {}
 func (noopMetricsRecorder) RecordCheckinScan(string)  {}
 
 type CreateTicketTypeInput struct {
-	EventID    uuid.UUID
-	Name       string
-	PriceMinor int64
-	Currency   string
-	Quota      int
-	IsActive   *bool
-	Section    *string
-	Perks      []string
-	BadgeLabel *string
+	EventID       uuid.UUID
+	Name          string
+	PriceMinor    int64
+	Currency      string
+	Quota         int
+	IsActive      *bool
+	Section       *string
+	Perks         []string
+	BadgeLabel    *string
+	SalesStartsAt *time.Time
+	SalesEndsAt   *time.Time
+	MaxPerUser    *int
 }
 
 type PurchaseTicketInput struct {
@@ -168,17 +173,28 @@ func (s *TicketingService) CreateTicketType(ctx context.Context, claims *auth.Cl
 		return domain.TicketType{}, err
 	}
 
+	if input.SalesStartsAt != nil && input.SalesEndsAt != nil && !input.SalesEndsAt.After(*input.SalesStartsAt) {
+		return domain.TicketType{}, domain.ErrInvalidInput
+	}
+
+	if input.MaxPerUser != nil && *input.MaxPerUser < 1 {
+		return domain.TicketType{}, domain.ErrInvalidInput
+	}
+
 	return s.repo.CreateTicketType(ctx, domain.TicketType{
-		ID:         uuid.New(),
-		EventID:    input.EventID,
-		Name:       name,
-		PriceMinor: input.PriceMinor,
-		Currency:   currency,
-		Quota:      input.Quota,
-		IsActive:   isActive,
-		Section:    section,
-		Perks:      perks,
-		BadgeLabel: badgeLabel,
+		ID:            uuid.New(),
+		EventID:       input.EventID,
+		Name:          name,
+		PriceMinor:    input.PriceMinor,
+		Currency:      currency,
+		Quota:         input.Quota,
+		IsActive:      isActive,
+		Section:       section,
+		Perks:         perks,
+		BadgeLabel:    badgeLabel,
+		SalesStartsAt: input.SalesStartsAt,
+		SalesEndsAt:   input.SalesEndsAt,
+		MaxPerUser:    input.MaxPerUser,
 	})
 }
 
@@ -187,6 +203,26 @@ func (s *TicketingService) ListActiveTicketTypes(ctx context.Context, eventID uu
 		return nil, domain.ErrInvalidInput
 	}
 	return s.repo.ListActiveTicketTypes(ctx, eventID)
+}
+
+func (s *TicketingService) SetEventCapacity(ctx context.Context, claims *auth.Claims, eventID uuid.UUID, maxCapacity *int) (domain.EventCapacity, error) {
+	if eventID == uuid.Nil {
+		return domain.EventCapacity{}, domain.ErrInvalidInput
+	}
+	if claims.Role == domain.RoleOrganizer && claims.EventID != nil && *claims.EventID != eventID {
+		return domain.EventCapacity{}, domain.ErrForbidden
+	}
+	if maxCapacity != nil && *maxCapacity < 1 {
+		return domain.EventCapacity{}, domain.ErrInvalidInput
+	}
+	return s.repo.SetEventCapacity(ctx, eventID, maxCapacity)
+}
+
+func (s *TicketingService) GetEventCapacity(ctx context.Context, eventID uuid.UUID) (domain.EventCapacity, error) {
+	if eventID == uuid.Nil {
+		return domain.EventCapacity{}, domain.ErrInvalidInput
+	}
+	return s.repo.GetEventCapacity(ctx, eventID)
 }
 
 func (s *TicketingService) PurchaseTicket(ctx context.Context, claims *auth.Claims, input PurchaseTicketInput) (domain.Ticket, error) {

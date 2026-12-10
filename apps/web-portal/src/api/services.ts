@@ -2,6 +2,7 @@ import { apiClient } from '@/api/client'
 import type {
   ApiEnvelope,
   EventApiKeyCreated,
+  EventCapacity,
   EventItem,
   EventSettings,
   EventStatus,
@@ -27,6 +28,7 @@ export interface CreateEventPayload {
   status?: EventStatus
   event_type?: EventType
   settings?: Partial<EventSettings>
+  max_capacity?: number | null
 }
 
 export interface UpdateEventPayload {
@@ -38,6 +40,7 @@ export interface UpdateEventPayload {
   status?: EventStatus
   event_type?: EventType
   settings?: Partial<EventSettings>
+  max_capacity?: number | null
 }
 
 export interface CreateExhibitorPayload {
@@ -68,6 +71,9 @@ export interface CreateTicketTypePayload {
   section?: string | null
   perks?: string[]
   badge_label?: string | null
+  sales_starts_at?: string | null
+  sales_ends_at?: string | null
+  max_per_user?: number | null
 }
 
 export interface PurchaseTicketPayload {
@@ -171,6 +177,21 @@ export const ticketingApi = {
 
   async createTicketType(payload: CreateTicketTypePayload): Promise<TicketType> {
     const res = await apiClient.post<ApiEnvelope<TicketType>>('/tickets/types', payload)
+    return res.data.data
+  },
+
+  async setEventCapacity(eventId: string, maxCapacity: number | null): Promise<EventCapacity> {
+    const res = await apiClient.put<ApiEnvelope<EventCapacity>>(
+      `/tickets/events/${encodeURIComponent(eventId)}/capacity`,
+      { max_capacity: maxCapacity },
+    )
+    return res.data.data
+  },
+
+  async getEventCapacity(eventId: string): Promise<EventCapacity> {
+    const res = await apiClient.get<ApiEnvelope<EventCapacity>>(
+      `/tickets/events/${encodeURIComponent(eventId)}/capacity`,
+    )
     return res.data.data
   },
 

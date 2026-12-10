@@ -35,20 +35,30 @@ const (
 )
 
 type TicketType struct {
-	ID         uuid.UUID `json:"id"`
-	EventID    uuid.UUID `json:"event_id"`
-	Name       string    `json:"name"`
-	PriceMinor int64     `json:"price_minor"`
-	Currency   string    `json:"currency"`
-	Quota      int       `json:"quota"`
-	SoldCount  int       `json:"sold_count"`
-	Remaining  int       `json:"remaining_quota"`
-	IsActive   bool      `json:"is_active"`
-	Section    *string   `json:"section"`
-	Perks      []string  `json:"perks"`
-	BadgeLabel *string   `json:"badge_label"`
-	CreatedAt  time.Time `json:"created_at"`
-	UpdatedAt  time.Time `json:"updated_at"`
+	ID            uuid.UUID  `json:"id"`
+	EventID       uuid.UUID  `json:"event_id"`
+	Name          string     `json:"name"`
+	PriceMinor    int64      `json:"price_minor"`
+	Currency      string     `json:"currency"`
+	Quota         int        `json:"quota"`
+	SoldCount     int        `json:"sold_count"`
+	Remaining     int        `json:"remaining_quota"`
+	IsActive      bool       `json:"is_active"`
+	Section       *string    `json:"section"`
+	Perks         []string   `json:"perks"`
+	BadgeLabel    *string    `json:"badge_label"`
+	SalesStartsAt *time.Time `json:"sales_starts_at"`
+	SalesEndsAt   *time.Time `json:"sales_ends_at"`
+	MaxPerUser    *int       `json:"max_per_user"`
+	CreatedAt     time.Time  `json:"created_at"`
+	UpdatedAt     time.Time  `json:"updated_at"`
+}
+
+type EventCapacity struct {
+	EventID     uuid.UUID `json:"event_id"`
+	MaxCapacity *int      `json:"max_capacity"`
+	TotalSold   int       `json:"total_sold"`
+	Remaining   *int      `json:"remaining"`
 }
 
 type Ticket struct {

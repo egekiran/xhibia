@@ -27,8 +27,9 @@ func NewRouter(h *Handler, verifier *auth.Verifier, m *metrics.Metrics) http.Han
 	r.Handle("/metrics", m.Handler())
 
 	r.Route("/api/v1", func(r chi.Router) {
-		// Public ticket type catalog.
+		// Public ticket type catalog & event capacity summary.
 		r.Get("/tickets/types", h.ListTicketTypes)
+		r.Get("/tickets/events/{event_id}/capacity", h.GetEventCapacity)
 
 		// JWT-authenticated routes.
 		r.Group(func(r chi.Router) {
@@ -36,6 +37,9 @@ func NewRouter(h *Handler, verifier *auth.Verifier, m *metrics.Metrics) http.Han
 
 			r.With(auth.RequireRoles(domain.RoleSuperAdmin, domain.RoleOrganizer)).
 				Post("/tickets/types", h.CreateTicketType)
+
+			r.With(auth.RequireRoles(domain.RoleSuperAdmin, domain.RoleOrganizer)).
+				Put("/tickets/events/{event_id}/capacity", h.SetEventCapacity)
 
 			r.Post("/tickets/purchase", h.PurchaseTicket)
 			r.Post("/tickets/{ticket_id}/finalize", h.FinalizeTicket)

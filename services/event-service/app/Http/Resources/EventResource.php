@@ -31,6 +31,7 @@ class EventResource extends JsonResource
             'status' => $this->status->value,
             'event_type' => ($this->event_type ?? EventType::Exhibition)->value,
             'settings' => $this->resolvedSettings(),
+            'max_capacity' => $this->max_capacity,
             'created_at' => $this->created_at?->toISOString(),
             'updated_at' => $this->updated_at?->toISOString(),
         ];
