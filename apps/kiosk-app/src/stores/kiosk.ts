@@ -25,6 +25,11 @@ export const useKioskStore = defineStore('kiosk', () => {
   const isAuthenticated = computed(() => Boolean(accessToken.value && user.value))
   const isEventLocked = computed(() => Boolean(lockedEvent.value))
   const scopedEventId = computed(() => user.value?.event_id ?? null)
+  const lockedEventType = computed(() => lockedEvent.value?.event_type ?? null)
+  const lockedEventSettings = computed(() => lockedEvent.value?.settings ?? null)
+  const requiresBadgePrinting = computed(
+    () => lockedEvent.value?.settings?.requires_badge_printing ?? true,
+  )
 
   function clearSession(): void {
     accessToken.value = null
@@ -60,7 +65,12 @@ export const useKioskStore = defineStore('kiosk', () => {
       const list = await kioskApi.listPublishedEvents()
       events.value = list
 
-      if (user.value?.event_id && !lockedEvent.value) {
+      if (lockedEvent.value) {
+        const refreshed = list.find((item) => item.id === lockedEvent.value?.id)
+        if (refreshed) {
+          lockedEvent.value = refreshed
+        }
+      } else if (user.value?.event_id) {
         const scopedMatch = list.find((item) => item.id === user.value?.event_id)
         if (scopedMatch) {
           lockedEvent.value = scopedMatch
@@ -140,6 +150,9 @@ export const useKioskStore = defineStore('kiosk', () => {
     isAuthenticated,
     isEventLocked,
     scopedEventId,
+    lockedEventType,
+    lockedEventSettings,
+    requiresBadgePrinting,
     login,
     fetchEvents,
     lockEvent,

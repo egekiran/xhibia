@@ -10,10 +10,12 @@ import {
   Lock,
   LogOut,
   MapPin,
+  Printer,
   RotateCcw,
   ScanLine,
   Unlock,
   XCircle,
+  Zap,
 } from 'lucide-vue-next'
 import { extractApiError } from '@/api/client'
 import { kioskApi } from '@/api/kioskApi'
@@ -34,6 +36,7 @@ const badgeModalOpen = ref(false)
 const scanResult = ref<ScanResult>({ kind: 'idle' })
 
 const activeEvent = computed(() => store.lockedEvent)
+const requiresBadgePrinting = computed(() => store.requiresBadgePrinting)
 const approvedCount = computed(
   () => store.scanHistory.filter((item) => item.status === 'success').length,
 )
@@ -42,7 +45,7 @@ const blockedCount = computed(
 )
 
 function revokeResultPdf(result: ScanResult): void {
-  if (result.kind === 'success') {
+  if (result.kind === 'success' && result.pdf) {
     URL.revokeObjectURL(result.pdf.blobUrl)
   }
 }
@@ -100,7 +103,10 @@ async function processQrToken(rawToken: string): Promise<void> {
 
   try {
     const badge = await kioskApi.scanCheckin(token, currentEvent.id)
-    const pdf = await generateVisitorBadgePdf(badge, currentEvent.title, token)
+    const shouldPrintBadge = currentEvent.settings.requires_badge_printing
+    const pdf = shouldPrintBadge
+      ? await generateVisitorBadgePdf(badge, currentEvent.title, token)
+      : null
 
     scanResult.value = {
       kind: 'success',
@@ -118,7 +124,7 @@ async function processQrToken(rawToken: string): Promise<void> {
       timestamp: scannedAt,
     })
 
-    if (autoOpenBadgeModal.value) {
+    if (shouldPrintBadge && autoOpenBadgeModal.value) {
       badgeModalOpen.value = true
     }
   } catch (error) {
@@ -219,6 +225,18 @@ onBeforeUnmount(() => {
                 <Lock class="h-3 w-3" />
                 KIOSK LOCKED
               </span>
+              <span
+                class="inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-xs font-medium"
+                :class="
+                  requiresBadgePrinting
+                    ? 'border-slate-200 bg-slate-100 text-slate-700'
+                    : 'border-teal-200 bg-teal-50 text-teal-800'
+                "
+              >
+                <Printer v-if="requiresBadgePrinting" class="h-3 w-3" />
+                <Zap v-else class="h-3 w-3" />
+                {{ requiresBadgePrinting ? 'Badge Printing Mode' : 'Fast QR Entry Mode' }}
+              </span>
             </div>
             <p class="mt-0.5 flex items-center gap-1.5 text-xs text-slate-500">
               <MapPin v-if="activeEvent.venue" class="h-3.5 w-3.5" />
@@ -269,7 +287,10 @@ onBeforeUnmount(() => {
             </div>
 
             <div class="flex items-center gap-3">
-              <label class="inline-flex items-center gap-2 text-xs font-medium text-slate-600 cursor-pointer">
+              <label
+                v-if="requiresBadgePrinting"
+                class="inline-flex items-center gap-2 text-xs font-medium text-slate-600 cursor-pointer"
+              >
                 <input
                   v-model="autoOpenBadgeModal"
                   type="checkbox"
@@ -337,11 +358,71 @@ onBeforeUnmount(() => {
             Ready for Next Visitor
           </h3>
           <p class="mt-2 max-w-md text-sm text-slate-600">
-            Hold the attendee's QR ticket under the barcode scanner, paste a QR token above, or open the webcam scanner to validate entry and generate a printable A6 badge.
+            {{
+              requiresBadgePrinting
+                ? "Hold the attendee's QR ticket under the barcode scanner, paste a QR token above, or open the webcam scanner to validate entry and generate a printable A6 badge."
+                : "Hold the attendee's QR ticket under the barcode scanner, paste a QR token above, or open the webcam scanner for instant gate entry verification."
+            }}
           </p>
         </section>
 
-        <!-- Result State: SUCCESS (200 OK) -->
+        <!-- Result State: SUCCESS (200 OK) — Fast QR Entry Mode -->
+        <section
+          v-else-if="scanResult.kind === 'success' && !requiresBadgePrinting"
+          role="status"
+          aria-live="polite"
+          class="rounded-xl border-2 border-emerald-700 bg-emerald-600 p-8 text-white shadow-sm"
+        >
+          <div class="flex flex-wrap items-start justify-between gap-4">
+            <div class="flex items-center gap-4">
+              <div
+                class="flex h-14 w-14 shrink-0 items-center justify-center rounded-full bg-white text-emerald-700"
+              >
+                <CheckCircle2 class="h-9 w-9" />
+              </div>
+              <div>
+                <p class="text-xs font-bold uppercase tracking-widest text-emerald-100">
+                  Fast QR Entry Verified
+                </p>
+                <h3 class="text-4xl font-extrabold tracking-tight text-white">
+                  Entry Approved
+                </h3>
+              </div>
+            </div>
+
+            <span
+              class="inline-flex items-center rounded-lg border border-white/30 bg-emerald-700 px-4 py-2 text-sm font-bold uppercase tracking-wide text-white"
+            >
+              {{ scanResult.badge.ticket_type_name }}
+            </span>
+          </div>
+
+          <div class="mt-6 rounded-lg bg-white/10 p-5 backdrop-blur-xs">
+            <p class="text-xs font-semibold uppercase tracking-wider text-emerald-100">
+              Attendee
+            </p>
+            <p class="mt-1 text-3xl font-bold tracking-tight text-white">
+              {{ scanResult.badge.attendee_name }}
+            </p>
+            <p class="mt-2 text-sm text-emerald-100">
+              {{ scanResult.badge.attendee_email }} · Checked in at
+              {{ formatTime(scanResult.badge.checked_in_at) }}
+            </p>
+          </div>
+
+          <div class="mt-6">
+            <button
+              type="button"
+              class="inline-flex min-h-14 w-full items-center justify-center gap-2 rounded-lg bg-white px-7 text-base font-bold text-emerald-900 shadow-xs hover:bg-emerald-50 cursor-pointer sm:w-auto"
+              @click="resetForNextVisitor"
+            >
+              <RotateCcw class="h-5 w-5" />
+              Next Visitor
+            </button>
+          </div>
+        </section>
+
+        <!-- Result State: SUCCESS (200 OK) — Badge Printing Mode -->
         <section
           v-else-if="scanResult.kind === 'success'"
           role="status"
@@ -437,7 +518,11 @@ onBeforeUnmount(() => {
                 Duplicate Entry Detected (409 Conflict)
               </p>
               <h3 class="mt-1 text-2xl font-bold tracking-tight text-slate-900">
-                Badge Already Printed / Already Checked In
+                {{
+                  requiresBadgePrinting
+                    ? 'Badge Already Printed / Already Checked In'
+                    : 'Ticket Already Checked In'
+                }}
               </h3>
               <p class="mt-2 text-sm text-amber-950">
                 {{ scanResult.message }}
@@ -574,7 +659,8 @@ onBeforeUnmount(() => {
     </main>
 
     <BadgePreviewModal
-      :open="badgeModalOpen && scanResult.kind === 'success'"
+      v-if="requiresBadgePrinting"
+      :open="badgeModalOpen && scanResult.kind === 'success' && scanResult.pdf !== null"
       :event-title="activeEvent.title"
       :badge="scanResult.kind === 'success' ? scanResult.badge : null"
       :pdf="scanResult.kind === 'success' ? scanResult.pdf : null"

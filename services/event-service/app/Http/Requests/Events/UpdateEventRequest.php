@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Http\Requests\Events;
 
 use App\Enums\EventStatus;
+use App\Enums\EventType;
 use App\Models\Event;
 use Carbon\CarbonImmutable;
 use Illuminate\Foundation\Http\FormRequest;
@@ -41,6 +42,12 @@ class UpdateEventRequest extends FormRequest
             'starts_at' => ['sometimes', 'date'],
             'ends_at' => ['sometimes', 'date'],
             'status' => ['sometimes', 'string', Rule::enum(EventStatus::class)],
+            'event_type' => ['sometimes', 'string', Rule::enum(EventType::class)],
+            'settings' => ['sometimes', 'array'],
+            'settings.has_exhibitors' => ['sometimes', 'boolean'],
+            'settings.requires_badge_printing' => ['sometimes', 'boolean'],
+            'settings.allow_walk_in_sales' => ['sometimes', 'boolean'],
+            'settings.collect_company_info' => ['sometimes', 'boolean'],
         ];
     }
 

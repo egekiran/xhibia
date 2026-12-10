@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Actions\Events;
 
 use App\Enums\EventStatus;
+use App\Enums\EventType;
 use App\Models\Event;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
@@ -22,6 +23,14 @@ final readonly class CreateEventAction
                 ? Str::slug($data['slug'])
                 : $this->generateUniqueSlug($title);
 
+            $eventType = isset($data['event_type'])
+                ? EventType::from((string) $data['event_type'])
+                : EventType::Exhibition;
+
+            $settingsOverrides = isset($data['settings']) && is_array($data['settings'])
+                ? $data['settings']
+                : null;
+
             return Event::query()->create([
                 'organizer_id' => (string) $data['organizer_id'],
                 'title' => $title,
@@ -33,6 +42,8 @@ final readonly class CreateEventAction
                 'status' => isset($data['status'])
                     ? EventStatus::from((string) $data['status'])
                     : EventStatus::Draft,
+                'event_type' => $eventType,
+                'settings' => $eventType->resolveSettings($settingsOverrides),
             ]);
         });
     }

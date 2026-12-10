@@ -21,6 +21,15 @@ export interface AuthTokenBundle {
 
 export type EventStatus = 'draft' | 'published' | 'archived'
 
+export type EventType = 'exhibition' | 'conference' | 'concert' | 'gallery'
+
+export interface EventSettings {
+  has_exhibitors: boolean
+  requires_badge_printing: boolean
+  allow_walk_in_sales: boolean
+  collect_company_info: boolean
+}
+
 export interface EventItem {
   id: string
   organizer_id: string
@@ -31,6 +40,8 @@ export interface EventItem {
   starts_at: string
   ends_at: string
   status: EventStatus
+  event_type: EventType
+  settings: EventSettings
   created_at: string
   updated_at: string
 }

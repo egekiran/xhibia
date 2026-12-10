@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from 'vue'
 import { ArrowRight, Calendar, MapPin, Search } from 'lucide-vue-next'
 import { extractApiErrorMessage } from '@/api/client'
 import { eventsApi } from '@/api/services'
+import EventTypeBadge from '@/components/EventTypeBadge.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
 import type { EventItem } from '@/types/api'
 import { formatDateRange } from '@/utils/format'
@@ -106,8 +107,11 @@ onMounted(loadEvents)
       >
         <div>
           <div class="flex items-center justify-between gap-2">
-            <StatusBadge :status="event.status" />
-            <span class="text-xs font-mono text-slate-400">/{{ event.slug }}</span>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <StatusBadge :status="event.status" />
+              <EventTypeBadge :type="event.event_type" />
+            </div>
+            <span class="truncate text-xs font-mono text-slate-400">/{{ event.slug }}</span>
           </div>
 
           <h2 class="mt-3 text-base font-semibold text-slate-900 group-hover:underline">

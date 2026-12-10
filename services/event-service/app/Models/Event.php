@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Models;
 
 use App\Enums\EventStatus;
+use App\Enums\EventType;
 use Carbon\CarbonImmutable;
 use Database\Factories\EventFactory;
 use Illuminate\Database\Eloquent\Concerns\HasUuids;
@@ -22,6 +23,8 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
  * @property CarbonImmutable $starts_at
  * @property CarbonImmutable $ends_at
  * @property EventStatus $status
+ * @property EventType $event_type
+ * @property array<string, bool>|null $settings
  * @property CarbonImmutable|null $created_at
  * @property CarbonImmutable|null $updated_at
  */
@@ -36,6 +39,11 @@ class Event extends Model
 
     protected $keyType = 'string';
 
+    /** @var array<string, mixed> */
+    protected $attributes = [
+        'event_type' => EventType::Exhibition->value,
+    ];
+
     /** @var list<string> */
     protected $fillable = [
         'organizer_id',
@@ -46,6 +54,8 @@ class Event extends Model
         'starts_at',
         'ends_at',
         'status',
+        'event_type',
+        'settings',
     ];
 
     /**
@@ -57,6 +67,8 @@ class Event extends Model
             'starts_at' => 'immutable_datetime',
             'ends_at' => 'immutable_datetime',
             'status' => EventStatus::class,
+            'event_type' => EventType::class,
+            'settings' => 'array',
         ];
     }
 
@@ -79,5 +91,20 @@ class Event extends Model
     public function isPublished(): bool
     {
         return $this->status === EventStatus::Published;
+    }
+
+    /**
+     * @return array{
+     *     has_exhibitors: bool,
+     *     requires_badge_printing: bool,
+     *     allow_walk_in_sales: bool,
+     *     collect_company_info: bool,
+     * }
+     */
+    public function resolvedSettings(): array
+    {
+        $eventType = $this->event_type ?? EventType::Exhibition;
+
+        return $eventType->resolveSettings(is_array($this->settings) ? $this->settings : null);
     }
 }

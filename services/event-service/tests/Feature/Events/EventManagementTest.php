@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Tests\Feature\Events;
 
 use App\Enums\EventStatus;
+use App\Enums\EventType;
 use App\Enums\UserRole;
 use App\Models\Event;
 use App\Models\Exhibitor;
@@ -178,7 +179,9 @@ class EventManagementTest extends EventTestCase
         // Show published event by slug; draft returns 404.
         $this->getJson('/api/v1/events/public-expo')
             ->assertOk()
-            ->assertJsonPath('data.id', $published->id);
+            ->assertJsonPath('data.id', $published->id)
+            ->assertJsonPath('data.event_type', EventType::Exhibition->value)
+            ->assertJsonPath('data.settings', EventType::Exhibition->defaultSettings());
 
         $this->getJson("/api/v1/events/{$draft->slug}")->assertNotFound();
 
@@ -186,5 +189,192 @@ class EventManagementTest extends EventTestCase
         $exhibitorsResponse = $this->getJson('/api/v1/events/public-expo/exhibitors')->assertOk();
         $this->assertCount(1, $exhibitorsResponse->json('data'));
         $this->assertSame($approvedExhibitor->id, $exhibitorsResponse->json('data.0.id'));
+    }
+
+    public function test_event_creation_populates_preset_defaults_per_event_type(): void
+    {
+        $token = $this->issueJwt(UserRole::SuperAdmin);
+        $organizerId = Str::uuid()->toString();
+
+        // Default event_type falls back to exhibition when omitted.
+        $defaultResponse = $this->withToken($token)->postJson('/api/v1/events', [
+            'organizer_id' => $organizerId,
+            'title' => 'Default Expo',
+            'venue' => 'Hall 1',
+            'starts_at' => CarbonImmutable::now()->addDays(10)->toISOString(),
+            'ends_at' => CarbonImmutable::now()->addDays(12)->toISOString(),
+        ]);
+
+        $defaultResponse
+            ->assertCreated()
+            ->assertJsonPath('data.event_type', EventType::Exhibition->value)
+            ->assertJsonPath('data.settings', [
+                'has_exhibitors' => true,
+                'requires_badge_printing' => true,
+                'allow_walk_in_sales' => true,
+                'collect_company_info' => true,
+            ]);
+
+        $expectedPresets = [
+            EventType::Exhibition->value => [
+                'has_exhibitors' => true,
+                'requires_badge_printing' => true,
+                'allow_walk_in_sales' => true,
+                'collect_company_info' => true,
+            ],
+            EventType::Conference->value => [
+                'has_exhibitors' => true,
+                'requires_badge_printing' => true,
+                'allow_walk_in_sales' => true,
+                'collect_company_info' => true,
+            ],
+            EventType::Concert->value => [
+                'has_exhibitors' => false,
+                'requires_badge_printing' => false,
+                'allow_walk_in_sales' => false,
+                'collect_company_info' => false,
+            ],
+            EventType::Gallery->value => [
+                'has_exhibitors' => false,
+                'requires_badge_printing' => false,
+                'allow_walk_in_sales' => true,
+                'collect_company_info' => false,
+            ],
+        ];
+
+        foreach ($expectedPresets as $type => $expectedSettings) {
+            $slug = "preset-{$type}-event";
+            $this->withToken($token)
+                ->postJson('/api/v1/events', [
+                    'organizer_id' => $organizerId,
+                    'title' => ucfirst($type).' Event',
+                    'slug' => $slug,
+                    'venue' => 'Main Venue',
+                    'starts_at' => CarbonImmutable::now()->addDays(15)->toISOString(),
+                    'ends_at' => CarbonImmutable::now()->addDays(16)->toISOString(),
+                    'status' => EventStatus::Published->value,
+                    'event_type' => $type,
+                ])
+                ->assertCreated()
+                ->assertJsonPath('data.event_type', $type)
+                ->assertJsonPath('data.settings', $expectedSettings);
+
+            $this->getJson("/api/v1/events/{$slug}")
+                ->assertOk()
+                ->assertJsonPath('data.event_type', $type)
+                ->assertJsonPath('data.settings', $expectedSettings);
+        }
+    }
+
+    public function test_partial_settings_overrides_and_legacy_null_settings_resolve_cleanly(): void
+    {
+        $organizerId = Str::uuid()->toString();
+        $adminToken = $this->issueJwt(UserRole::SuperAdmin);
+        $organizerToken = $this->issueJwt(UserRole::Organizer, $organizerId);
+
+        // Create concert with a single overridden capability flag.
+        $createResponse = $this->withToken($adminToken)
+            ->postJson('/api/v1/events', [
+                'organizer_id' => $organizerId,
+                'title' => 'Acoustic Night',
+                'slug' => 'acoustic-night',
+                'venue' => 'City Arena',
+                'starts_at' => CarbonImmutable::now()->addDays(20)->toISOString(),
+                'ends_at' => CarbonImmutable::now()->addDays(21)->toISOString(),
+                'status' => EventStatus::Published->value,
+                'event_type' => EventType::Concert->value,
+                'settings' => [
+                    'allow_walk_in_sales' => true,
+                ],
+            ])
+            ->assertCreated()
+            ->assertJsonPath('data.event_type', EventType::Concert->value)
+            ->assertJsonPath('data.settings', [
+                'has_exhibitors' => false,
+                'requires_badge_printing' => false,
+                'allow_walk_in_sales' => true,
+                'collect_company_info' => false,
+            ]);
+
+        $eventId = (string) $createResponse->json('data.id');
+
+        // Partial settings update preserves existing overrides while updating specified flags.
+        $this->withToken($organizerToken)
+            ->patchJson("/api/v1/events/{$eventId}", [
+                'settings' => [
+                    'requires_badge_printing' => true,
+                ],
+            ])
+            ->assertOk()
+            ->assertJsonPath('data.event_type', EventType::Concert->value)
+            ->assertJsonPath('data.settings', [
+                'has_exhibitors' => false,
+                'requires_badge_printing' => true,
+                'allow_walk_in_sales' => true,
+                'collect_company_info' => false,
+            ]);
+
+        // Switching event_type with partial override merges over the new type's preset defaults.
+        $this->withToken($organizerToken)
+            ->patchJson("/api/v1/events/{$eventId}", [
+                'event_type' => EventType::Conference->value,
+                'settings' => [
+                    'collect_company_info' => false,
+                ],
+            ])
+            ->assertOk()
+            ->assertJsonPath('data.event_type', EventType::Conference->value)
+            ->assertJsonPath('data.settings', [
+                'has_exhibitors' => true,
+                'requires_badge_printing' => true,
+                'allow_walk_in_sales' => true,
+                'collect_company_info' => false,
+            ]);
+
+        // Legacy row with NULL settings still resolves all 4 boolean keys from its event_type preset.
+        $legacyEvent = Event::factory()->published()->create([
+            'slug' => 'legacy-null-settings',
+            'event_type' => EventType::Exhibition,
+            'settings' => null,
+        ]);
+
+        $this->getJson("/api/v1/events/{$legacyEvent->slug}")
+            ->assertOk()
+            ->assertJsonPath('data.event_type', EventType::Exhibition->value)
+            ->assertJsonPath('data.settings', EventType::Exhibition->defaultSettings());
+    }
+
+    public function test_invalid_event_type_or_settings_are_rejected_with_422(): void
+    {
+        $token = $this->issueJwt(UserRole::SuperAdmin);
+        $event = Event::factory()->create();
+
+        $this->withToken($token)
+            ->postJson('/api/v1/events', [
+                'organizer_id' => Str::uuid()->toString(),
+                'title' => 'Invalid Type Event',
+                'venue' => 'Hall B',
+                'starts_at' => CarbonImmutable::now()->addDays(5)->toISOString(),
+                'ends_at' => CarbonImmutable::now()->addDays(6)->toISOString(),
+                'event_type' => 'festival',
+            ])
+            ->assertUnprocessable()
+            ->assertJsonValidationErrors(['event_type']);
+
+        $this->withToken($token)
+            ->patchJson("/api/v1/events/{$event->id}", [
+                'event_type' => 'hackathon',
+            ])
+            ->assertUnprocessable()
+            ->assertJsonValidationErrors(['event_type']);
+
+        $this->withToken($token)
+            ->patchJson("/api/v1/events/{$event->id}", [
+                'settings' => [
+                    'has_exhibitors' => 'not-a-bool',
+                ],
+            ])
+            ->assertUnprocessable()
+            ->assertJsonValidationErrors(['settings.has_exhibitors']);
     }
 }

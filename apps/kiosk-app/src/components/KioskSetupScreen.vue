@@ -272,12 +272,29 @@ async function handleLogout(): Promise<void> {
             class="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-6 transition-colors hover:border-slate-400"
           >
             <div>
-              <div class="mb-2 flex items-center justify-between gap-2">
-                <span
-                  class="inline-flex items-center rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-xs font-medium uppercase tracking-wide text-emerald-800"
-                >
-                  {{ event.status }}
-                </span>
+              <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span
+                    class="inline-flex items-center rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-xs font-medium uppercase tracking-wide text-emerald-800"
+                  >
+                    {{ event.status }}
+                  </span>
+                  <span
+                    class="inline-flex items-center rounded-md border border-slate-200 bg-slate-100 px-2 py-0.5 text-xs font-medium capitalize text-slate-700"
+                  >
+                    {{ event.event_type }}
+                  </span>
+                  <span
+                    class="inline-flex items-center rounded-md border px-2 py-0.5 text-xs font-medium"
+                    :class="
+                      event.settings.requires_badge_printing
+                        ? 'border-sky-200 bg-sky-50 text-sky-700'
+                        : 'border-teal-200 bg-teal-50 text-teal-700'
+                    "
+                  >
+                    {{ event.settings.requires_badge_printing ? 'Badge Printing' : 'Fast QR Entry' }}
+                  </span>
+                </div>
                 <span
                   v-if="store.scopedEventId === event.id"
                   class="inline-flex items-center rounded-md bg-slate-900 px-2 py-0.5 text-xs font-medium text-white"

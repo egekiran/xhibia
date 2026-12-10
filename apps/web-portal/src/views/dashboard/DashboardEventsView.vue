@@ -1,12 +1,25 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue'
-import { Check, Copy, KeyRound, Plus, Ticket } from 'lucide-vue-next'
+import { Check, Copy, KeyRound, Pencil, Plus, Ticket } from 'lucide-vue-next'
 import { extractApiErrorMessage } from '@/api/client'
 import { eventsApi, ticketingApi } from '@/api/services'
 import BaseModal from '@/components/BaseModal.vue'
+import EventTypeBadge from '@/components/EventTypeBadge.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
 import { useAuthStore } from '@/stores/auth'
-import type { EventApiKeyCreated, EventItem, EventStatus, TicketType } from '@/types/api'
+import type {
+  EventApiKeyCreated,
+  EventItem,
+  EventSettings,
+  EventStatus,
+  EventType,
+  TicketType,
+} from '@/types/api'
+import {
+  EVENT_CAPABILITY_FLAGS,
+  EVENT_TYPE_OPTIONS,
+  getPresetSettings,
+} from '@/utils/eventTypes'
 import { formatDateRange, formatMoney } from '@/utils/format'
 
 const auth = useAuthStore()
@@ -20,19 +33,76 @@ const selectedEventForTiers = ref<EventItem | null>(null)
 const selectedEventTicketTypes = ref<TicketType[]>([])
 const loadingTiers = ref(false)
 
-// Create Event Modal
-const showCreateEventModal = ref(false)
+// Create / Edit Event Modal
+const showEventModal = ref(false)
+const editingEvent = ref<EventItem | null>(null)
 const savingEvent = ref(false)
-const eventForm = reactive({
+const eventForm = reactive<{
+  organizer_id: string
+  title: string
+  slug: string
+  venue: string
+  description: string
+  starts_at: string
+  ends_at: string
+  status: EventStatus
+  event_type: EventType
+  settings: EventSettings
+}>({
   organizer_id: auth.user?.id ?? '',
   title: '',
   slug: '',
   venue: '',
   description: '',
-  starts_at: new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 16),
-  ends_at: new Date(Date.now() + 10 * 86400000).toISOString().slice(0, 16),
-  status: 'published' as EventStatus,
+  starts_at: toLocalDateTimeInput(new Date(Date.now() + 7 * 86400000)),
+  ends_at: toLocalDateTimeInput(new Date(Date.now() + 10 * 86400000)),
+  status: 'published',
+  event_type: 'exhibition',
+  settings: getPresetSettings('exhibition'),
 })
+
+function toLocalDateTimeInput(dateInput: Date | string): string {
+  const date = typeof dateInput === 'string' ? new Date(dateInput) : dateInput
+  if (Number.isNaN(date.getTime())) {
+    return new Date().toISOString().slice(0, 16)
+  }
+  const pad = (value: number): string => String(value).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
+function handleEventTypeChange(): void {
+  Object.assign(eventForm.settings, getPresetSettings(eventForm.event_type))
+}
+
+function openCreateEventModal(): void {
+  editingEvent.value = null
+  eventForm.organizer_id = auth.user?.id ?? ''
+  eventForm.title = ''
+  eventForm.slug = ''
+  eventForm.venue = ''
+  eventForm.description = ''
+  eventForm.starts_at = toLocalDateTimeInput(new Date(Date.now() + 7 * 86400000))
+  eventForm.ends_at = toLocalDateTimeInput(new Date(Date.now() + 10 * 86400000))
+  eventForm.status = 'published'
+  eventForm.event_type = 'exhibition'
+  Object.assign(eventForm.settings, getPresetSettings('exhibition'))
+  showEventModal.value = true
+}
+
+function openEditEventModal(event: EventItem): void {
+  editingEvent.value = event
+  eventForm.organizer_id = event.organizer_id
+  eventForm.title = event.title
+  eventForm.slug = event.slug
+  eventForm.venue = event.venue
+  eventForm.description = event.description ?? ''
+  eventForm.starts_at = toLocalDateTimeInput(event.starts_at)
+  eventForm.ends_at = toLocalDateTimeInput(event.ends_at)
+  eventForm.status = event.status
+  eventForm.event_type = event.event_type
+  Object.assign(eventForm.settings, event.settings)
+  showEventModal.value = true
+}
 
 // Create Ticket Type Modal
 const ticketTypeModalEvent = ref<EventItem | null>(null)
@@ -79,31 +149,52 @@ async function selectEventTiers(event: EventItem): Promise<void> {
   }
 }
 
-async function handleCreateEvent(): Promise<void> {
+async function handleSaveEvent(): Promise<void> {
   savingEvent.value = true
   errorMessage.value = null
   feedbackMessage.value = null
   try {
-    const created = await eventsApi.createEvent({
-      organizer_id: eventForm.organizer_id.trim(),
-      title: eventForm.title.trim(),
-      slug: eventForm.slug.trim() || undefined,
-      venue: eventForm.venue.trim(),
-      description: eventForm.description.trim() || undefined,
-      starts_at: new Date(eventForm.starts_at).toISOString(),
-      ends_at: new Date(eventForm.ends_at).toISOString(),
-      status: eventForm.status,
-    })
-    events.value = [created, ...events.value]
-    showCreateEventModal.value = false
-    eventForm.title = ''
-    eventForm.slug = ''
-    eventForm.venue = ''
-    eventForm.description = ''
-    feedbackMessage.value = `Event "${created.title}" created.`
-    await selectEventTiers(created)
+    if (editingEvent.value) {
+      const updated = await eventsApi.updateEvent(editingEvent.value.id, {
+        title: eventForm.title.trim(),
+        venue: eventForm.venue.trim(),
+        description: eventForm.description.trim() || null,
+        starts_at: new Date(eventForm.starts_at).toISOString(),
+        ends_at: new Date(eventForm.ends_at).toISOString(),
+        status: eventForm.status,
+        event_type: eventForm.event_type,
+        settings: { ...eventForm.settings },
+      })
+      events.value = events.value.map((item) => (item.id === updated.id ? updated : item))
+      if (selectedEventForTiers.value?.id === updated.id) {
+        selectedEventForTiers.value = updated
+      }
+      showEventModal.value = false
+      editingEvent.value = null
+      feedbackMessage.value = `Event "${updated.title}" updated.`
+    } else {
+      const created = await eventsApi.createEvent({
+        organizer_id: eventForm.organizer_id.trim(),
+        title: eventForm.title.trim(),
+        slug: eventForm.slug.trim() || undefined,
+        venue: eventForm.venue.trim(),
+        description: eventForm.description.trim() || undefined,
+        starts_at: new Date(eventForm.starts_at).toISOString(),
+        ends_at: new Date(eventForm.ends_at).toISOString(),
+        status: eventForm.status,
+        event_type: eventForm.event_type,
+        settings: { ...eventForm.settings },
+      })
+      events.value = [created, ...events.value]
+      showEventModal.value = false
+      feedbackMessage.value = `Event "${created.title}" created.`
+      await selectEventTiers(created)
+    }
   } catch (err) {
-    errorMessage.value = extractApiErrorMessage(err, 'Failed to create event.')
+    errorMessage.value = extractApiErrorMessage(
+      err,
+      editingEvent.value ? 'Failed to update event.' : 'Failed to create event.',
+    )
   } finally {
     savingEvent.value = false
   }
@@ -200,7 +291,7 @@ onMounted(loadEvents)
         v-if="auth.hasRole('super_admin')"
         type="button"
         class="inline-flex items-center gap-1.5 rounded-md bg-slate-900 px-3.5 py-2 text-sm font-medium text-white hover:bg-slate-800"
-        @click="showCreateEventModal = true"
+        @click="openCreateEventModal"
       >
         <Plus class="h-4 w-4" />
         <span>New Event</span>
@@ -258,13 +349,16 @@ onMounted(loadEvents)
               ]"
             >
               <td class="px-4 py-3">
-                <button
-                  type="button"
-                  class="text-left font-medium text-slate-900 hover:underline"
-                  @click="selectEventTiers(event)"
-                >
-                  {{ event.title }}
-                </button>
+                <div class="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    class="text-left font-medium text-slate-900 hover:underline"
+                    @click="selectEventTiers(event)"
+                  >
+                    {{ event.title }}
+                  </button>
+                  <EventTypeBadge :type="event.event_type" />
+                </div>
                 <p class="text-xs text-slate-500">{{ event.venue }} · /{{ event.slug }}</p>
               </td>
               <td class="whitespace-nowrap px-4 py-3 text-xs text-slate-600">
@@ -282,6 +376,14 @@ onMounted(loadEvents)
                     @click="handleUpdateStatus(event, 'published')"
                   >
                     Publish
+                  </button>
+                  <button
+                    type="button"
+                    class="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                    @click="openEditEventModal(event)"
+                  >
+                    <Pencil class="h-3.5 w-3.5" />
+                    <span>Edit</span>
                   </button>
                   <button
                     type="button"
@@ -349,13 +451,14 @@ onMounted(loadEvents)
       </div>
     </div>
 
-    <!-- Create Event Modal -->
+    <!-- Create / Edit Event Modal -->
     <BaseModal
-      :open="showCreateEventModal"
-      title="Create Event"
-      @close="showCreateEventModal = false"
+      :open="showEventModal"
+      :title="editingEvent ? `Edit Event — ${editingEvent.title}` : 'Create Event'"
+      max-width-class="max-w-xl"
+      @close="showEventModal = false"
     >
-      <form class="space-y-4" @submit.prevent="handleCreateEvent">
+      <form class="space-y-4" @submit.prevent="handleSaveEvent">
         <div>
           <label for="evt-title" class="block text-sm font-medium text-slate-700">Title</label>
           <input
@@ -369,6 +472,62 @@ onMounted(loadEvents)
 
         <div class="grid gap-3 sm:grid-cols-2">
           <div>
+            <label for="evt-type" class="block text-sm font-medium text-slate-700">Event Type</label>
+            <select
+              id="evt-type"
+              v-model="eventForm.event_type"
+              class="mt-1 block w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
+              @change="handleEventTypeChange"
+            >
+              <option v-for="opt in EVENT_TYPE_OPTIONS" :key="opt.value" :value="opt.value">
+                {{ opt.label }}
+              </option>
+            </select>
+          </div>
+          <div>
+            <label for="evt-status" class="block text-sm font-medium text-slate-700">Status</label>
+            <select
+              id="evt-status"
+              v-model="eventForm.status"
+              class="mt-1 block w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
+            >
+              <option value="published">Published</option>
+              <option value="draft">Draft</option>
+              <option v-if="editingEvent" value="archived">Archived</option>
+            </select>
+          </div>
+        </div>
+
+        <fieldset class="rounded-md border border-slate-200 bg-slate-50/70 p-3.5">
+          <legend class="px-1 text-xs font-semibold uppercase tracking-wide text-slate-600">
+            Capability Flags
+          </legend>
+          <p class="mb-2.5 text-xs text-slate-500">
+            Pre-filled from the selected event type; toggle any flag to override for this event.
+          </p>
+          <div class="grid gap-2.5 sm:grid-cols-2">
+            <label
+              v-for="flag in EVENT_CAPABILITY_FLAGS"
+              :key="flag.key"
+              :for="`evt-flag-${flag.key}`"
+              class="flex items-start gap-2.5 rounded-md border border-slate-200 bg-white p-2.5 text-xs cursor-pointer hover:border-slate-300"
+            >
+              <input
+                :id="`evt-flag-${flag.key}`"
+                v-model="eventForm.settings[flag.key]"
+                type="checkbox"
+                class="mt-0.5 h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+              />
+              <span>
+                <span class="block font-medium text-slate-900">{{ flag.label }}</span>
+                <span class="block text-[11px] text-slate-500">{{ flag.hint }}</span>
+              </span>
+            </label>
+          </div>
+        </fieldset>
+
+        <div class="grid gap-3 sm:grid-cols-2">
+          <div v-if="!editingEvent">
             <label for="evt-slug" class="block text-sm font-medium text-slate-700">
               Slug (optional)
             </label>
@@ -380,28 +539,16 @@ onMounted(loadEvents)
               class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
             />
           </div>
-          <div>
-            <label for="evt-status" class="block text-sm font-medium text-slate-700">Status</label>
-            <select
-              id="evt-status"
-              v-model="eventForm.status"
-              class="mt-1 block w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
-            >
-              <option value="published">Published</option>
-              <option value="draft">Draft</option>
-            </select>
+          <div :class="editingEvent ? 'sm:col-span-2' : ''">
+            <label for="evt-venue" class="block text-sm font-medium text-slate-700">Venue</label>
+            <input
+              id="evt-venue"
+              v-model="eventForm.venue"
+              type="text"
+              required
+              class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
+            />
           </div>
-        </div>
-
-        <div>
-          <label for="evt-venue" class="block text-sm font-medium text-slate-700">Venue</label>
-          <input
-            id="evt-venue"
-            v-model="eventForm.venue"
-            type="text"
-            required
-            class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
-          />
         </div>
 
         <div class="grid gap-3 sm:grid-cols-2">
@@ -427,7 +574,7 @@ onMounted(loadEvents)
           </div>
         </div>
 
-        <div>
+        <div v-if="!editingEvent">
           <label for="evt-organizer" class="block text-sm font-medium text-slate-700">
             Organizer User UUID
           </label>
@@ -454,7 +601,7 @@ onMounted(loadEvents)
           <button
             type="button"
             class="rounded-md border border-slate-200 px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
-            @click="showCreateEventModal = false"
+            @click="showEventModal = false"
           >
             Cancel
           </button>
@@ -463,7 +610,15 @@ onMounted(loadEvents)
             :disabled="savingEvent"
             class="rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-60"
           >
-            {{ savingEvent ? 'Creating...' : 'Create Event' }}
+            {{
+              savingEvent
+                ? editingEvent
+                  ? 'Saving...'
+                  : 'Creating...'
+                : editingEvent
+                  ? 'Save Changes'
+                  : 'Create Event'
+            }}
           </button>
         </div>
       </form>

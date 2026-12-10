@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Database\Factories;
 
 use App\Enums\EventStatus;
+use App\Enums\EventType;
 use App\Models\Event;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Factories\Factory;
@@ -32,6 +33,8 @@ class EventFactory extends Factory
             'starts_at' => $startsAt,
             'ends_at' => $startsAt->addDays(3),
             'status' => EventStatus::Draft,
+            'event_type' => EventType::Exhibition,
+            'settings' => EventType::Exhibition->defaultSettings(),
         ];
     }
 
@@ -46,6 +49,17 @@ class EventFactory extends Factory
     {
         return $this->state(fn (array $attributes): array => [
             'status' => EventStatus::Archived,
+        ]);
+    }
+
+    /**
+     * @param  array<string, mixed>|null  $settingsOverrides
+     */
+    public function ofType(EventType $eventType, ?array $settingsOverrides = null): static
+    {
+        return $this->state(fn (array $attributes): array => [
+            'event_type' => $eventType,
+            'settings' => $eventType->resolveSettings($settingsOverrides),
         ]);
     }
 }

@@ -3,7 +3,9 @@ import type {
   ApiEnvelope,
   EventApiKeyCreated,
   EventItem,
+  EventSettings,
   EventStatus,
+  EventType,
   Exhibitor,
   ExhibitorStatus,
   PaginatedResponse,
@@ -23,6 +25,8 @@ export interface CreateEventPayload {
   starts_at: string
   ends_at: string
   status?: EventStatus
+  event_type?: EventType
+  settings?: Partial<EventSettings>
 }
 
 export interface UpdateEventPayload {
@@ -32,6 +36,8 @@ export interface UpdateEventPayload {
   starts_at?: string
   ends_at?: string
   status?: EventStatus
+  event_type?: EventType
+  settings?: Partial<EventSettings>
 }
 
 export interface CreateExhibitorPayload {

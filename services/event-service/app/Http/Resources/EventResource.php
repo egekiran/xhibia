@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Http\Resources;
 
+use App\Enums\EventType;
 use App\Models\Event;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
@@ -28,6 +29,8 @@ class EventResource extends JsonResource
             'starts_at' => $this->starts_at->toISOString(),
             'ends_at' => $this->ends_at->toISOString(),
             'status' => $this->status->value,
+            'event_type' => ($this->event_type ?? EventType::Exhibition)->value,
+            'settings' => $this->resolvedSettings(),
             'created_at' => $this->created_at?->toISOString(),
             'updated_at' => $this->updated_at?->toISOString(),
         ];

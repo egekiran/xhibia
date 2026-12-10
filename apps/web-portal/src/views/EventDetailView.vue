@@ -12,6 +12,7 @@ import {
 } from 'lucide-vue-next'
 import { extractApiErrorMessage } from '@/api/client'
 import { eventsApi, ticketingApi } from '@/api/services'
+import EventTypeBadge from '@/components/EventTypeBadge.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
 import type { EventItem, Exhibitor, Product, TicketType } from '@/types/api'
 import { formatAttributeValue, formatDateRange, formatMoney } from '@/utils/format'
@@ -36,6 +37,12 @@ const tabs: ReadonlyArray<{ key: TabKey; label: string }> = [
   { key: 'exhibitors', label: 'Exhibitors' },
   { key: 'products', label: 'Products' },
 ]
+
+const hasExhibitors = computed(() => event.value?.settings?.has_exhibitors ?? true)
+
+const visibleTabs = computed(() =>
+  hasExhibitors.value ? tabs : tabs.filter((tab) => tab.key === 'tickets'),
+)
 
 const categories = computed(() => {
   const unique = new Set<string>()
@@ -64,12 +71,14 @@ const exhibitorMap = computed(() => {
 
 function handleTabKeydown(e: KeyboardEvent, index: number): void {
   if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return
+  const currentTabs = visibleTabs.value
+  if (currentTabs.length <= 1) return
   e.preventDefault()
   const nextIndex =
     e.key === 'ArrowRight'
-      ? (index + 1) % tabs.length
-      : (index - 1 + tabs.length) % tabs.length
-  const nextTab = tabs[nextIndex]
+      ? (index + 1) % currentTabs.length
+      : (index - 1 + currentTabs.length) % currentTabs.length
+  const nextTab = currentTabs[nextIndex]
   if (nextTab) {
     activeTab.value = nextTab.key
     document.getElementById(`event-tab-${nextTab.key}`)?.focus()
@@ -85,6 +94,14 @@ async function loadEventDetail(): Promise<void> {
   try {
     const loadedEvent = await eventsApi.getBySlug(slug.value)
     event.value = loadedEvent
+
+    if (!loadedEvent.settings.has_exhibitors) {
+      activeTab.value = 'tickets'
+      ticketTypes.value = await ticketingApi.listTicketTypes(loadedEvent.id)
+      exhibitors.value = []
+      products.value = []
+      return
+    }
 
     const [loadedTypes, loadedExhibitors, loadedProducts] = await Promise.all([
       ticketingApi.listTicketTypes(loadedEvent.id),
@@ -132,7 +149,10 @@ watch(slug, loadEventDetail)
     <template v-else-if="event">
       <section class="mt-4 rounded-lg border border-slate-200 bg-white p-6">
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <StatusBadge :status="event.status" />
+          <div class="flex flex-wrap items-center gap-1.5">
+            <StatusBadge :status="event.status" />
+            <EventTypeBadge :type="event.event_type" />
+          </div>
           <span class="font-mono text-xs text-slate-400">ID: {{ event.id }}</span>
         </div>
 
@@ -164,7 +184,7 @@ watch(slug, loadEventDetail)
           class="flex flex-nowrap gap-1 overflow-x-auto border-b border-slate-200"
         >
           <button
-            v-for="(tab, idx) in tabs"
+            v-for="(tab, idx) in visibleTabs"
             :id="`event-tab-${tab.key}`"
             :key="tab.key"
             type="button"
@@ -249,6 +269,7 @@ watch(slug, loadEventDetail)
 
         <!-- Exhibitors Panel -->
         <div
+          v-if="hasExhibitors"
           role="tabpanel"
           aria-labelledby="event-tab-exhibitors"
           :hidden="activeTab !== 'exhibitors'"
@@ -302,6 +323,7 @@ watch(slug, loadEventDetail)
 
         <!-- MongoDB Products Catalog Panel -->
         <div
+          v-if="hasExhibitors"
           role="tabpanel"
           aria-labelledby="event-tab-products"
           :hidden="activeTab !== 'products'"

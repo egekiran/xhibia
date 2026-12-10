@@ -23,6 +23,15 @@ export interface AuthTokenBundle {
   user: User
 }
 
+export type EventType = 'exhibition' | 'conference' | 'concert' | 'gallery'
+
+export interface EventSettings {
+  has_exhibitors: boolean
+  requires_badge_printing: boolean
+  allow_walk_in_sales: boolean
+  collect_company_info: boolean
+}
+
 export interface EventItem {
   id: string
   organizer_id: string
@@ -33,6 +42,8 @@ export interface EventItem {
   starts_at: string
   ends_at: string
   status: 'draft' | 'published' | 'archived'
+  event_type: EventType
+  settings: EventSettings
 }
 
 export interface CheckinBadge {
@@ -56,7 +67,7 @@ export type ScanResult =
       kind: 'success'
       qrToken: string
       badge: CheckinBadge
-      pdf: GeneratedBadgePdf
+      pdf: GeneratedBadgePdf | null
       scannedAt: string
     }
   | {

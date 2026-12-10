@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Actions\Events;
 
 use App\Enums\EventStatus;
+use App\Enums\EventType;
 use App\Enums\UserRole;
 use App\Models\Event;
 use App\Services\EventAuthorizationService;
@@ -58,6 +59,21 @@ final readonly class UpdateEventAction
 
             if (array_key_exists('status', $data)) {
                 $attributes['status'] = EventStatus::from((string) $data['status']);
+            }
+
+            if (array_key_exists('event_type', $data)) {
+                $eventType = EventType::from((string) $data['event_type']);
+                $overrides = isset($data['settings']) && is_array($data['settings'])
+                    ? $data['settings']
+                    : null;
+
+                $attributes['event_type'] = $eventType;
+                $attributes['settings'] = $eventType->resolveSettings($overrides);
+            } elseif (array_key_exists('settings', $data) && is_array($data['settings'])) {
+                $eventType = $event->event_type ?? EventType::Exhibition;
+                $attributes['settings'] = $eventType->resolveSettings(
+                    array_merge($event->resolvedSettings(), $data['settings'])
+                );
             }
 
             if ($actorRole === UserRole::SuperAdmin && array_key_exists('organizer_id', $data)) {
