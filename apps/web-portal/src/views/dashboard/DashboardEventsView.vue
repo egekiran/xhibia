@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
-import { Check, Copy, KeyRound, Pencil, Plus, Ticket, X } from 'lucide-vue-next'
+import { computed, onMounted, reactive, ref } from 'vue'
+import { ArrowLeft, ArrowRight, Check, Copy, KeyRound, Pencil, Plus, Ticket, X } from 'lucide-vue-next'
 import { extractApiErrorMessage } from '@/api/client'
 import { eventsApi, ticketingApi } from '@/api/services'
 import BaseModal from '@/components/BaseModal.vue'
 import EventTypeBadge from '@/components/EventTypeBadge.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
+import TicketSegmentDraftList from '@/components/TicketSegmentDraftList.vue'
 import { useAuthStore } from '@/stores/auth'
 import type {
   EventApiKeyCreated,
@@ -21,6 +22,14 @@ import {
   getPresetSettings,
 } from '@/utils/eventTypes'
 import { formatDateRange, formatDateTime, formatMoney } from '@/utils/format'
+import {
+  BADGE_LABEL_PRESETS,
+  MAX_PERKS_PER_SEGMENT,
+  normalizeNumericInput,
+  toCreateTicketTypePayload,
+  validateSegmentDrafts,
+  type TicketSegmentDraft,
+} from '@/utils/ticketSegments'
 
 const auth = useAuthStore()
 
@@ -34,9 +43,23 @@ const selectedEventTicketTypes = ref<TicketType[]>([])
 const loadingTiers = ref(false)
 
 // Create / Edit Event Modal
+type CreateEventStep = 'details' | 'segments'
 const showEventModal = ref(false)
 const editingEvent = ref<EventItem | null>(null)
 const savingEvent = ref(false)
+const createStep = ref<CreateEventStep>('details')
+const eventModalError = ref<string | null>(null)
+const segmentDrafts = ref<TicketSegmentDraft[]>([])
+const createdEventInModal = ref<EventItem | null>(null)
+const capacitySyncedInModal = ref(false)
+
+const pendingSegmentCount = computed(
+  () => segmentDrafts.value.filter((draft) => draft.status !== 'created').length,
+)
+const failedSegmentCount = computed(
+  () => segmentDrafts.value.filter((draft) => draft.status === 'failed').length,
+)
+
 const eventForm = reactive<{
   organizer_id: string
   title: string
@@ -48,7 +71,7 @@ const eventForm = reactive<{
   status: EventStatus
   event_type: EventType
   settings: EventSettings
-  max_capacity: string
+  max_capacity: string | number
 }>({
   organizer_id: auth.user?.id ?? '',
   title: '',
@@ -78,6 +101,11 @@ function handleEventTypeChange(): void {
 
 function openCreateEventModal(): void {
   editingEvent.value = null
+  createStep.value = 'details'
+  eventModalError.value = null
+  createdEventInModal.value = null
+  capacitySyncedInModal.value = false
+  segmentDrafts.value = []
   eventForm.organizer_id = auth.user?.id ?? ''
   eventForm.title = ''
   eventForm.slug = ''
@@ -94,6 +122,11 @@ function openCreateEventModal(): void {
 
 function openEditEventModal(event: EventItem): void {
   editingEvent.value = event
+  createStep.value = 'details'
+  eventModalError.value = null
+  createdEventInModal.value = null
+  capacitySyncedInModal.value = false
+  segmentDrafts.value = []
   eventForm.organizer_id = event.organizer_id
   eventForm.title = event.title
   eventForm.slug = event.slug
@@ -108,22 +141,62 @@ function openEditEventModal(event: EventItem): void {
   showEventModal.value = true
 }
 
-function parseOptionalPositiveInt(raw: string): number | null {
-  const trimmed = raw.trim()
+function closeEventModal(): void {
+  showEventModal.value = false
+  editingEvent.value = null
+  createdEventInModal.value = null
+  capacitySyncedInModal.value = false
+  eventModalError.value = null
+}
+
+function validateEventDetails(): string | null {
+  if (!eventForm.title.trim()) return 'Event title is required.'
+  if (!eventForm.venue.trim()) return 'Venue is required.'
+  if (!eventForm.starts_at || !eventForm.ends_at) return 'Start and end dates are required.'
+  const startMs = new Date(eventForm.starts_at).getTime()
+  const endMs = new Date(eventForm.ends_at).getTime()
+  if (Number.isNaN(startMs) || Number.isNaN(endMs) || endMs <= startMs) {
+    return 'End date must be after start date.'
+  }
+  if (!editingEvent.value && !eventForm.organizer_id.trim()) {
+    return 'Organizer User UUID is required.'
+  }
+  if (
+    normalizeNumericInput(eventForm.max_capacity) &&
+    parseOptionalPositiveInt(eventForm.max_capacity) === null
+  ) {
+    return 'Total venue capacity must be a positive whole number.'
+  }
+  return null
+}
+
+function goToSegmentsStep(): void {
+  eventModalError.value = null
+  if (!createdEventInModal.value) {
+    const detailsError = validateEventDetails()
+    if (detailsError) {
+      eventModalError.value = detailsError
+      return
+    }
+  }
+  createStep.value = 'segments'
+}
+
+function parseOptionalPositiveInt(raw: string | number | null | undefined): number | null {
+  const trimmed = normalizeNumericInput(raw)
   if (!trimmed) return null
   const parsed = Number.parseInt(trimmed, 10)
-  return Number.isFinite(parsed) && parsed >= 1 ? parsed : null
+  return Number.isFinite(parsed) && parsed >= 1 && String(parsed) === trimmed ? parsed : null
 }
 
 // Create Ticket Type Modal
-const BADGE_LABEL_PRESETS = ['Visitor', 'VIP', 'Exhibitor', 'Staff', 'Press', 'Student'] as const
-const MAX_PERKS = 10
+const MAX_PERKS = MAX_PERKS_PER_SEGMENT
 const ticketTypeModalEvent = ref<EventItem | null>(null)
 const savingTicketType = ref(false)
 const perkDraft = ref('')
 const ticketTypeForm = reactive<{
   name: string
-  price_major: string
+  price_major: string | number
   currency: string
   quota: number
   badge_label: string
@@ -131,7 +204,7 @@ const ticketTypeForm = reactive<{
   perks: string[]
   sales_starts_at: string
   sales_ends_at: string
-  max_per_user: string
+  max_per_user: string | number
 }>({
   name: '',
   price_major: '0',
@@ -181,15 +254,31 @@ async function selectEventTiers(event: EventItem): Promise<void> {
 }
 
 async function handleSaveEvent(): Promise<void> {
-  savingEvent.value = true
+  eventModalError.value = null
   errorMessage.value = null
   feedbackMessage.value = null
-  try {
-    const maxCapacity = parseOptionalPositiveInt(eventForm.max_capacity)
-    if (eventForm.max_capacity.trim() && maxCapacity === null) {
-      errorMessage.value = 'Total venue capacity must be a positive whole number.'
+
+  if (!createdEventInModal.value) {
+    const detailsError = validateEventDetails()
+    if (detailsError) {
+      createStep.value = 'details'
+      eventModalError.value = detailsError
       return
     }
+  }
+
+  if (!editingEvent.value) {
+    const segmentError = validateSegmentDrafts(segmentDrafts.value)
+    if (segmentError) {
+      createStep.value = 'segments'
+      eventModalError.value = segmentError
+      return
+    }
+  }
+
+  savingEvent.value = true
+  try {
+    const maxCapacity = parseOptionalPositiveInt(eventForm.max_capacity)
 
     if (editingEvent.value) {
       const updated = await eventsApi.updateEvent(editingEvent.value.id, {
@@ -208,11 +297,15 @@ async function handleSaveEvent(): Promise<void> {
       if (selectedEventForTiers.value?.id === updated.id) {
         selectedEventForTiers.value = updated
       }
-      showEventModal.value = false
-      editingEvent.value = null
+      closeEventModal()
       feedbackMessage.value = `Event "${updated.title}" updated.`
-    } else {
-      const created = await eventsApi.createEvent({
+      return
+    }
+
+    // Step 1: Create event once; never duplicate on partial-segment retry.
+    let targetEvent = createdEventInModal.value
+    if (!targetEvent) {
+      targetEvent = await eventsApi.createEvent({
         organizer_id: eventForm.organizer_id.trim(),
         title: eventForm.title.trim(),
         slug: eventForm.slug.trim() || undefined,
@@ -225,16 +318,48 @@ async function handleSaveEvent(): Promise<void> {
         settings: { ...eventForm.settings },
         max_capacity: maxCapacity,
       })
-      if (maxCapacity !== null) {
-        await ticketingApi.setEventCapacity(created.id, maxCapacity)
-      }
-      events.value = [created, ...events.value]
-      showEventModal.value = false
-      feedbackMessage.value = `Event "${created.title}" created.`
-      await selectEventTiers(created)
+      createdEventInModal.value = targetEvent
+      events.value = [targetEvent, ...events.value]
     }
+
+    // Step 2: Sync optional overall venue capacity to ticketing-service once.
+    if (maxCapacity !== null && !capacitySyncedInModal.value) {
+      await ticketingApi.setEventCapacity(targetEvent.id, maxCapacity)
+      capacitySyncedInModal.value = true
+    }
+
+    // Step 3: Create each remaining ticket segment cleanly.
+    let failedCount = 0
+    for (const draft of segmentDrafts.value) {
+      if (draft.status === 'created') continue
+      try {
+        await ticketingApi.createTicketType(toCreateTicketTypePayload(targetEvent.id, draft))
+        draft.status = 'created'
+        draft.error = null
+      } catch (segErr) {
+        failedCount++
+        draft.status = 'failed'
+        draft.error = extractApiErrorMessage(segErr, 'Failed to create this ticket segment.')
+      }
+    }
+
+    await selectEventTiers(targetEvent)
+
+    if (failedCount > 0) {
+      createStep.value = 'segments'
+      eventModalError.value = `Event "${targetEvent.title}" was created, but ${failedCount} ticket segment(s) failed. Fix the highlighted segment(s) and retry, or close to finish later.`
+      return
+    }
+
+    const totalCreatedTiers = segmentDrafts.value.filter((d) => d.status === 'created').length
+    const title = targetEvent.title
+    closeEventModal()
+    feedbackMessage.value =
+      totalCreatedTiers > 0
+        ? `Event "${title}" created with ${totalCreatedTiers} ticket segment${totalCreatedTiers === 1 ? '' : 's'}.`
+        : `Event "${title}" created.`
   } catch (err) {
-    errorMessage.value = extractApiErrorMessage(
+    eventModalError.value = extractApiErrorMessage(
       err,
       editingEvent.value ? 'Failed to update event.' : 'Failed to create event.',
     )
@@ -293,7 +418,7 @@ async function handleCreateTicketType(): Promise<void> {
   feedbackMessage.value = null
   try {
     const maxPerUser = parseOptionalPositiveInt(ticketTypeForm.max_per_user)
-    if (ticketTypeForm.max_per_user.trim() && maxPerUser === null) {
+    if (normalizeNumericInput(ticketTypeForm.max_per_user) && maxPerUser === null) {
       errorMessage.value = 'Max per user must be a positive whole number.'
       return
     }
@@ -304,7 +429,9 @@ async function handleCreateTicketType(): Promise<void> {
       ? new Date(ticketTypeForm.sales_ends_at).toISOString()
       : null
 
-    const priceMinor = Math.round(Number.parseFloat(ticketTypeForm.price_major || '0') * 100)
+    const priceMinor = Math.round(
+      Number.parseFloat(normalizeNumericInput(ticketTypeForm.price_major) || '0') * 100,
+    )
     const created = await ticketingApi.createTicketType({
       event_id: ticketTypeModalEvent.value.id,
       name: ticketTypeForm.name.trim(),
@@ -579,190 +706,286 @@ onMounted(loadEvents)
     <BaseModal
       :open="showEventModal"
       :title="editingEvent ? `Edit Event — ${editingEvent.title}` : 'Create Event'"
-      max-width-class="max-w-xl"
-      @close="showEventModal = false"
+      :max-width-class="editingEvent ? 'max-w-xl' : 'max-w-2xl'"
+      @close="closeEventModal"
     >
-      <form class="space-y-4" @submit.prevent="handleSaveEvent">
-        <div>
-          <label for="evt-title" class="block text-sm font-medium text-slate-700">Title</label>
-          <input
-            id="evt-title"
-            v-model="eventForm.title"
-            type="text"
-            required
-            class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
-          />
-        </div>
-
-        <div class="grid gap-3 sm:grid-cols-2">
-          <div>
-            <label for="evt-type" class="block text-sm font-medium text-slate-700">Event Type</label>
-            <select
-              id="evt-type"
-              v-model="eventForm.event_type"
-              class="mt-1 block w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
-              @change="handleEventTypeChange"
-            >
-              <option v-for="opt in EVENT_TYPE_OPTIONS" :key="opt.value" :value="opt.value">
-                {{ opt.label }}
-              </option>
-            </select>
-          </div>
-          <div>
-            <label for="evt-status" class="block text-sm font-medium text-slate-700">Status</label>
-            <select
-              id="evt-status"
-              v-model="eventForm.status"
-              class="mt-1 block w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
-            >
-              <option value="published">Published</option>
-              <option value="draft">Draft</option>
-              <option v-if="editingEvent" value="archived">Archived</option>
-            </select>
-          </div>
-        </div>
-
-        <fieldset class="rounded-md border border-slate-200 bg-slate-50/70 p-3.5">
-          <legend class="px-1 text-xs font-semibold uppercase tracking-wide text-slate-600">
-            Capability Flags
-          </legend>
-          <p class="mb-2.5 text-xs text-slate-500">
-            Pre-filled from the selected event type; toggle any flag to override for this event.
-          </p>
-          <div class="grid gap-2.5 sm:grid-cols-2">
-            <label
-              v-for="flag in EVENT_CAPABILITY_FLAGS"
-              :key="flag.key"
-              :for="`evt-flag-${flag.key}`"
-              class="flex items-start gap-2.5 rounded-md border border-slate-200 bg-white p-2.5 text-xs cursor-pointer hover:border-slate-300"
-            >
-              <input
-                :id="`evt-flag-${flag.key}`"
-                v-model="eventForm.settings[flag.key]"
-                type="checkbox"
-                class="mt-0.5 h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
-              />
-              <span>
-                <span class="block font-medium text-slate-900">{{ flag.label }}</span>
-                <span class="block text-[11px] text-slate-500">{{ flag.hint }}</span>
-              </span>
-            </label>
-          </div>
-        </fieldset>
-
-        <div class="grid gap-3 sm:grid-cols-2">
-          <div v-if="!editingEvent">
-            <label for="evt-slug" class="block text-sm font-medium text-slate-700">
-              Slug (optional)
-            </label>
-            <input
-              id="evt-slug"
-              v-model="eventForm.slug"
-              type="text"
-              placeholder="auto-generated-if-blank"
-              class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
-            />
-          </div>
-          <div :class="editingEvent ? 'sm:col-span-2' : ''">
-            <label for="evt-venue" class="block text-sm font-medium text-slate-700">Venue</label>
-            <input
-              id="evt-venue"
-              v-model="eventForm.venue"
-              type="text"
-              required
-              class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
-            />
-          </div>
-        </div>
-
-        <div class="grid gap-3 sm:grid-cols-2">
-          <div>
-            <label for="evt-start" class="block text-sm font-medium text-slate-700">Starts at</label>
-            <input
-              id="evt-start"
-              v-model="eventForm.starts_at"
-              type="datetime-local"
-              required
-              class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
-            />
-          </div>
-          <div>
-            <label for="evt-end" class="block text-sm font-medium text-slate-700">Ends at</label>
-            <input
-              id="evt-end"
-              v-model="eventForm.ends_at"
-              type="datetime-local"
-              required
-              class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
-            />
-          </div>
-        </div>
-
-        <div class="grid gap-3 sm:grid-cols-2">
-          <div>
-            <label for="evt-max-cap" class="block text-sm font-medium text-slate-700">
-              Total Venue Capacity (optional)
-            </label>
-            <input
-              id="evt-max-cap"
-              v-model="eventForm.max_capacity"
-              type="number"
-              min="1"
-              step="1"
-              placeholder="Unlimited (leave blank)"
-              class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
-            />
-            <p class="mt-1 text-[11px] text-slate-500">
-              Caps total tickets sold across all tiers combined.
-            </p>
-          </div>
-          <div v-if="!editingEvent">
-            <label for="evt-organizer" class="block text-sm font-medium text-slate-700">
-              Organizer User UUID
-            </label>
-            <input
-              id="evt-organizer"
-              v-model="eventForm.organizer_id"
-              type="text"
-              required
-              class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 font-mono text-xs focus:border-slate-900 focus:outline-none"
-            />
-          </div>
-        </div>
-
-        <div>
-          <label for="evt-desc" class="block text-sm font-medium text-slate-700">Description</label>
-          <textarea
-            id="evt-desc"
-            v-model="eventForm.description"
-            rows="2"
-            class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
-          />
-        </div>
-
-        <div class="flex justify-end gap-2 pt-2">
+      <form class="space-y-4" novalidate @submit.prevent="handleSaveEvent">
+        <!-- 2-Step Tabs (Create Mode Only) -->
+        <div
+          v-if="!editingEvent"
+          role="tablist"
+          aria-label="Create event steps"
+          class="flex gap-1 border-b border-slate-200"
+        >
           <button
             type="button"
-            class="rounded-md border border-slate-200 px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
-            @click="showEventModal = false"
+            role="tab"
+            :aria-selected="createStep === 'details'"
+            :disabled="createdEventInModal !== null"
+            class="px-3.5 py-2 text-sm font-medium text-slate-600 hover:text-slate-900 disabled:cursor-not-allowed disabled:opacity-50 aria-selected:text-slate-900"
+            @click="createStep = 'details'"
           >
-            Cancel
+            1. Event Details
           </button>
           <button
-            type="submit"
-            :disabled="savingEvent"
-            class="rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-60"
+            type="button"
+            role="tab"
+            :aria-selected="createStep === 'segments'"
+            class="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium text-slate-600 hover:text-slate-900 aria-selected:text-slate-900"
+            @click="goToSegmentsStep"
           >
-            {{
-              savingEvent
-                ? editingEvent
-                  ? 'Saving...'
-                  : 'Creating...'
-                : editingEvent
-                  ? 'Save Changes'
-                  : 'Create Event'
-            }}
+            <span>2. Ticket Segments (Optional)</span>
+            <span
+              v-if="segmentDrafts.length > 0"
+              class="rounded bg-slate-100 px-1.5 py-0.5 text-xs font-semibold text-slate-700"
+            >
+              {{ segmentDrafts.length }}
+            </span>
           </button>
+        </div>
+
+        <div
+          v-if="createdEventInModal"
+          role="status"
+          class="rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800"
+        >
+          Event <strong>{{ createdEventInModal.title }}</strong> is saved (ID:
+          <code class="font-mono">{{ createdEventInModal.id }}</code>). Retrying will only submit remaining ticket segments.
+        </div>
+
+        <div
+          v-if="eventModalError"
+          role="alert"
+          class="rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700"
+        >
+          {{ eventModalError }}
+        </div>
+
+        <!-- Step 1: Event Details (or full Edit Event view) -->
+        <div v-if="editingEvent || createStep === 'details'" class="space-y-4">
+          <div>
+            <label for="evt-title" class="block text-sm font-medium text-slate-700">Title</label>
+            <input
+              id="evt-title"
+              v-model="eventForm.title"
+              type="text"
+              required
+              class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
+            />
+          </div>
+
+          <div class="grid gap-3 sm:grid-cols-2">
+            <div>
+              <label for="evt-type" class="block text-sm font-medium text-slate-700">Event Type</label>
+              <select
+                id="evt-type"
+                v-model="eventForm.event_type"
+                class="mt-1 block w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
+                @change="handleEventTypeChange"
+              >
+                <option v-for="opt in EVENT_TYPE_OPTIONS" :key="opt.value" :value="opt.value">
+                  {{ opt.label }}
+                </option>
+              </select>
+            </div>
+            <div>
+              <label for="evt-status" class="block text-sm font-medium text-slate-700">Status</label>
+              <select
+                id="evt-status"
+                v-model="eventForm.status"
+                class="mt-1 block w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
+              >
+                <option value="published">Published</option>
+                <option value="draft">Draft</option>
+                <option v-if="editingEvent" value="archived">Archived</option>
+              </select>
+            </div>
+          </div>
+
+          <fieldset class="rounded-md border border-slate-200 bg-slate-50/70 p-3.5">
+            <legend class="px-1 text-xs font-semibold uppercase tracking-wide text-slate-600">
+              Capability Flags
+            </legend>
+            <p class="mb-2.5 text-xs text-slate-500">
+              Pre-filled from the selected event type; toggle any flag to override for this event.
+            </p>
+            <div class="grid gap-2.5 sm:grid-cols-2">
+              <label
+                v-for="flag in EVENT_CAPABILITY_FLAGS"
+                :key="flag.key"
+                :for="`evt-flag-${flag.key}`"
+                class="flex items-start gap-2.5 rounded-md border border-slate-200 bg-white p-2.5 text-xs cursor-pointer hover:border-slate-300"
+              >
+                <input
+                  :id="`evt-flag-${flag.key}`"
+                  v-model="eventForm.settings[flag.key]"
+                  type="checkbox"
+                  class="mt-0.5 h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+                />
+                <span>
+                  <span class="block font-medium text-slate-900">{{ flag.label }}</span>
+                  <span class="block text-[11px] text-slate-500">{{ flag.hint }}</span>
+                </span>
+              </label>
+            </div>
+          </fieldset>
+
+          <div class="grid gap-3 sm:grid-cols-2">
+            <div v-if="!editingEvent">
+              <label for="evt-slug" class="block text-sm font-medium text-slate-700">
+                Slug (optional)
+              </label>
+              <input
+                id="evt-slug"
+                v-model="eventForm.slug"
+                type="text"
+                placeholder="auto-generated-if-blank"
+                class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
+              />
+            </div>
+            <div :class="editingEvent ? 'sm:col-span-2' : ''">
+              <label for="evt-venue" class="block text-sm font-medium text-slate-700">Venue</label>
+              <input
+                id="evt-venue"
+                v-model="eventForm.venue"
+                type="text"
+                required
+                class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
+              />
+            </div>
+          </div>
+
+          <div class="grid gap-3 sm:grid-cols-2">
+            <div>
+              <label for="evt-start" class="block text-sm font-medium text-slate-700">Starts at</label>
+              <input
+                id="evt-start"
+                v-model="eventForm.starts_at"
+                type="datetime-local"
+                required
+                class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
+              />
+            </div>
+            <div>
+              <label for="evt-end" class="block text-sm font-medium text-slate-700">Ends at</label>
+              <input
+                id="evt-end"
+                v-model="eventForm.ends_at"
+                type="datetime-local"
+                required
+                class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
+              />
+            </div>
+          </div>
+
+          <div class="grid gap-3 sm:grid-cols-2">
+            <div>
+              <label for="evt-max-cap" class="block text-sm font-medium text-slate-700">
+                Total Venue Capacity (optional)
+              </label>
+              <input
+                id="evt-max-cap"
+                v-model="eventForm.max_capacity"
+                type="number"
+                min="1"
+                step="1"
+                placeholder="Unlimited (leave blank)"
+                class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
+              />
+              <p class="mt-1 text-[11px] text-slate-500">
+                Caps total tickets sold across all tiers combined.
+              </p>
+            </div>
+            <div v-if="!editingEvent">
+              <label for="evt-organizer" class="block text-sm font-medium text-slate-700">
+                Organizer User UUID
+              </label>
+              <input
+                id="evt-organizer"
+                v-model="eventForm.organizer_id"
+                type="text"
+                required
+                class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 font-mono text-xs focus:border-slate-900 focus:outline-none"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label for="evt-desc" class="block text-sm font-medium text-slate-700">Description</label>
+            <textarea
+              id="evt-desc"
+              v-model="eventForm.description"
+              rows="2"
+              class="mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
+            />
+          </div>
+        </div>
+
+        <!-- Step 2: Ticket Segments (Create Mode Only) -->
+        <div v-else-if="!editingEvent && createStep === 'segments'">
+          <TicketSegmentDraftList
+            v-model="segmentDrafts"
+            :event-type="eventForm.event_type"
+            :disabled="savingEvent"
+          />
+        </div>
+
+        <!-- Modal Footer Actions -->
+        <div class="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-3">
+          <div>
+            <button
+              v-if="!editingEvent && createStep === 'segments' && !createdEventInModal"
+              type="button"
+              :disabled="savingEvent"
+              class="inline-flex items-center gap-1.5 rounded-md border border-slate-200 px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+              @click="createStep = 'details'"
+            >
+              <ArrowLeft class="h-4 w-4" />
+              <span>Back to Details</span>
+            </button>
+          </div>
+
+          <div class="flex flex-wrap items-center justify-end gap-2">
+            <button
+              type="button"
+              class="rounded-md border border-slate-200 px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+              @click="closeEventModal"
+            >
+              {{ createdEventInModal ? 'Close' : 'Cancel' }}
+            </button>
+
+            <button
+              v-if="!editingEvent && createStep === 'details'"
+              type="button"
+              class="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium text-slate-900 hover:bg-slate-50"
+              @click="goToSegmentsStep"
+            >
+              <span>Next: Ticket Segments</span>
+              <ArrowRight class="h-4 w-4" />
+            </button>
+
+            <button
+              type="submit"
+              :disabled="savingEvent"
+              class="rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-60"
+            >
+              {{
+                savingEvent
+                  ? editingEvent
+                    ? 'Saving...'
+                    : createdEventInModal
+                      ? 'Retrying Segments...'
+                      : 'Creating...'
+                  : editingEvent
+                    ? 'Save Changes'
+                    : failedSegmentCount > 0
+                      ? `Retry ${failedSegmentCount} Failed Segment${failedSegmentCount === 1 ? '' : 's'}`
+                      : pendingSegmentCount > 0
+                        ? `Create Event & ${pendingSegmentCount} Segment${pendingSegmentCount === 1 ? '' : 's'}`
+                        : 'Create Event'
+              }}
+            </button>
+          </div>
         </div>
       </form>
     </BaseModal>

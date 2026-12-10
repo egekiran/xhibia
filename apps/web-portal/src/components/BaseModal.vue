@@ -77,14 +77,14 @@ onBeforeUnmount(() => {
     closedby="any"
     :aria-labelledby="titleId"
     :class="[
-      'm-auto w-[calc(100%-2rem)] rounded-lg border border-slate-200 bg-white p-0 text-slate-900 shadow-lg',
+      'm-auto max-h-[90vh] w-[calc(100%-2rem)] overflow-hidden rounded-lg border border-slate-200 bg-white p-0 text-slate-900 shadow-lg open:flex open:flex-col',
       maxWidthClass,
     ]"
     @close="handleNativeClose"
     @pointerdown="handlePointerDown"
     @pointerup="handlePointerUp"
   >
-    <div class="flex items-center justify-between border-b border-slate-200 px-5 py-4">
+    <div class="flex shrink-0 items-center justify-between border-b border-slate-200 px-5 py-4">
       <h1 :id="titleId" class="text-base font-semibold text-slate-900">
         {{ title }}
       </h1>
@@ -97,7 +97,7 @@ onBeforeUnmount(() => {
         <X class="h-4 w-4" />
       </button>
     </div>
-    <div class="p-5">
+    <div class="min-h-0 flex-1 overflow-y-auto overscroll-contain p-5">
       <slot />
     </div>
   </dialog>
