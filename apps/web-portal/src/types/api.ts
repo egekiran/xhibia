@@ -109,6 +109,20 @@ export interface ExhibitorInvitee {
   updated_at: string
 }
 
+export interface ExhibitorImportRowError {
+  row: number
+  email: string
+  reason: string
+}
+
+export interface ExhibitorImportResult {
+  total_rows: number
+  created: number
+  skipped: number
+  failed: number
+  errors: ExhibitorImportRowError[]
+}
+
 export type ProductAttributeValue =
   | string
   | number

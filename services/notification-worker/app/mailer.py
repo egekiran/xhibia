@@ -8,7 +8,7 @@ from email.utils import formataddr
 import aiosmtplib
 
 from app.config import Settings
-from app.schemas import TicketIssuedPayload
+from app.schemas import ExhibitorProvisionedPayload, TicketIssuedPayload
 
 
 class TicketMailer:
@@ -19,7 +19,15 @@ class TicketMailer:
 
     async def send_ticket_email(self, ticket: TicketIssuedPayload, pdf_bytes: bytes) -> None:
         message = self._build_message(ticket, pdf_bytes)
+        await self._send_email(message)
 
+    async def send_exhibitor_onboarding_email(
+        self, payload: ExhibitorProvisionedPayload
+    ) -> None:
+        message = self._build_exhibitor_onboarding_message(payload)
+        await self._send_email(message)
+
+    async def _send_email(self, message: EmailMessage) -> None:
         send_kwargs: dict[str, object] = {
             "hostname": self._settings.smtp_host,
             "port": self._settings.smtp_port,
@@ -196,4 +204,111 @@ class TicketMailer:
             subtype="pdf",
             filename=attachment_name,
         )
+        return msg
+
+    def _build_exhibitor_onboarding_message(
+        self, payload: ExhibitorProvisionedPayload
+    ) -> EmailMessage:
+        msg = EmailMessage()
+        msg["From"] = formataddr((self._settings.smtp_from_name, self._settings.smtp_from_email))
+        msg["To"] = payload.email
+        msg["Subject"] = f"Welcome to {payload.event_title} — Exhibition Portal Access"
+
+        booth_plain = f"Booth Number: {payload.booth_number}\n" if payload.booth_number else ""
+        if payload.is_new_account and payload.temporary_password:
+            credentials_plain = (
+                "Your Exhibition Portal exhibitor account has been created:\n"
+                f"Login Email: {payload.email}\n"
+                f"Temporary Password: {payload.temporary_password}\n"
+                "Please sign in to the Exhibition Portal and update your password.\n\n"
+            )
+            credentials_html = f"""
+        <div style="margin: 16px 0; padding: 14px 16px; background: #f8fafc;
+                    border: 1px solid #cbd5e1; border-radius: 6px; font-size: 14px;">
+          <p style="margin: 0 0 8px; font-weight: 600; color: #0f172a;">
+            Your Exhibition Portal Credentials
+          </p>
+          <p style="margin: 4px 0;"><strong>Login Email:</strong> {html.escape(payload.email)}</p>
+          <p style="margin: 4px 0;">
+            <strong>Temporary Password:</strong>
+            <code style="background: #e2e8f0; padding: 2px 6px; border-radius: 4px;">
+              {html.escape(payload.temporary_password)}
+            </code>
+          </p>
+          <p style="margin: 8px 0 0; font-size: 12px; color: #475569;">
+            Sign in to the Exhibition Portal to manage your catalog, staff passes, and invitations.
+          </p>
+        </div>"""
+        else:
+            credentials_plain = (
+                f"You can sign in to the Exhibition Portal using your existing account "
+                f"({payload.email}).\n\n"
+            )
+            credentials_html = f"""
+        <p style="font-size: 14px; color: #334155;">
+          You can sign in to the <strong>Exhibition Portal</strong> using your existing account
+          (<strong>{html.escape(payload.email)}</strong>) to manage your booth catalog,
+          staff passes, and guest invitations.
+        </p>"""
+
+        plain_body = (
+            f"Welcome {payload.company_name},\n\n"
+            f"You have been registered as an exhibitor for {payload.event_title} "
+            "on the Exhibition Portal.\n\n"
+            f"{booth_plain}"
+            f"Staff Pass Quota: {payload.staff_quota}\n"
+            f"Guest Invitee Quota: {payload.invitee_quota}\n\n"
+            f"{credentials_plain}"
+            "— Xhibia Exhibition Portal\n"
+        )
+        msg.set_content(plain_body)
+
+        safe_company = html.escape(payload.company_name)
+        safe_event = html.escape(payload.event_title)
+        booth_row = (
+            f"""
+          <tr>
+            <td style="padding: 6px 0; color: #64748b;">Booth Number</td>
+            <td style="padding: 6px 0; font-weight: 600;">{html.escape(payload.booth_number)}</td>
+          </tr>"""
+            if payload.booth_number
+            else ""
+        )
+
+        html_body = f"""<!DOCTYPE html>
+<html lang="en">
+  <body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+               color: #0f172a; margin: 0; padding: 24px; background-color: #f8fafc;">
+    <div style="max-width: 560px; margin: 0 auto; background: #ffffff;
+                border: 1px solid #e2e8f0; border-radius: 8px; overflow: hidden;">
+      <div style="background: #0f172a; color: #ffffff; padding: 20px 24px;">
+        <h1 style="margin: 0; font-size: 18px; letter-spacing: 0.08em;">EXHIBITION PORTAL</h1>
+        <p style="margin: 4px 0 0; font-size: 12px; color: #94a3b8;">
+          EXHIBITOR ONBOARDING
+        </p>
+      </div>
+      <div style="padding: 24px;">
+        <p style="margin-top: 0;">Welcome <strong>{safe_company}</strong>,</p>
+        <p>
+          Your company has been registered as an exhibitor for
+          <strong>{safe_event}</strong> on the Exhibition Portal.
+        </p>
+        <table style="width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 14px;">
+          {booth_row}
+          <tr>
+            <td style="padding: 6px 0; color: #64748b;">Staff Pass Quota</td>
+            <td style="padding: 6px 0; font-weight: 600;">{payload.staff_quota}</td>
+          </tr>
+          <tr>
+            <td style="padding: 6px 0; color: #64748b;">Guest Invitee Quota</td>
+            <td style="padding: 6px 0; font-weight: 600;">{payload.invitee_quota}</td>
+          </tr>
+        </table>
+        {credentials_html}
+      </div>
+    </div>
+  </body>
+</html>
+"""
+        msg.add_alternative(html_body, subtype="html")
         return msg

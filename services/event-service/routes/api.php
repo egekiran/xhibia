@@ -41,6 +41,10 @@ Route::prefix('v1')->group(function (): void {
             ->whereUuid('event')
             ->middleware(['role:super_admin,organizer', 'event.context']);
 
+        Route::post('/events/{event}/exhibitors/import', [ExhibitorController::class, 'importCsv'])
+            ->whereUuid('event')
+            ->middleware(['role:super_admin,organizer', 'event.context']);
+
         Route::patch('/exhibitors/{exhibitor}/quotas', [ExhibitorController::class, 'updateQuotas'])
             ->whereUuid('exhibitor')
             ->middleware(['role:super_admin,organizer', 'event.context']);

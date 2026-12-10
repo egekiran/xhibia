@@ -6,14 +6,17 @@ namespace App\Http\Controllers\Api\V1;
 
 use App\Actions\Auth\LoginUserAction;
 use App\Actions\Auth\LogoutUserAction;
+use App\Actions\Auth\ProvisionExhibitorAction;
 use App\Actions\Auth\RefreshTokensAction;
 use App\Actions\Auth\RegisterUserAction;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Auth\LoginRequest;
 use App\Http\Requests\Auth\LogoutRequest;
+use App\Http\Requests\Auth\ProvisionExhibitorRequest;
 use App\Http\Requests\Auth\RefreshTokenRequest;
 use App\Http\Requests\Auth\RegisterRequest;
 use App\Http\Resources\AuthTokenResource;
+use App\Http\Resources\ProvisionedExhibitorResource;
 use App\Http\Resources\UserResource;
 use App\Services\JwtService;
 use Illuminate\Http\JsonResponse;
@@ -72,6 +75,20 @@ class AuthController extends Controller
     public function me(Request $request): UserResource
     {
         return new UserResource($request->user());
+    }
+
+    public function provisionExhibitor(
+        ProvisionExhibitorRequest $request,
+        ProvisionExhibitorAction $action,
+    ): JsonResponse {
+        $result = $action->execute(
+            name: $request->string('name')->toString(),
+            email: $request->string('email')->toString(),
+        );
+
+        return (new ProvisionedExhibitorResource($result))
+            ->response()
+            ->setStatusCode($result->created ? Response::HTTP_CREATED : Response::HTTP_OK);
     }
 
     public function publicKey(JwtService $jwtService): JsonResponse

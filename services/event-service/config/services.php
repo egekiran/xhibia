@@ -37,4 +37,9 @@ return [
         ],
     ],
 
+    'auth_service' => [
+        'url' => (string) env('AUTH_SERVICE_URL', 'http://auth-service:8001'),
+        'timeout' => (float) env('AUTH_SERVICE_TIMEOUT', 5.0),
+    ],
+
 ];

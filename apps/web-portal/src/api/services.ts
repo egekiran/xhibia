@@ -10,6 +10,7 @@ import type {
   EventStatus,
   EventType,
   Exhibitor,
+  ExhibitorImportResult,
   ExhibitorInvitee,
   ExhibitorStaff,
   ExhibitorStatus,
@@ -189,6 +190,22 @@ export const eventsApi = {
     const res = await apiClient.post<ApiEnvelope<Exhibitor>>(
       `/events/${eventId}/exhibitors`,
       payload,
+    )
+    return res.data.data
+  },
+
+  async importExhibitorsCsv(eventId: string, file: File): Promise<ExhibitorImportResult> {
+    const formData = new FormData()
+    formData.append('file', file)
+    const res = await apiClient.post<ApiEnvelope<ExhibitorImportResult>>(
+      `/events/${encodeURIComponent(eventId)}/exhibitors/import`,
+      formData,
+      {
+        headers: {
+          'Content-Type': 'multipart/form-data',
+        },
+        timeout: 60000,
+      },
     )
     return res.data.data
   },

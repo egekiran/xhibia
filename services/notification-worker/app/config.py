@@ -28,6 +28,9 @@ class Settings(BaseSettings):
     rabbitmq_queue: str = "notification.ticket_issued"
     rabbitmq_dlq: str = "notification.ticket_issued.dlq"
     rabbitmq_routing_key: str = "ticket.issued"
+    rabbitmq_exhibitor_queue: str = "notification.exhibitor_provisioned"
+    rabbitmq_exhibitor_dlq: str = "notification.exhibitor_provisioned.dlq"
+    rabbitmq_exhibitor_routing_key: str = "exhibitor.account_provisioned"
     rabbitmq_prefetch_count: int = 10
     rabbitmq_max_delivery_retries: int = 3
     rabbitmq_retry_delay_seconds: float = 2.0

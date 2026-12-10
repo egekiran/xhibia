@@ -14,5 +14,8 @@ Route::prefix('v1/auth')->group(function (): void {
 
     Route::middleware('jwt.auth')->group(function (): void {
         Route::get('/me', [AuthController::class, 'me']);
+
+        Route::post('/provision-exhibitor', [AuthController::class, 'provisionExhibitor'])
+            ->middleware('role:super_admin,organizer');
     });
 });

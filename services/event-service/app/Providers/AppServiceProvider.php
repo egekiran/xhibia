@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace App\Providers;
 
+use App\Contracts\AuthServiceClient;
 use App\Contracts\EventBusPublisher;
+use App\Services\HttpAuthServiceClient;
 use App\Services\MongoCatalogClient;
 use App\Services\NullEventBusPublisher;
 use App\Services\RabbitMqEventBusPublisher;
@@ -15,6 +17,13 @@ class AppServiceProvider extends ServiceProvider
     public function register(): void
     {
         $this->app->singleton(MongoCatalogClient::class);
+
+        $this->app->singleton(AuthServiceClient::class, function (): AuthServiceClient {
+            return new HttpAuthServiceClient(
+                baseUrl: (string) config('services.auth_service.url', 'http://auth-service:8001'),
+                timeoutSeconds: (float) config('services.auth_service.timeout', 5.0),
+            );
+        });
 
         $this->app->singleton(EventBusPublisher::class, function (): EventBusPublisher {
             if (! (bool) config('rabbitmq.enabled', true)) {

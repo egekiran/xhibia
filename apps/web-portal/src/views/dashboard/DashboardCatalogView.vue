@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
-import { Building2, Mail, Pencil, Plus, Trash2, Users } from 'lucide-vue-next'
+import { Building2, Download, Mail, Pencil, Plus, Trash2, Upload, Users } from 'lucide-vue-next'
 import { extractApiErrorCode, extractApiErrorMessage } from '@/api/client'
 import { eventsApi } from '@/api/services'
 import BaseModal from '@/components/BaseModal.vue'
@@ -9,6 +9,7 @@ import { useAuthStore } from '@/stores/auth'
 import type {
   EventItem,
   Exhibitor,
+  ExhibitorImportResult,
   ExhibitorInvitee,
   ExhibitorStaff,
   ExhibitorStatus,
@@ -58,6 +59,69 @@ const exhibitorForm = reactive({
   staff_quota: 5,
   invitee_quota: 10,
 })
+
+// Bulk CSV Import Modal
+const showImportModal = ref(false)
+const importFile = ref<File | null>(null)
+const importFileInputRef = ref<HTMLInputElement | null>(null)
+const importingCsv = ref(false)
+const importError = ref<string | null>(null)
+const importResult = ref<ExhibitorImportResult | null>(null)
+
+function openImportModal(): void {
+  importFile.value = null
+  importError.value = null
+  importResult.value = null
+  if (importFileInputRef.value) {
+    importFileInputRef.value.value = ''
+  }
+  showImportModal.value = true
+}
+
+function handleCsvFileChange(event: Event): void {
+  const input = event.target as HTMLInputElement | null
+  importFile.value = input?.files?.[0] ?? null
+  importError.value = null
+}
+
+function downloadSampleCsv(): void {
+  const rows = [
+    'company_name,email,booth_number,staff_quota,invitee_quota,description',
+    'Nova Robotics,exhibitor@novarobotics.example.com,A12,8,20,Autonomous industrial robots',
+    'Helios Photonics,booth@heliosphotonics.example.com,B04,5,10,Precision optical sensors',
+  ]
+  const blob = new Blob([rows.join('\n') + '\n'], { type: 'text/csv;charset=utf-8;' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = 'exhibitors-sample.csv'
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  URL.revokeObjectURL(url)
+}
+
+async function handleImportCsv(): Promise<void> {
+  if (!selectedEvent.value || !importFile.value) {
+    importError.value = 'Please choose a .csv file to upload.'
+    return
+  }
+
+  importingCsv.value = true
+  importError.value = null
+  importResult.value = null
+  try {
+    const result = await eventsApi.importExhibitorsCsv(selectedEvent.value.id, importFile.value)
+    importResult.value = result
+    if (result.created > 0) {
+      await loadEventCatalog()
+    }
+  } catch (err) {
+    importError.value = extractApiErrorMessage(err, 'Failed to import exhibitors CSV.')
+  } finally {
+    importingCsv.value = false
+  }
+}
 
 // Staff & Invitees + Quotas Modal
 const showPassesModal = ref(false)
@@ -473,6 +537,16 @@ watch(selectedEventSlug, loadEventCatalog)
           v-if="auth.canManageEvents && selectedEvent"
           type="button"
           class="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 py-2 text-sm font-medium text-slate-800 hover:bg-slate-50"
+          @click="openImportModal"
+        >
+          <Upload class="h-4 w-4" />
+          <span>Import CSV</span>
+        </button>
+
+        <button
+          v-if="auth.canManageEvents && selectedEvent"
+          type="button"
+          class="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 py-2 text-sm font-medium text-slate-800 hover:bg-slate-50"
           @click="showExhibitorModal = true"
         >
           <Building2 class="h-4 w-4" />
@@ -650,6 +724,117 @@ watch(selectedEventSlug, loadEventCatalog)
         </table>
       </div>
     </section>
+
+    <!-- Bulk CSV Import Exhibitors Modal -->
+    <BaseModal
+      :open="showImportModal"
+      :title="`Import Exhibitors CSV — ${selectedEvent?.title ?? ''}`"
+      max-width-class="max-w-xl"
+      @close="showImportModal = false"
+    >
+      <div class="space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600">
+          <div>
+            <p class="font-medium text-slate-800">Supported CSV columns (max 500 rows, 2MB)</p>
+            <p class="mt-0.5 font-mono text-[11px] text-slate-500">
+              company_name*, email*, booth_number, staff_quota, invitee_quota, description
+            </p>
+          </div>
+          <button
+            type="button"
+            class="inline-flex items-center gap-1.5 rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100"
+            @click="downloadSampleCsv"
+          >
+            <Download class="h-3.5 w-3.5" />
+            <span>Download Sample CSV</span>
+          </button>
+        </div>
+
+        <div
+          v-if="importError"
+          role="alert"
+          class="rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700"
+        >
+          {{ importError }}
+        </div>
+
+        <form class="space-y-3" @submit.prevent="handleImportCsv">
+          <div>
+            <label for="exhibitor-csv-file" class="block text-sm font-medium text-slate-700">
+              CSV File
+            </label>
+            <input
+              id="exhibitor-csv-file"
+              ref="importFileInputRef"
+              type="file"
+              accept=".csv,text/csv"
+              required
+              :disabled="importingCsv"
+              class="mt-1 block w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-700 file:mr-3 file:rounded file:border-0 file:bg-slate-900 file:px-3 file:py-1 file:text-xs file:font-medium file:text-white hover:file:bg-slate-800"
+              @change="handleCsvFileChange"
+            />
+            <p class="mt-1 text-xs text-slate-500">
+              New exhibitor accounts are provisioned automatically and emailed onboarding credentials.
+            </p>
+          </div>
+
+          <div class="flex justify-end gap-2">
+            <button
+              type="button"
+              class="rounded-md border border-slate-200 px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+              @click="showImportModal = false"
+            >
+              Close
+            </button>
+            <button
+              type="submit"
+              :disabled="importingCsv || !importFile"
+              class="inline-flex items-center gap-1.5 rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <Upload class="h-4 w-4" />
+              <span>{{ importingCsv ? 'Importing...' : 'Upload & Import' }}</span>
+            </button>
+          </div>
+        </form>
+
+        <!-- Structured Import Result Summary -->
+        <div v-if="importResult" class="space-y-3 border-t border-slate-200 pt-4">
+          <div class="grid grid-cols-3 gap-2.5 text-center">
+            <div class="rounded-md border border-emerald-200 bg-emerald-50 p-2.5">
+              <p class="text-lg font-semibold text-emerald-800">{{ importResult.created }}</p>
+              <p class="text-xs font-medium text-emerald-700">Created</p>
+            </div>
+            <div class="rounded-md border border-amber-200 bg-amber-50 p-2.5">
+              <p class="text-lg font-semibold text-amber-800">{{ importResult.skipped }}</p>
+              <p class="text-xs font-medium text-amber-700">Skipped</p>
+            </div>
+            <div class="rounded-md border border-rose-200 bg-rose-50 p-2.5">
+              <p class="text-lg font-semibold text-rose-800">{{ importResult.failed }}</p>
+              <p class="text-xs font-medium text-rose-700">Failed</p>
+            </div>
+          </div>
+
+          <div v-if="importResult.errors.length > 0" class="overflow-x-auto rounded-md border border-rose-200">
+            <table class="w-full border-collapse text-left text-xs">
+              <thead class="bg-rose-50 font-semibold uppercase tracking-wide text-rose-700">
+                <tr>
+                  <th scope="col" class="px-3 py-2">Row #</th>
+                  <th scope="col" class="px-3 py-2">Email</th>
+                  <th scope="col" class="px-3 py-2">Reason</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-rose-100 bg-white">
+                <tr v-for="errRow in importResult.errors" :key="`${errRow.row}-${errRow.email}`">
+                  <td class="whitespace-nowrap px-3 py-2 font-mono text-slate-700">{{ errRow.row }}</td>
+                  <td class="px-3 py-2 font-mono text-slate-700">{{ errRow.email || '—' }}</td>
+                  <td class="px-3 py-2 text-rose-700">{{ errRow.reason }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </BaseModal>
 
     <!-- Add Exhibitor Modal -->
     <BaseModal

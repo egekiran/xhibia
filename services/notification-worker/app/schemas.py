@@ -80,3 +80,39 @@ class TicketIssuedPayload(BaseModel):
         if not _EMAIL_PATTERN.fullmatch(normalized):
             raise ValueError("attendee_email must be a valid email address.")
         return normalized
+
+
+class ExhibitorProvisionedPayload(BaseModel):
+    """Event schema published by event-service on `exhibitor.account_provisioned`."""
+
+    event_type: Literal["exhibitor.account_provisioned"] = "exhibitor.account_provisioned"
+    event_id: UUID
+    event_title: str = Field(min_length=1, max_length=255)
+    company_name: str = Field(min_length=1, max_length=255)
+    email: str = Field(min_length=3, max_length=255)
+    booth_number: str | None = Field(default=None, max_length=50)
+    staff_quota: int = Field(ge=0)
+    invitee_quota: int = Field(ge=0)
+    is_new_account: bool
+    temporary_password: str | None = Field(default=None, max_length=128)
+
+    @field_validator("event_title", "company_name", mode="before")
+    @classmethod
+    def strip_required_text(cls, value: object) -> str:
+        return str(value).strip() if value is not None else ""
+
+    @field_validator("booth_number", "temporary_password", mode="before")
+    @classmethod
+    def normalize_optional_str(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        stripped = str(value).strip()
+        return stripped if stripped else None
+
+    @field_validator("email")
+    @classmethod
+    def validate_exhibitor_email(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if not _EMAIL_PATTERN.fullmatch(normalized):
+            raise ValueError("email must be a valid email address.")
+        return normalized
