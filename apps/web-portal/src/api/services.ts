@@ -1,6 +1,7 @@
 import { apiClient } from '@/api/client'
 import type {
   ApiEnvelope,
+  CancelTicketResult,
   DeskAttendee,
   DeskBadge,
   EventApiKeyCreated,
@@ -376,6 +377,16 @@ export const ticketingApi = {
 
   async finalizeTicket(ticketId: string): Promise<Ticket> {
     const res = await apiClient.post<ApiEnvelope<Ticket>>(`/tickets/${ticketId}/finalize`)
+    return res.data.data
+  },
+
+  async cancelTicket(ticketId: string, reason?: string): Promise<CancelTicketResult> {
+    const trimmed = reason?.trim()
+    const payload = trimmed ? { reason: trimmed } : {}
+    const res = await apiClient.post<ApiEnvelope<CancelTicketResult>>(
+      `/tickets/${encodeURIComponent(ticketId)}/cancel`,
+      payload,
+    )
     return res.data.data
   },
 

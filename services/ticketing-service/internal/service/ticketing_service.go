@@ -24,6 +24,7 @@ import (
 
 const (
 	RoutingKeyTicketIssued    = "ticket.issued"
+	RoutingKeyTicketCancelled = "ticket.cancelled"
 	RoutingKeyCheckinRecorded = "checkin.recorded"
 
 	checkinLockTTL = 10 * time.Second
@@ -35,8 +36,9 @@ const (
 	maxPerkLength            = 120
 	maxAttendeeNameLength    = 255
 	maxAttendeeCompanyLength = 150
-	maxAttendeeTitleLength   = 120
-	maxPromoCodeLength       = 50
+	maxAttendeeTitleLength      = 120
+	maxPromoCodeLength          = 50
+	maxCancellationReasonLength = 255
 	defaultDeskLimit         = 50
 	maxDeskLimit             = 100
 )
@@ -58,6 +60,7 @@ type TicketStore interface {
 	ListUserTickets(ctx context.Context, userID uuid.UUID) ([]domain.Ticket, error)
 	MarkTicketIssued(ctx context.Context, ticketID uuid.UUID, generateQR func(ticketID, eventID uuid.UUID) (string, error)) (domain.Ticket, bool, error)
 	CancelTicketAndReleaseQuota(ctx context.Context, ticketID uuid.UUID) (domain.Ticket, error)
+	CancelIssuedTicket(ctx context.Context, params repository.CancelIssuedTicketParams) (domain.Ticket, error)
 	CheckInByQRToken(ctx context.Context, qrToken string, eventID uuid.UUID) (domain.CheckinBadge, error)
 	ListDeskAttendees(ctx context.Context, params repository.ListDeskAttendeesParams) ([]domain.DeskAttendee, error)
 	UpdateDeskAttendee(ctx context.Context, params repository.UpdateDeskAttendeeParams) (domain.Ticket, error)
@@ -69,6 +72,7 @@ type TicketStore interface {
 type PaymentGateway interface {
 	CreatePaymentIntent(ctx context.Context, input grpcclient.PaymentIntentInput) (grpcclient.PaymentResult, error)
 	GetPaymentStatus(ctx context.Context, paymentID uuid.UUID) (grpcclient.PaymentResult, error)
+	RefundPayment(ctx context.Context, input grpcclient.RefundPaymentInput) (grpcclient.RefundPaymentResult, error)
 }
 
 type EventPublisher interface {
@@ -80,6 +84,7 @@ type CheckinStore interface {
 	AcquireScanLock(ctx context.Context, qrToken string, ttl time.Duration) (bool, error)
 	ReleaseScanLock(ctx context.Context, qrToken string) error
 	MarkCheckedIn(ctx context.Context, qrToken string, ttl time.Duration) error
+	ClearCheckIn(ctx context.Context, qrToken string) error
 }
 
 type MetricsRecorder interface {
@@ -181,6 +186,11 @@ type CreateWalkInTicketInput struct {
 type CheckinScanInput struct {
 	QRToken string
 	EventID uuid.UUID
+}
+
+type CancelTicketInput struct {
+	TicketID uuid.UUID
+	Reason   *string
 }
 
 type TicketingService struct {
@@ -566,6 +576,119 @@ func (s *TicketingService) FinalizeTicket(ctx context.Context, claims *auth.Clai
 
 func (s *TicketingService) ListMyTickets(ctx context.Context, claims *auth.Claims) ([]domain.Ticket, error) {
 	return s.repo.ListUserTickets(ctx, claims.UserID)
+}
+
+func (s *TicketingService) CancelTicket(ctx context.Context, claims *auth.Claims, input CancelTicketInput) (domain.CancelTicketResult, error) {
+	if input.TicketID == uuid.Nil {
+		return domain.CancelTicketResult{}, domain.ErrInvalidInput
+	}
+
+	reason, err := normalizeOptionalString(input.Reason, maxCancellationReasonLength)
+	if err != nil {
+		return domain.CancelTicketResult{}, err
+	}
+
+	ticket, err := s.repo.GetTicketByID(ctx, input.TicketID)
+	if err != nil {
+		return domain.CancelTicketResult{}, err
+	}
+
+	if !canCancelTicket(ticket, claims) {
+		return domain.CancelTicketResult{}, domain.ErrForbidden
+	}
+
+	switch ticket.Status {
+	case domain.TicketStatusCancelled:
+		return domain.CancelTicketResult{}, domain.ErrTicketAlreadyCancelled
+	case domain.TicketStatusCheckedIn:
+		return domain.CancelTicketResult{}, domain.ErrCannotCancelCheckedInTicket
+	case domain.TicketStatusIssued:
+		// proceed
+	default:
+		return domain.CancelTicketResult{}, domain.ErrInvalidState
+	}
+
+	chargedAmountMinor := ticket.TicketTypePrice
+	if ticket.FinalPriceMinor != nil {
+		chargedAmountMinor = *ticket.FinalPriceMinor
+	}
+
+	var refundID *string
+	var refundedAmountMinor int64
+	var refundStatus string
+	currency := ticket.Currency
+
+	if ticket.PaymentChannel == domain.PaymentChannelOnline && ticket.PaymentID != nil && chargedAmountMinor > 0 {
+		reasonText := ""
+		if reason != nil {
+			reasonText = *reason
+		}
+		refundRes, refundErr := s.payments.RefundPayment(ctx, grpcclient.RefundPaymentInput{
+			TransactionID:  *ticket.PaymentID,
+			IdempotencyKey: "refund:" + ticket.ID.String(),
+			Reason:         reasonText,
+		})
+		if refundErr != nil {
+			return domain.CancelTicketResult{}, fmt.Errorf("%w: %v", domain.ErrPaymentUpstream, refundErr)
+		}
+		if refundRes.RefundID != "" {
+			rid := refundRes.RefundID
+			refundID = &rid
+		}
+		refundedAmountMinor = refundRes.RefundedAmountMinor
+		refundStatus = refundRes.Status
+		if refundRes.Currency != "" {
+			currency = refundRes.Currency
+		}
+	}
+
+	updated, err := s.repo.CancelIssuedTicket(ctx, repository.CancelIssuedTicketParams{
+		TicketID:          ticket.ID,
+		CancelledByUserID: claims.UserID,
+		Reason:            reason,
+		RefundID:          refundID,
+	})
+	if err != nil {
+		return domain.CancelTicketResult{}, err
+	}
+	if updated.Currency == "" {
+		updated.Currency = currency
+	}
+
+	if updated.QRToken != nil && *updated.QRToken != "" {
+		if clearErr := s.checkinStore.ClearCheckIn(ctx, *updated.QRToken); clearErr != nil {
+			s.logger.Warn("failed to clear redis checkin state for cancelled ticket",
+				"ticket_id", updated.ID,
+				"error", clearErr,
+			)
+		}
+	}
+
+	cancelledAt := time.Now().UTC()
+	if updated.CancelledAt != nil {
+		cancelledAt = updated.CancelledAt.UTC()
+	}
+
+	s.publishTicketCancelled(ctx, domain.TicketCancelledEvent{
+		EventType:           RoutingKeyTicketCancelled,
+		TicketID:            updated.ID,
+		EventID:             updated.EventID,
+		TicketTypeID:        updated.TicketTypeID,
+		TicketTypeName:      updated.TicketTypeName,
+		AttendeeName:        updated.AttendeeName,
+		AttendeeEmail:       updated.AttendeeEmail,
+		RefundedAmountMinor: refundedAmountMinor,
+		Currency:            updated.Currency,
+		RefundID:            updated.RefundID,
+		Reason:              updated.CancellationReason,
+		CancelledAt:         cancelledAt,
+	})
+
+	return domain.CancelTicketResult{
+		Ticket:              updated,
+		RefundedAmountMinor: refundedAmountMinor,
+		RefundStatus:        refundStatus,
+	}, nil
 }
 
 func (s *TicketingService) ScanCheckIn(ctx context.Context, claims *auth.Claims, input CheckinScanInput) (domain.CheckinBadge, error) {
@@ -1007,6 +1130,28 @@ func (s *TicketingService) publishTicketIssuedWithPassMeta(ctx context.Context, 
 			"error", err,
 		)
 	}
+}
+
+func (s *TicketingService) publishTicketCancelled(ctx context.Context, event domain.TicketCancelledEvent) {
+	if err := s.publisher.Publish(ctx, RoutingKeyTicketCancelled, event); err != nil {
+		s.logger.Error("failed to publish ticket.cancelled event to RabbitMQ",
+			"ticket_id", event.TicketID,
+			"error", err,
+		)
+	}
+}
+
+func canCancelTicket(ticket domain.Ticket, claims *auth.Claims) bool {
+	if claims.Role == domain.RoleSuperAdmin {
+		return true
+	}
+	if ticket.UserID == claims.UserID {
+		return true
+	}
+	if claims.Role == domain.RoleOrganizer || claims.Role == domain.RoleKiosk {
+		return claims.EventID == nil || *claims.EventID == ticket.EventID
+	}
+	return false
 }
 
 func canManageTicket(ticket domain.Ticket, claims *auth.Claims) bool {

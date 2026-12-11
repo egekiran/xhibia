@@ -116,3 +116,57 @@ class ExhibitorProvisionedPayload(BaseModel):
         if not _EMAIL_PATTERN.fullmatch(normalized):
             raise ValueError("email must be a valid email address.")
         return normalized
+
+
+class TicketCancelledPayload(BaseModel):
+    """Event schema published by ticketing-service on routing key `ticket.cancelled`."""
+
+    event_type: Literal["ticket.cancelled"] = "ticket.cancelled"
+    ticket_id: UUID
+    event_id: UUID
+    ticket_type_id: UUID
+    ticket_type_name: str = Field(default="Event Pass", min_length=1, max_length=255)
+    attendee_name: str = Field(min_length=1, max_length=255)
+    attendee_email: str = Field(min_length=3, max_length=255)
+    refunded_amount_minor: int = Field(default=0, ge=0)
+    currency: str = Field(default="TRY", min_length=3, max_length=3)
+    refund_id: str | None = Field(default=None, max_length=100)
+    reason: str | None = Field(default=None, max_length=255)
+    cancelled_at: datetime | None = None
+
+    @field_validator("ticket_type_name", mode="before")
+    @classmethod
+    def normalize_cancelled_ticket_type_name(cls, value: object) -> str:
+        if value is None:
+            return "Event Pass"
+        stripped = str(value).strip()
+        return stripped if stripped else "Event Pass"
+
+    @field_validator("attendee_name", mode="before")
+    @classmethod
+    def strip_attendee_name(cls, value: object) -> str:
+        return str(value).strip() if value is not None else ""
+
+    @field_validator("currency", mode="before")
+    @classmethod
+    def normalize_currency(cls, value: object) -> str:
+        if value is None:
+            return "TRY"
+        normalized = str(value).strip().upper()
+        return normalized if len(normalized) == 3 else "TRY"
+
+    @field_validator("refund_id", "reason", mode="before")
+    @classmethod
+    def normalize_optional_cancel_text(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        stripped = str(value).strip()
+        return stripped if stripped else None
+
+    @field_validator("attendee_email")
+    @classmethod
+    def validate_cancelled_email(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if not _EMAIL_PATTERN.fullmatch(normalized):
+            raise ValueError("attendee_email must be a valid email address.")
+        return normalized

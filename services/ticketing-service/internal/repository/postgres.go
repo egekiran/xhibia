@@ -594,7 +594,9 @@ func (r *PostgresTicketRepository) ReserveAndCreateTicket(ctx context.Context, p
 		          attendee_name, attendee_email, attendee_company, attendee_title,
 		          payment_id, payment_channel, issued_by_user_id,
 		          promo_code_id, discount_minor, final_price_minor,
-		          status, qr_token, checked_in_at, created_at, updated_at
+		          status, qr_token, checked_in_at,
+		          cancelled_at, cancelled_by_user_id, cancellation_reason, refund_id,
+		          created_at, updated_at
 	`, ticketID, params.EventID, params.TicketTypeID, params.UserID, params.IdempotencyKey,
 		params.AttendeeName, params.AttendeeEmail, params.AttendeeCompany, params.AttendeeTitle,
 		string(paymentChannel), promoCodeID, discountMinor, finalPriceMinor, string(status), qrToken)
@@ -619,6 +621,8 @@ func (r *PostgresTicketRepository) ReserveAndCreateTicket(ctx context.Context, p
 		return ReserveTicketResult{}, fmt.Errorf("insert ticket: %w", err)
 	}
 	ticket.TicketTypeName = tt.Name
+	ticket.TicketTypePrice = tt.PriceMinor
+	ticket.Currency = tt.Currency
 	ticket.Section = tt.Section
 	ticket.Perks = tt.Perks
 	ticket.BadgeLabel = tt.BadgeLabel
@@ -641,11 +645,13 @@ func (r *PostgresTicketRepository) SetPaymentID(ctx context.Context, ticketID, p
 		SET payment_id = $2, updated_at = NOW()
 		FROM ticket_types tt
 		WHERE t.id = $1 AND t.ticket_type_id = tt.id
-		RETURNING t.id, t.event_id, t.ticket_type_id, tt.name, tt.section, tt.perks, tt.badge_label,
+		RETURNING t.id, t.event_id, t.ticket_type_id, tt.name, tt.price_minor, tt.currency, tt.section, tt.perks, tt.badge_label,
 		          t.user_id, t.idempotency_key, t.attendee_name, t.attendee_email,
 		          t.attendee_company, t.attendee_title, t.payment_id, t.payment_channel,
 		          t.issued_by_user_id, t.promo_code_id, t.discount_minor, t.final_price_minor,
-		          t.status, t.qr_token, t.checked_in_at, t.created_at, t.updated_at
+		          t.status, t.qr_token, t.checked_in_at,
+		          t.cancelled_at, t.cancelled_by_user_id, t.cancellation_reason, t.refund_id,
+		          t.created_at, t.updated_at
 	`, ticketID, paymentID)
 
 	ticket, err := scanTicketWithTypeMetadata(row)
@@ -660,11 +666,13 @@ func (r *PostgresTicketRepository) SetPaymentID(ctx context.Context, ticketID, p
 
 func (r *PostgresTicketRepository) GetTicketByID(ctx context.Context, ticketID uuid.UUID) (domain.Ticket, error) {
 	row := r.pool.QueryRow(ctx, `
-		SELECT t.id, t.event_id, t.ticket_type_id, tt.name, tt.section, tt.perks, tt.badge_label,
+		SELECT t.id, t.event_id, t.ticket_type_id, tt.name, tt.price_minor, tt.currency, tt.section, tt.perks, tt.badge_label,
 		       t.user_id, t.idempotency_key, t.attendee_name, t.attendee_email,
 		       t.attendee_company, t.attendee_title, t.payment_id, t.payment_channel,
 		       t.issued_by_user_id, t.promo_code_id, t.discount_minor, t.final_price_minor,
-		       t.status, t.qr_token, t.checked_in_at, t.created_at, t.updated_at
+		       t.status, t.qr_token, t.checked_in_at,
+		       t.cancelled_at, t.cancelled_by_user_id, t.cancellation_reason, t.refund_id,
+		       t.created_at, t.updated_at
 		FROM tickets t
 		JOIN ticket_types tt ON tt.id = t.ticket_type_id
 		WHERE t.id = $1
@@ -682,11 +690,13 @@ func (r *PostgresTicketRepository) GetTicketByID(ctx context.Context, ticketID u
 
 func (r *PostgresTicketRepository) GetTicketByIdempotencyKey(ctx context.Context, key string) (domain.Ticket, error) {
 	row := r.pool.QueryRow(ctx, `
-		SELECT t.id, t.event_id, t.ticket_type_id, tt.name, tt.section, tt.perks, tt.badge_label,
+		SELECT t.id, t.event_id, t.ticket_type_id, tt.name, tt.price_minor, tt.currency, tt.section, tt.perks, tt.badge_label,
 		       t.user_id, t.idempotency_key, t.attendee_name, t.attendee_email,
 		       t.attendee_company, t.attendee_title, t.payment_id, t.payment_channel,
 		       t.issued_by_user_id, t.promo_code_id, t.discount_minor, t.final_price_minor,
-		       t.status, t.qr_token, t.checked_in_at, t.created_at, t.updated_at
+		       t.status, t.qr_token, t.checked_in_at,
+		       t.cancelled_at, t.cancelled_by_user_id, t.cancellation_reason, t.refund_id,
+		       t.created_at, t.updated_at
 		FROM tickets t
 		JOIN ticket_types tt ON tt.id = t.ticket_type_id
 		WHERE t.idempotency_key = $1
@@ -704,11 +714,13 @@ func (r *PostgresTicketRepository) GetTicketByIdempotencyKey(ctx context.Context
 
 func (r *PostgresTicketRepository) ListUserTickets(ctx context.Context, userID uuid.UUID) ([]domain.Ticket, error) {
 	rows, err := r.pool.Query(ctx, `
-		SELECT t.id, t.event_id, t.ticket_type_id, tt.name, tt.section, tt.perks, tt.badge_label,
+		SELECT t.id, t.event_id, t.ticket_type_id, tt.name, tt.price_minor, tt.currency, tt.section, tt.perks, tt.badge_label,
 		       t.user_id, t.idempotency_key, t.attendee_name, t.attendee_email,
 		       t.attendee_company, t.attendee_title, t.payment_id, t.payment_channel,
 		       t.issued_by_user_id, t.promo_code_id, t.discount_minor, t.final_price_minor,
-		       t.status, t.qr_token, t.checked_in_at, t.created_at, t.updated_at
+		       t.status, t.qr_token, t.checked_in_at,
+		       t.cancelled_at, t.cancelled_by_user_id, t.cancellation_reason, t.refund_id,
+		       t.created_at, t.updated_at
 		FROM tickets t
 		JOIN ticket_types tt ON tt.id = t.ticket_type_id
 		WHERE t.user_id = $1
@@ -746,11 +758,13 @@ func (r *PostgresTicketRepository) MarkTicketIssued(
 	defer rollbackTx(ctx, tx)
 
 	row := tx.QueryRow(ctx, `
-		SELECT t.id, t.event_id, t.ticket_type_id, tt.name, tt.section, tt.perks, tt.badge_label,
+		SELECT t.id, t.event_id, t.ticket_type_id, tt.name, tt.price_minor, tt.currency, tt.section, tt.perks, tt.badge_label,
 		       t.user_id, t.idempotency_key, t.attendee_name, t.attendee_email,
 		       t.attendee_company, t.attendee_title, t.payment_id, t.payment_channel,
 		       t.issued_by_user_id, t.promo_code_id, t.discount_minor, t.final_price_minor,
-		       t.status, t.qr_token, t.checked_in_at, t.created_at, t.updated_at
+		       t.status, t.qr_token, t.checked_in_at,
+		       t.cancelled_at, t.cancelled_by_user_id, t.cancellation_reason, t.refund_id,
+		       t.created_at, t.updated_at
 		FROM tickets t
 		JOIN ticket_types tt ON tt.id = t.ticket_type_id
 		WHERE t.id = $1
@@ -789,7 +803,9 @@ func (r *PostgresTicketRepository) MarkTicketIssued(
 		          attendee_name, attendee_email, attendee_company, attendee_title,
 		          payment_id, payment_channel, issued_by_user_id,
 		          promo_code_id, discount_minor, final_price_minor,
-		          status, qr_token, checked_in_at, created_at, updated_at
+		          status, qr_token, checked_in_at,
+		          cancelled_at, cancelled_by_user_id, cancellation_reason, refund_id,
+		          created_at, updated_at
 	`, ticket.ID, string(domain.TicketStatusIssued), qrToken)
 
 	updated, err := scanTicket(updatedRow)
@@ -797,6 +813,8 @@ func (r *PostgresTicketRepository) MarkTicketIssued(
 		return domain.Ticket{}, false, fmt.Errorf("update ticket to issued: %w", err)
 	}
 	updated.TicketTypeName = ticket.TicketTypeName
+	updated.TicketTypePrice = ticket.TicketTypePrice
+	updated.Currency = ticket.Currency
 	updated.Section = ticket.Section
 	updated.Perks = ticket.Perks
 	updated.BadgeLabel = ticket.BadgeLabel
@@ -817,11 +835,13 @@ func (r *PostgresTicketRepository) CancelTicketAndReleaseQuota(ctx context.Conte
 	defer rollbackTx(ctx, tx)
 
 	row := tx.QueryRow(ctx, `
-		SELECT t.id, t.event_id, t.ticket_type_id, tt.name, tt.section, tt.perks, tt.badge_label,
+		SELECT t.id, t.event_id, t.ticket_type_id, tt.name, tt.price_minor, tt.currency, tt.section, tt.perks, tt.badge_label,
 		       t.user_id, t.idempotency_key, t.attendee_name, t.attendee_email,
 		       t.attendee_company, t.attendee_title, t.payment_id, t.payment_channel,
 		       t.issued_by_user_id, t.promo_code_id, t.discount_minor, t.final_price_minor,
-		       t.status, t.qr_token, t.checked_in_at, t.created_at, t.updated_at
+		       t.status, t.qr_token, t.checked_in_at,
+		       t.cancelled_at, t.cancelled_by_user_id, t.cancellation_reason, t.refund_id,
+		       t.created_at, t.updated_at
 		FROM tickets t
 		JOIN ticket_types tt ON tt.id = t.ticket_type_id
 		WHERE t.id = $1
@@ -874,7 +894,9 @@ func (r *PostgresTicketRepository) CancelTicketAndReleaseQuota(ctx context.Conte
 		          attendee_name, attendee_email, attendee_company, attendee_title,
 		          payment_id, payment_channel, issued_by_user_id,
 		          promo_code_id, discount_minor, final_price_minor,
-		          status, qr_token, checked_in_at, created_at, updated_at
+		          status, qr_token, checked_in_at,
+		          cancelled_at, cancelled_by_user_id, cancellation_reason, refund_id,
+		          created_at, updated_at
 	`, ticket.ID, string(domain.TicketStatusCancelled))
 
 	updated, err := scanTicket(updatedRow)
@@ -882,12 +904,169 @@ func (r *PostgresTicketRepository) CancelTicketAndReleaseQuota(ctx context.Conte
 		return domain.Ticket{}, fmt.Errorf("update ticket to cancelled: %w", err)
 	}
 	updated.TicketTypeName = ticket.TicketTypeName
+	updated.TicketTypePrice = ticket.TicketTypePrice
+	updated.Currency = ticket.Currency
 	updated.Section = ticket.Section
 	updated.Perks = ticket.Perks
 	updated.BadgeLabel = ticket.BadgeLabel
 
 	if err := tx.Commit(ctx); err != nil {
 		return domain.Ticket{}, fmt.Errorf("commit cancel ticket tx: %w", err)
+	}
+	return updated, nil
+}
+
+type CancelIssuedTicketParams struct {
+	TicketID          uuid.UUID
+	CancelledByUserID uuid.UUID
+	Reason            *string
+	RefundID          *string
+}
+
+// CancelIssuedTicket atomically cancels an issued ticket and releases tier & promo quotas
+// while maintaining strict lock order: event_capacities -> ticket_types -> promo_codes -> tickets.
+func (r *PostgresTicketRepository) CancelIssuedTicket(ctx context.Context, params CancelIssuedTicketParams) (domain.Ticket, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return domain.Ticket{}, fmt.Errorf("begin cancel issued ticket tx: %w", err)
+	}
+	defer rollbackTx(ctx, tx)
+
+	var eventID uuid.UUID
+	var ticketTypeID uuid.UUID
+	var promoCodeID *uuid.UUID
+	if err := tx.QueryRow(ctx, `
+		SELECT event_id, ticket_type_id, promo_code_id
+		FROM tickets
+		WHERE id = $1
+	`, params.TicketID).Scan(&eventID, &ticketTypeID, &promoCodeID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.Ticket{}, domain.ErrNotFound
+		}
+		return domain.Ticket{}, fmt.Errorf("lookup ticket foreign keys for cancel: %w", err)
+	}
+
+	// Lock 1: event_capacities (optional row).
+	var maxCapacity *int
+	if capErr := tx.QueryRow(ctx, `
+		SELECT max_capacity
+		FROM event_capacities
+		WHERE event_id = $1
+		FOR UPDATE
+	`, eventID).Scan(&maxCapacity); capErr != nil && !errors.Is(capErr, pgx.ErrNoRows) {
+		return domain.Ticket{}, fmt.Errorf("lock event capacity for cancel: %w", capErr)
+	}
+
+	// Lock 2: ticket_types.
+	var lockedTypeID uuid.UUID
+	if err := tx.QueryRow(ctx, `
+		SELECT id
+		FROM ticket_types
+		WHERE id = $1
+		FOR UPDATE
+	`, ticketTypeID).Scan(&lockedTypeID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.Ticket{}, domain.ErrNotFound
+		}
+		return domain.Ticket{}, fmt.Errorf("lock ticket type for cancel: %w", err)
+	}
+
+	// Lock 3: promo_codes (if a promo code was used on this ticket).
+	if promoCodeID != nil {
+		var lockedPromoID uuid.UUID
+		if err := tx.QueryRow(ctx, `
+			SELECT id
+			FROM promo_codes
+			WHERE id = $1
+			FOR UPDATE
+		`, *promoCodeID).Scan(&lockedPromoID); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return domain.Ticket{}, fmt.Errorf("lock promo code for cancel: %w", err)
+		}
+	}
+
+	// Lock 4: tickets.
+	row := tx.QueryRow(ctx, `
+		SELECT t.id, t.event_id, t.ticket_type_id, tt.name, tt.price_minor, tt.currency, tt.section, tt.perks, tt.badge_label,
+		       t.user_id, t.idempotency_key, t.attendee_name, t.attendee_email,
+		       t.attendee_company, t.attendee_title, t.payment_id, t.payment_channel,
+		       t.issued_by_user_id, t.promo_code_id, t.discount_minor, t.final_price_minor,
+		       t.status, t.qr_token, t.checked_in_at,
+		       t.cancelled_at, t.cancelled_by_user_id, t.cancellation_reason, t.refund_id,
+		       t.created_at, t.updated_at
+		FROM tickets t
+		JOIN ticket_types tt ON tt.id = t.ticket_type_id
+		WHERE t.id = $1
+		FOR UPDATE OF t
+	`, params.TicketID)
+
+	ticket, err := scanTicketWithTypeMetadata(row)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.Ticket{}, domain.ErrNotFound
+		}
+		return domain.Ticket{}, fmt.Errorf("lock ticket for cancellation: %w", err)
+	}
+
+	switch ticket.Status {
+	case domain.TicketStatusCancelled:
+		return domain.Ticket{}, domain.ErrTicketAlreadyCancelled
+	case domain.TicketStatusCheckedIn:
+		return domain.Ticket{}, domain.ErrCannotCancelCheckedInTicket
+	case domain.TicketStatusIssued:
+		// proceed
+	default:
+		return domain.Ticket{}, domain.ErrInvalidState
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE ticket_types
+		SET sold_count = GREATEST(sold_count - 1, 0), updated_at = NOW()
+		WHERE id = $1
+	`, ticket.TicketTypeID); err != nil {
+		return domain.Ticket{}, fmt.Errorf("decrement ticket type sold_count: %w", err)
+	}
+
+	if ticket.PromoCodeID != nil {
+		if _, err := tx.Exec(ctx, `
+			UPDATE promo_codes
+			SET used_count = GREATEST(used_count - 1, 0)
+			WHERE id = $1
+		`, *ticket.PromoCodeID); err != nil {
+			return domain.Ticket{}, fmt.Errorf("decrement promo code used_count: %w", err)
+		}
+	}
+
+	updatedRow := tx.QueryRow(ctx, `
+		UPDATE tickets
+		SET status = $2,
+		    cancelled_at = NOW(),
+		    cancelled_by_user_id = $3,
+		    cancellation_reason = $4,
+		    refund_id = $5,
+		    updated_at = NOW()
+		WHERE id = $1
+		RETURNING id, event_id, ticket_type_id, user_id, idempotency_key,
+		          attendee_name, attendee_email, attendee_company, attendee_title,
+		          payment_id, payment_channel, issued_by_user_id,
+		          promo_code_id, discount_minor, final_price_minor,
+		          status, qr_token, checked_in_at,
+		          cancelled_at, cancelled_by_user_id, cancellation_reason, refund_id,
+		          created_at, updated_at
+	`, ticket.ID, string(domain.TicketStatusCancelled), params.CancelledByUserID, params.Reason, params.RefundID)
+
+	updated, err := scanTicket(updatedRow)
+	if err != nil {
+		return domain.Ticket{}, fmt.Errorf("update ticket to cancelled: %w", err)
+	}
+	updated.TicketTypeName = ticket.TicketTypeName
+	updated.TicketTypePrice = ticket.TicketTypePrice
+	updated.Currency = ticket.Currency
+	updated.Section = ticket.Section
+	updated.Perks = ticket.Perks
+	updated.BadgeLabel = ticket.BadgeLabel
+
+	if err := tx.Commit(ctx); err != nil {
+		return domain.Ticket{}, fmt.Errorf("commit cancel issued ticket tx: %w", err)
 	}
 	return updated, nil
 }
@@ -902,11 +1081,13 @@ func (r *PostgresTicketRepository) CheckInByQRToken(ctx context.Context, qrToken
 	defer rollbackTx(ctx, tx)
 
 	row := tx.QueryRow(ctx, `
-		SELECT t.id, t.event_id, t.ticket_type_id, tt.name, tt.section, tt.perks, tt.badge_label,
+		SELECT t.id, t.event_id, t.ticket_type_id, tt.name, tt.price_minor, tt.currency, tt.section, tt.perks, tt.badge_label,
 		       t.user_id, t.idempotency_key, t.attendee_name, t.attendee_email,
 		       t.attendee_company, t.attendee_title, t.payment_id, t.payment_channel,
 		       t.issued_by_user_id, t.promo_code_id, t.discount_minor, t.final_price_minor,
-		       t.status, t.qr_token, t.checked_in_at, t.created_at, t.updated_at
+		       t.status, t.qr_token, t.checked_in_at,
+		       t.cancelled_at, t.cancelled_by_user_id, t.cancellation_reason, t.refund_id,
+		       t.created_at, t.updated_at
 		FROM tickets t
 		JOIN ticket_types tt ON tt.id = t.ticket_type_id
 		WHERE t.qr_token = $1
@@ -1048,11 +1229,13 @@ func (r *PostgresTicketRepository) UpdateDeskAttendee(ctx context.Context, param
 	defer rollbackTx(ctx, tx)
 
 	row := tx.QueryRow(ctx, `
-		SELECT t.id, t.event_id, t.ticket_type_id, tt.name, tt.section, tt.perks, tt.badge_label,
+		SELECT t.id, t.event_id, t.ticket_type_id, tt.name, tt.price_minor, tt.currency, tt.section, tt.perks, tt.badge_label,
 		       t.user_id, t.idempotency_key, t.attendee_name, t.attendee_email,
 		       t.attendee_company, t.attendee_title, t.payment_id, t.payment_channel,
 		       t.issued_by_user_id, t.promo_code_id, t.discount_minor, t.final_price_minor,
-		       t.status, t.qr_token, t.checked_in_at, t.created_at, t.updated_at
+		       t.status, t.qr_token, t.checked_in_at,
+		       t.cancelled_at, t.cancelled_by_user_id, t.cancellation_reason, t.refund_id,
+		       t.created_at, t.updated_at
 		FROM tickets t
 		JOIN ticket_types tt ON tt.id = t.ticket_type_id
 		WHERE t.id = $1
@@ -1092,7 +1275,9 @@ func (r *PostgresTicketRepository) UpdateDeskAttendee(ctx context.Context, param
 		          attendee_name, attendee_email, attendee_company, attendee_title,
 		          payment_id, payment_channel, issued_by_user_id,
 		          promo_code_id, discount_minor, final_price_minor,
-		          status, qr_token, checked_in_at, created_at, updated_at
+		          status, qr_token, checked_in_at,
+		          cancelled_at, cancelled_by_user_id, cancellation_reason, refund_id,
+		          created_at, updated_at
 	`, ticket.ID, nextName, nextCompany, nextTitle)
 
 	updated, err := scanTicket(updatedRow)
@@ -1100,6 +1285,8 @@ func (r *PostgresTicketRepository) UpdateDeskAttendee(ctx context.Context, param
 		return domain.Ticket{}, fmt.Errorf("update ticket attendee profile: %w", err)
 	}
 	updated.TicketTypeName = ticket.TicketTypeName
+	updated.TicketTypePrice = ticket.TicketTypePrice
+	updated.Currency = ticket.Currency
 	updated.Section = ticket.Section
 	updated.Perks = ticket.Perks
 	updated.BadgeLabel = ticket.BadgeLabel
@@ -1121,11 +1308,13 @@ func (r *PostgresTicketRepository) GetOrPrintDeskBadge(ctx context.Context, tick
 	defer rollbackTx(ctx, tx)
 
 	row := tx.QueryRow(ctx, `
-		SELECT t.id, t.event_id, t.ticket_type_id, tt.name, tt.section, tt.perks, tt.badge_label,
+		SELECT t.id, t.event_id, t.ticket_type_id, tt.name, tt.price_minor, tt.currency, tt.section, tt.perks, tt.badge_label,
 		       t.user_id, t.idempotency_key, t.attendee_name, t.attendee_email,
 		       t.attendee_company, t.attendee_title, t.payment_id, t.payment_channel,
 		       t.issued_by_user_id, t.promo_code_id, t.discount_minor, t.final_price_minor,
-		       t.status, t.qr_token, t.checked_in_at, t.created_at, t.updated_at
+		       t.status, t.qr_token, t.checked_in_at,
+		       t.cancelled_at, t.cancelled_by_user_id, t.cancellation_reason, t.refund_id,
+		       t.created_at, t.updated_at
 		FROM tickets t
 		JOIN ticket_types tt ON tt.id = t.ticket_type_id
 		WHERE t.id = $1
@@ -1312,7 +1501,9 @@ func (r *PostgresTicketRepository) CreateWalkInTicket(ctx context.Context, param
 		          attendee_name, attendee_email, attendee_company, attendee_title,
 		          payment_id, payment_channel, issued_by_user_id,
 		          promo_code_id, discount_minor, final_price_minor,
-		          status, qr_token, checked_in_at, created_at, updated_at
+		          status, qr_token, checked_in_at,
+		          cancelled_at, cancelled_by_user_id, cancellation_reason, refund_id,
+		          created_at, updated_at
 	`, ticketID, params.EventID, params.TicketTypeID, params.OperatorUserID, params.IdempotencyKey,
 		params.AttendeeName, params.AttendeeEmail, params.AttendeeCompany, params.AttendeeTitle,
 		string(params.PaymentMethod), params.OperatorUserID, tt.PriceMinor, string(status), qrToken, checkedInAt)
@@ -1341,6 +1532,8 @@ func (r *PostgresTicketRepository) CreateWalkInTicket(ctx context.Context, param
 	}
 
 	ticket.TicketTypeName = tt.Name
+	ticket.TicketTypePrice = tt.PriceMinor
+	ticket.Currency = tt.Currency
 	ticket.Section = tt.Section
 	ticket.Perks = tt.Perks
 	ticket.BadgeLabel = tt.BadgeLabel
@@ -1451,7 +1644,9 @@ func (r *PostgresTicketRepository) IssueExhibitorPass(ctx context.Context, param
 		          attendee_name, attendee_email, attendee_company, attendee_title,
 		          payment_id, payment_channel, issued_by_user_id,
 		          promo_code_id, discount_minor, final_price_minor,
-		          status, qr_token, checked_in_at, created_at, updated_at
+		          status, qr_token, checked_in_at,
+		          cancelled_at, cancelled_by_user_id, cancellation_reason, refund_id,
+		          created_at, updated_at
 	`, ticketID, params.EventID, tt.ID, params.ExhibitorID, params.IdempotencyKey,
 		params.AttendeeName, params.AttendeeEmail, params.AttendeeCompany, params.AttendeeTitle,
 		string(domain.PaymentChannelFree), params.ExhibitorID, string(domain.TicketStatusIssued), qrToken)
@@ -1479,6 +1674,8 @@ func (r *PostgresTicketRepository) IssueExhibitorPass(ctx context.Context, param
 	}
 
 	ticket.TicketTypeName = tt.Name
+	ticket.TicketTypePrice = tt.PriceMinor
+	ticket.Currency = tt.Currency
 	ticket.Section = tt.Section
 	ticket.Perks = tt.Perks
 	ticket.BadgeLabel = tt.BadgeLabel
@@ -1522,11 +1719,13 @@ func ticketToDeskBadge(ticket domain.Ticket, reprint bool) domain.DeskBadge {
 
 func getTicketByIdempotencyKeyTx(ctx context.Context, tx pgx.Tx, key string) (domain.Ticket, error) {
 	row := tx.QueryRow(ctx, `
-		SELECT t.id, t.event_id, t.ticket_type_id, tt.name, tt.section, tt.perks, tt.badge_label,
+		SELECT t.id, t.event_id, t.ticket_type_id, tt.name, tt.price_minor, tt.currency, tt.section, tt.perks, tt.badge_label,
 		       t.user_id, t.idempotency_key, t.attendee_name, t.attendee_email,
 		       t.attendee_company, t.attendee_title, t.payment_id, t.payment_channel,
 		       t.issued_by_user_id, t.promo_code_id, t.discount_minor, t.final_price_minor,
-		       t.status, t.qr_token, t.checked_in_at, t.created_at, t.updated_at
+		       t.status, t.qr_token, t.checked_in_at,
+		       t.cancelled_at, t.cancelled_by_user_id, t.cancellation_reason, t.refund_id,
+		       t.created_at, t.updated_at
 		FROM tickets t
 		JOIN ticket_types tt ON tt.id = t.ticket_type_id
 		WHERE t.idempotency_key = $1
@@ -1636,6 +1835,10 @@ func scanTicket(row rowScanner) (domain.Ticket, error) {
 		&status,
 		&t.QRToken,
 		&t.CheckedInAt,
+		&t.CancelledAt,
+		&t.CancelledByUserID,
+		&t.CancellationReason,
+		&t.RefundID,
 		&t.CreatedAt,
 		&t.UpdatedAt,
 	); err != nil {
@@ -1657,6 +1860,8 @@ func scanTicketWithTypeMetadata(row rowScanner) (domain.Ticket, error) {
 		&t.EventID,
 		&t.TicketTypeID,
 		&t.TicketTypeName,
+		&t.TicketTypePrice,
+		&t.Currency,
 		&t.Section,
 		&rawPerks,
 		&t.BadgeLabel,
@@ -1675,6 +1880,10 @@ func scanTicketWithTypeMetadata(row rowScanner) (domain.Ticket, error) {
 		&status,
 		&t.QRToken,
 		&t.CheckedInAt,
+		&t.CancelledAt,
+		&t.CancelledByUserID,
+		&t.CancellationReason,
+		&t.RefundID,
 		&t.CreatedAt,
 		&t.UpdatedAt,
 	); err != nil {

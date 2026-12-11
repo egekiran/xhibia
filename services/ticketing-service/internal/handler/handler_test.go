@@ -44,6 +44,14 @@ func (mockPayments) CreatePaymentIntent(_ context.Context, _ grpcclient.PaymentI
 func (mockPayments) GetPaymentStatus(_ context.Context, paymentID uuid.UUID) (grpcclient.PaymentResult, error) {
 	return grpcclient.PaymentResult{PaymentID: paymentID, Status: paymentv1.PaymentStatus_PAID}, nil
 }
+func (mockPayments) RefundPayment(_ context.Context, input grpcclient.RefundPaymentInput) (grpcclient.RefundPaymentResult, error) {
+	return grpcclient.RefundPaymentResult{
+		RefundID:            "re_http_" + input.TransactionID.String()[:8],
+		Status:              "refunded",
+		RefundedAmountMinor: 10000,
+		Currency:            "TRY",
+	}, nil
+}
 
 type simpleCheckin struct {
 	mu    sync.Mutex
@@ -75,6 +83,13 @@ func (c *simpleCheckin) MarkCheckedIn(_ context.Context, qr string, _ time.Durat
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.done[qr] = true
+	return nil
+}
+func (c *simpleCheckin) ClearCheckIn(_ context.Context, qr string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.done, qr)
+	delete(c.locks, qr)
 	return nil
 }
 
@@ -305,6 +320,8 @@ func (r *simpleRepo) ReserveAndCreateTicket(_ context.Context, params repository
 		EventID:         params.EventID,
 		TicketTypeID:    tt.ID,
 		TicketTypeName:  tt.Name,
+		TicketTypePrice: tt.PriceMinor,
+		Currency:        tt.Currency,
 		Section:         tt.Section,
 		Perks:           tt.Perks,
 		BadgeLabel:      tt.BadgeLabel,
@@ -324,11 +341,23 @@ func (r *simpleRepo) ReserveAndCreateTicket(_ context.Context, params repository
 	r.tickets[id] = t
 	return repository.ReserveTicketResult{Ticket: t, TicketType: tt, FinalPriceMinor: finalPriceMinor}, nil
 }
-func (r *simpleRepo) SetPaymentID(_ context.Context, id, _ uuid.UUID) (domain.Ticket, error) {
-	return r.tickets[id], nil
+func (r *simpleRepo) SetPaymentID(_ context.Context, id, paymentID uuid.UUID) (domain.Ticket, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	t := r.tickets[id]
+	pid := paymentID
+	t.PaymentID = &pid
+	r.tickets[id] = t
+	return t, nil
 }
 func (r *simpleRepo) GetTicketByID(_ context.Context, id uuid.UUID) (domain.Ticket, error) {
-	return r.tickets[id], nil
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	t, ok := r.tickets[id]
+	if !ok {
+		return domain.Ticket{}, domain.ErrNotFound
+	}
+	return t, nil
 }
 func (r *simpleRepo) ListUserTickets(_ context.Context, userID uuid.UUID) ([]domain.Ticket, error) {
 	r.mu.Lock()
@@ -341,11 +370,66 @@ func (r *simpleRepo) ListUserTickets(_ context.Context, userID uuid.UUID) ([]dom
 	}
 	return out, nil
 }
-func (r *simpleRepo) MarkTicketIssued(_ context.Context, id uuid.UUID, _ func(uuid.UUID, uuid.UUID) (string, error)) (domain.Ticket, bool, error) {
-	return r.tickets[id], true, nil
+func (r *simpleRepo) MarkTicketIssued(_ context.Context, id uuid.UUID, gen func(uuid.UUID, uuid.UUID) (string, error)) (domain.Ticket, bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	t, ok := r.tickets[id]
+	if !ok {
+		return domain.Ticket{}, false, domain.ErrNotFound
+	}
+	if t.Status == domain.TicketStatusIssued {
+		return t, false, nil
+	}
+	tok, err := gen(t.ID, t.EventID)
+	if err != nil {
+		return domain.Ticket{}, false, err
+	}
+	t.Status = domain.TicketStatusIssued
+	t.QRToken = &tok
+	r.tickets[id] = t
+	r.byQR[tok] = id
+	return t, true, nil
 }
 func (r *simpleRepo) CancelTicketAndReleaseQuota(_ context.Context, id uuid.UUID) (domain.Ticket, error) {
 	return r.tickets[id], nil
+}
+func (r *simpleRepo) CancelIssuedTicket(_ context.Context, params repository.CancelIssuedTicketParams) (domain.Ticket, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	t, ok := r.tickets[params.TicketID]
+	if !ok {
+		return domain.Ticket{}, domain.ErrNotFound
+	}
+	switch t.Status {
+	case domain.TicketStatusCancelled:
+		return domain.Ticket{}, domain.ErrTicketAlreadyCancelled
+	case domain.TicketStatusCheckedIn:
+		return domain.Ticket{}, domain.ErrCannotCancelCheckedInTicket
+	case domain.TicketStatusIssued:
+	default:
+		return domain.Ticket{}, domain.ErrInvalidState
+	}
+	tt := r.ticketTypes[t.TicketTypeID]
+	if tt.SoldCount > 0 {
+		tt.SoldCount--
+		tt.Remaining = tt.Quota - tt.SoldCount
+		r.ticketTypes[tt.ID] = tt
+	}
+	if t.PromoCodeID != nil {
+		if p, exists := r.promoCodes[*t.PromoCodeID]; exists && p.UsedCount > 0 {
+			p.UsedCount--
+			r.promoCodes[p.ID] = p
+		}
+	}
+	now := time.Now().UTC()
+	by := params.CancelledByUserID
+	t.Status = domain.TicketStatusCancelled
+	t.CancelledAt = &now
+	t.CancelledByUserID = &by
+	t.CancellationReason = params.Reason
+	t.RefundID = params.RefundID
+	r.tickets[t.ID] = t
+	return t, nil
 }
 func (r *simpleRepo) CheckInByQRToken(_ context.Context, qr string, eventID uuid.UUID) (domain.CheckinBadge, error) {
 	r.mu.Lock()
@@ -544,6 +628,8 @@ func (r *simpleRepo) CreateWalkInTicket(_ context.Context, params repository.Cre
 		EventID:         params.EventID,
 		TicketTypeID:    tt.ID,
 		TicketTypeName:  tt.Name,
+		TicketTypePrice: tt.PriceMinor,
+		Currency:        tt.Currency,
 		Section:         tt.Section,
 		Perks:           tt.Perks,
 		BadgeLabel:      tt.BadgeLabel,
@@ -1163,5 +1249,98 @@ func TestPromoCodeEndpoints(t *testing.T) {
 	router.ServeHTTP(rec, reqValInactive)
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "promo_inactive") {
 		t.Fatalf("expected 400 promo_inactive, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestCancelTicketEndpointHTTPAndRBAC(t *testing.T) {
+	priv, pubPEM := generateTestRSA(t)
+	verifier := auth.NewVerifier("xhibia-auth", "", pubPEM, time.Hour, 2*time.Second)
+
+	repo := &simpleRepo{
+		ticketTypes:     make(map[uuid.UUID]domain.TicketType),
+		eventCapacities: make(map[uuid.UUID]int),
+		promoCodes:      make(map[uuid.UUID]domain.PromoCode),
+		tickets:         make(map[uuid.UUID]domain.Ticket),
+		byQR:            make(map[string]uuid.UUID),
+	}
+	svc := service.NewTicketingService(repo, mockPayments{}, noopPublisher{}, &simpleCheckin{
+		locks: make(map[string]bool),
+		done:  make(map[string]bool),
+	}, "secret", nil)
+	h := handler.NewHandler(svc, okPinger{}, okPinger{}, okPinger{}, nil)
+	router := handler.NewRouter(h, verifier, metrics.New())
+
+	eventID := uuid.New()
+	orgToken := signTestJWT(t, priv, uuid.New(), domain.RoleOrganizer, &eventID)
+	ownerToken := signTestJWT(t, priv, uuid.New(), domain.RoleVisitor, nil)
+	otherVisitorToken := signTestJWT(t, priv, uuid.New(), domain.RoleVisitor, nil)
+
+	// Create paid tier
+	ttBody := mustMarshal(t, map[string]any{
+		"event_id":    eventID.String(),
+		"name":        "Paid Tier",
+		"price_minor": 10000,
+		"currency":    "TRY",
+		"quota":       5,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/tickets/types", bytes.NewReader(ttBody))
+	req.Header.Set("Authorization", "Bearer "+orgToken)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	var ttResp struct {
+		Data domain.TicketType `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &ttResp)
+
+	// Purchase & finalize paid ticket
+	buyBody := mustMarshal(t, map[string]any{
+		"event_id":        eventID.String(),
+		"ticket_type_id":  ttResp.Data.ID.String(),
+		"attendee_name":   "Alice",
+		"attendee_email":  "alice@xhibia.test",
+		"idempotency_key": "http-cancel-buy-1",
+	})
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/tickets/purchase", bytes.NewReader(buyBody))
+	req.Header.Set("Authorization", "Bearer "+ownerToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	var buyResp struct {
+		Data domain.Ticket `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &buyResp)
+
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/tickets/"+buyResp.Data.ID.String()+"/finalize", nil)
+	req.Header.Set("Authorization", "Bearer "+ownerToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 finalize, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Other visitor -> 403 forbidden
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/tickets/"+buyResp.Data.ID.String()+"/cancel", bytes.NewReader(mustMarshal(t, map[string]any{"reason": "hack"})))
+	req.Header.Set("Authorization", "Bearer "+otherVisitorToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for other visitor, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Owner cancels -> 200 with refund_id
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/tickets/"+buyResp.Data.ID.String()+"/cancel", bytes.NewReader(mustMarshal(t, map[string]any{"reason": "Cannot attend"})))
+	req.Header.Set("Authorization", "Bearer "+ownerToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"status":"cancelled"`) || !strings.Contains(rec.Body.String(), `"re_http_`) {
+		t.Fatalf("expected 200 cancelled with refund_id, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Repeat cancel -> 409 ticket_already_cancelled
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/tickets/"+buyResp.Data.ID.String()+"/cancel", nil)
+	req.Header.Set("Authorization", "Bearer "+ownerToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "ticket_already_cancelled") {
+		t.Fatalf("expected 409 ticket_already_cancelled, got %d: %s", rec.Code, rec.Body.String())
 	}
 }

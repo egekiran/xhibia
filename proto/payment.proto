@@ -16,6 +16,7 @@ service PaymentService {
   rpc CreatePaymentIntent(CreatePaymentIntentRequest) returns (PaymentResponse);
   rpc ConfirmPayment(ConfirmPaymentRequest) returns (PaymentResponse);
   rpc GetPaymentStatus(GetPaymentStatusRequest) returns (PaymentResponse);
+  rpc RefundPayment(RefundPaymentRequest) returns (RefundPaymentResponse);
 }
 
 message CreatePaymentIntentRequest {
@@ -45,4 +46,17 @@ message PaymentResponse {
   PaymentStatus status = 6;
   string failure_reason = 7;
   string created_at = 8;
+}
+
+message RefundPaymentRequest {
+  string transaction_id = 1;
+  string idempotency_key = 2;
+  string reason = 3;
+}
+
+message RefundPaymentResponse {
+  string refund_id = 1;
+  string status = 2;
+  int64 refunded_amount_minor = 3;
+  string currency = 4;
 }

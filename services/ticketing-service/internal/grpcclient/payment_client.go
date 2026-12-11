@@ -26,6 +26,19 @@ type PaymentResult struct {
 	FailureReason string
 }
 
+type RefundPaymentInput struct {
+	TransactionID  uuid.UUID
+	IdempotencyKey string
+	Reason         string
+}
+
+type RefundPaymentResult struct {
+	RefundID            string
+	Status              string
+	RefundedAmountMinor int64
+	Currency            string
+}
+
 type PaymentClient struct {
 	conn    *grpc.ClientConn
 	client  paymentv1.PaymentServiceClient
@@ -87,6 +100,27 @@ func (c *PaymentClient) GetPaymentStatus(ctx context.Context, paymentID uuid.UUI
 	}
 
 	return parsePaymentResponse(resp)
+}
+
+func (c *PaymentClient) RefundPayment(ctx context.Context, input RefundPaymentInput) (RefundPaymentResult, error) {
+	rpcCtx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+
+	resp, err := c.client.RefundPayment(rpcCtx, &paymentv1.RefundPaymentRequest{
+		TransactionId:  input.TransactionID.String(),
+		IdempotencyKey: input.IdempotencyKey,
+		Reason:         input.Reason,
+	})
+	if err != nil {
+		return RefundPaymentResult{}, fmt.Errorf("gRPC RefundPayment: %w", err)
+	}
+
+	return RefundPaymentResult{
+		RefundID:            resp.GetRefundId(),
+		Status:              resp.GetStatus(),
+		RefundedAmountMinor: resp.GetRefundedAmountMinor(),
+		Currency:            resp.GetCurrency(),
+	}, nil
 }
 
 func parsePaymentResponse(resp *paymentv1.PaymentResponse) (PaymentResult, error) {

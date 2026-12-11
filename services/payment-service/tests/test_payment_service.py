@@ -92,3 +92,57 @@ async def test_confirm_payment_fails_for_0000_and_blocks_retry_on_failed_payment
     with pytest.raises(InvalidPaymentStateError):
         async with session_factory() as session:
             await PaymentService(session).confirm_payment(created.id, "4242")
+
+
+async def test_refund_payment_transitions_paid_to_refunded_and_is_idempotent(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    payload = CreatePaymentIntentInput(
+        idempotency_key=f"idem-{uuid4()}",
+        event_id=uuid4(),
+        order_id=uuid4(),
+        user_id=uuid4(),
+        amount_minor=20000,
+        currency="TRY",
+    )
+
+    async with session_factory() as session:
+        created = await PaymentService(session).create_payment_intent(payload)
+
+    # Cannot refund pending payment.
+    with pytest.raises(InvalidPaymentStateError):
+        async with session_factory() as session:
+            await PaymentService(session).refund_payment(
+                created.id, f"refund:{created.id}", "too early"
+            )
+
+    async with session_factory() as session:
+        await PaymentService(session).confirm_payment(created.id, "4242")
+
+    refund_key = f"refund:{created.id}"
+    async with session_factory() as session:
+        refunded = await PaymentService(session).refund_payment(
+            created.id, refund_key, "Customer requested cancellation"
+        )
+
+    assert refunded.status == PaymentStatus.REFUNDED
+    assert refunded.refund_id is not None and refunded.refund_id.startswith("re_")
+    assert refunded.refund_idempotency_key == refund_key
+    assert refunded.refund_reason == "Customer requested cancellation"
+    assert refunded.refunded_at is not None
+
+    # Idempotent replay with same key returns same refund_id.
+    async with session_factory() as session:
+        replay_same = await PaymentService(session).refund_payment(
+            created.id, refund_key, "Duplicate retry"
+        )
+    assert replay_same.refund_id == refunded.refund_id
+    assert replay_same.status == PaymentStatus.REFUNDED
+
+    # Already-refunded transaction with a different key also returns existing refund cleanly.
+    async with session_factory() as session:
+        replay_other_key = await PaymentService(session).refund_payment(
+            created.id, f"refund-alt:{created.id}", "Another retry"
+        )
+    assert replay_other_key.refund_id == refunded.refund_id
+    assert replay_other_key.status == PaymentStatus.REFUNDED

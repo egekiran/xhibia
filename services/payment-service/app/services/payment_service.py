@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import re
-from uuid import UUID
+from datetime import UTC, datetime
+from uuid import UUID, uuid4
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -98,6 +99,61 @@ class PaymentService:
             self.assert_can_access_payment(payment, auth)
 
         return payment
+
+    async def refund_payment(
+        self,
+        transaction_id: UUID,
+        idempotency_key: str,
+        reason: str | None = None,
+    ) -> Payment:
+        normalized_key = idempotency_key.strip()
+        if not normalized_key or len(normalized_key) > 255:
+            raise InvalidPaymentInputError(
+                "idempotency_key must be non-empty and at most 255 characters."
+            )
+
+        normalized_reason: str | None = None
+        if reason is not None:
+            stripped_reason = reason.strip()
+            if len(stripped_reason) > 255:
+                raise InvalidPaymentInputError("reason must be at most 255 characters.")
+            normalized_reason = stripped_reason or None
+
+        async with self._session.begin():
+            existing_by_key = await self._repository.get_by_refund_idempotency_key(normalized_key)
+            if existing_by_key is not None:
+                if existing_by_key.id != transaction_id:
+                    raise InvalidPaymentInputError(
+                        "idempotency_key already used for a different transaction."
+                    )
+                return existing_by_key
+
+            payment = await self._repository.get_by_id(transaction_id, for_update=True)
+            if payment is None:
+                raise PaymentNotFoundError(f"Payment [{transaction_id}] not found.")
+
+            if payment.status == PaymentStatus.REFUNDED:
+                return payment
+
+            if payment.status != PaymentStatus.PAID:
+                raise InvalidPaymentStateError(
+                    f"Cannot refund payment in '{payment.status.value}' status."
+                )
+
+            payment.status = PaymentStatus.REFUNDED
+            payment.refund_id = f"re_{uuid4().hex[:24]}"
+            payment.refund_idempotency_key = normalized_key
+            payment.refund_reason = normalized_reason
+            payment.refunded_at = datetime.now(UTC)
+
+            try:
+                async with self._session.begin_nested():
+                    return await self._repository.save(payment)
+            except IntegrityError:
+                existing = await self._repository.get_by_refund_idempotency_key(normalized_key)
+                if existing is not None and existing.id == transaction_id:
+                    return existing
+                raise
 
     @staticmethod
     def assert_can_access_payment(payment: Payment, auth: AuthContext) -> None:

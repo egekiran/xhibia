@@ -54,3 +54,10 @@ func (s *RedisCheckinStore) MarkCheckedIn(ctx context.Context, qrToken string, t
 	}
 	return nil
 }
+
+func (s *RedisCheckinStore) ClearCheckIn(ctx context.Context, qrToken string) error {
+	if err := s.client.Del(ctx, checkinDonePrefix+qrToken, checkinLockPrefix+qrToken).Err(); err != nil {
+		return fmt.Errorf("redis del checkin keys: %w", err)
+	}
+	return nil
+}

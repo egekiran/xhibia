@@ -7,7 +7,12 @@ import signal
 from aiohttp import web
 
 from app.config import Settings, get_settings
-from app.consumer import ExhibitorProvisionedHandler, RabbitMQConsumer, TicketIssuedHandler
+from app.consumer import (
+    ExhibitorProvisionedHandler,
+    RabbitMQConsumer,
+    TicketCancelledHandler,
+    TicketIssuedHandler,
+)
 from app.mailer import TicketMailer
 from app.pdf_generator import TicketPdfGenerator
 
@@ -54,7 +59,17 @@ async def run_worker(settings: Settings) -> None:
         max_retries=settings.rabbitmq_max_delivery_retries,
         retry_delay_seconds=settings.rabbitmq_retry_delay_seconds,
     )
-    consumer = RabbitMQConsumer(settings, handler, exhibitor_handler=exhibitor_handler)
+    cancelled_handler = TicketCancelledHandler(
+        mailer=mailer,
+        max_retries=settings.rabbitmq_max_delivery_retries,
+        retry_delay_seconds=settings.rabbitmq_retry_delay_seconds,
+    )
+    consumer = RabbitMQConsumer(
+        settings,
+        handler,
+        exhibitor_handler=exhibitor_handler,
+        cancelled_handler=cancelled_handler,
+    )
 
     health_app = create_health_app(consumer)
     runner = web.AppRunner(health_app)

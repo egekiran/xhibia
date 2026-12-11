@@ -54,6 +54,7 @@ func NewRouter(h *Handler, verifier *auth.Verifier, m *metrics.Metrics) http.Han
 
 			r.Post("/tickets/purchase", h.PurchaseTicket)
 			r.Post("/tickets/{ticket_id}/finalize", h.FinalizeTicket)
+			r.Post("/tickets/{ticket_id}/cancel", h.CancelTicket)
 			r.Get("/tickets/my", h.ListMyTickets)
 
 			r.With(auth.RequireRoles(domain.RoleKiosk, domain.RoleOrganizer, domain.RoleSuperAdmin)).

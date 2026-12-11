@@ -105,3 +105,30 @@ class PaymentGrpcServicer(payment_pb2_grpc.PaymentServiceServicer):
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
         except PaymentNotFoundError as exc:
             await context.abort(grpc.StatusCode.NOT_FOUND, str(exc))
+
+    async def RefundPayment(
+        self,
+        request: payment_pb2.RefundPaymentRequest,
+        context: grpc.aio.ServicerContext,
+    ) -> payment_pb2.RefundPaymentResponse:
+        try:
+            transaction_id = _parse_uuid(request.transaction_id, "transaction_id")
+            async with self._session_factory() as session:
+                service = PaymentService(session)
+                payment = await service.refund_payment(
+                    transaction_id=transaction_id,
+                    idempotency_key=request.idempotency_key,
+                    reason=request.reason or None,
+                )
+                return payment_pb2.RefundPaymentResponse(
+                    refund_id=payment.refund_id or "",
+                    status=payment.status.value,
+                    refunded_amount_minor=payment.amount_minor,
+                    currency=payment.currency,
+                )
+        except InvalidPaymentInputError as exc:
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
+        except PaymentNotFoundError as exc:
+            await context.abort(grpc.StatusCode.NOT_FOUND, str(exc))
+        except InvalidPaymentStateError as exc:
+            await context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(exc))

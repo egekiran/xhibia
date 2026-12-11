@@ -200,6 +200,7 @@ export interface Ticket {
   event_id: string
   ticket_type_id: string
   ticket_type_name?: string
+  currency?: string
   section?: string | null
   perks?: string[]
   badge_label?: string | null
@@ -218,8 +219,17 @@ export interface Ticket {
   status: TicketStatus
   qr_token: string | null
   checked_in_at: string | null
+  cancelled_at?: string | null
+  cancelled_by_user_id?: string | null
+  cancellation_reason?: string | null
+  refund_id?: string | null
   created_at: string
   updated_at: string
+}
+
+export interface CancelTicketResult extends Ticket {
+  refunded_amount_minor: number
+  refund_status?: string
 }
 
 export interface DeskAttendee {

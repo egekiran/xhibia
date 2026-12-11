@@ -1,21 +1,24 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { QrCode, Ticket as TicketIcon } from 'lucide-vue-next'
+import { CheckCircle2, QrCode, Ticket as TicketIcon, XCircle } from 'lucide-vue-next'
 import { extractApiErrorMessage } from '@/api/client'
 import { ticketingApi } from '@/api/services'
 import BaseModal from '@/components/BaseModal.vue'
+import CancelTicketModal from '@/components/CancelTicketModal.vue'
 import QrCodeCanvas from '@/components/QrCodeCanvas.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
-import type { Ticket } from '@/types/api'
-import { formatDateTime } from '@/utils/format'
+import type { CancelTicketResult, Ticket } from '@/types/api'
+import { formatDateTime, formatMoney } from '@/utils/format'
 
 const { t } = useI18n()
 
 const tickets = ref<Ticket[]>([])
 const loading = ref(true)
 const errorMessage = ref<string | null>(null)
+const notice = ref<{ title: string; detail: string } | null>(null)
 const selectedTicket = ref<Ticket | null>(null)
+const cancellingTicket = ref<Ticket | null>(null)
 
 async function loadTickets(): Promise<void> {
   loading.value = true
@@ -29,6 +32,22 @@ async function loadTickets(): Promise<void> {
   }
 }
 
+async function handleTicketCancelled(result: CancelTicketResult): Promise<void> {
+  const detail =
+    result.refunded_amount_minor > 0 && result.refund_id
+      ? t('myTickets.cancelSuccessRefundDetail', {
+          amount: formatMoney(result.refunded_amount_minor, result.currency || 'TRY'),
+          refundId: result.refund_id,
+        })
+      : t('myTickets.cancelSuccessDetail')
+
+  notice.value = {
+    title: t('myTickets.cancelSuccessTitle'),
+    detail,
+  }
+  await loadTickets()
+}
+
 onMounted(loadTickets)
 </script>
 
@@ -39,6 +58,27 @@ onMounted(loadTickets)
       <p class="mt-1 text-sm text-slate-500">
         {{ t('myTickets.subtitle') }}
       </p>
+    </div>
+
+    <div
+      v-if="notice"
+      role="status"
+      class="mt-6 flex items-start justify-between gap-3 rounded-md border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900"
+    >
+      <div class="flex items-start gap-2.5">
+        <CheckCircle2 class="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
+        <div>
+          <p class="font-semibold">{{ notice.title }}</p>
+          <p class="text-xs text-emerald-800">{{ notice.detail }}</p>
+        </div>
+      </div>
+      <button
+        type="button"
+        class="text-xs font-medium text-emerald-700 hover:text-emerald-900 cursor-pointer"
+        @click="notice = null"
+      >
+        {{ t('common.dismiss') }}
+      </button>
     </div>
 
     <div
@@ -112,12 +152,18 @@ onMounted(loadTickets)
             <template v-if="ticket.checked_in_at">
               · {{ t('myTickets.checkedInAt', { date: formatDateTime(ticket.checked_in_at) }) }}
             </template>
+            <template v-if="ticket.cancelled_at">
+              · {{ t('myTickets.cancelledAt', { date: formatDateTime(ticket.cancelled_at) }) }}
+            </template>
+            <template v-if="ticket.refund_id">
+              · {{ t('myTickets.refundIdTag', { id: ticket.refund_id }) }}
+            </template>
           </p>
         </div>
 
-        <div class="flex items-center gap-2">
+        <div class="flex flex-wrap items-center gap-2">
           <button
-            v-if="ticket.qr_token"
+            v-if="ticket.qr_token && ticket.status !== 'cancelled'"
             type="button"
             class="inline-flex items-center gap-2 rounded-md border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-900 hover:bg-slate-50 cursor-pointer"
             @click="selectedTicket = ticket"
@@ -125,7 +171,21 @@ onMounted(loadTickets)
             <QrCode class="h-4 w-4" />
             <span>{{ t('myTickets.showQrPass') }}</span>
           </button>
-          <span v-else class="text-xs text-slate-400">{{ t('myTickets.noQrAvailable') }}</span>
+          <button
+            v-if="ticket.status === 'issued'"
+            type="button"
+            class="inline-flex items-center gap-1.5 rounded-md border border-rose-200 bg-white px-3 py-2 text-sm font-medium text-rose-700 hover:bg-rose-50 cursor-pointer"
+            @click="cancellingTicket = ticket"
+          >
+            <XCircle class="h-4 w-4" />
+            <span>{{ t('myTickets.cancelTicket') }}</span>
+          </button>
+          <span
+            v-if="(!ticket.qr_token || ticket.status === 'cancelled') && ticket.status !== 'issued'"
+            class="text-xs text-slate-400"
+          >
+            {{ t('myTickets.noQrAvailable') }}
+          </span>
         </div>
       </div>
     </div>
@@ -163,5 +223,14 @@ onMounted(loadTickets)
         </p>
       </div>
     </BaseModal>
+
+    <CancelTicketModal
+      :open="cancellingTicket !== null"
+      :ticket-id="cancellingTicket?.id ?? null"
+      :attendee-name="cancellingTicket?.attendee_name ?? ''"
+      :ticket-type-name="cancellingTicket?.ticket_type_name || t('myTickets.eventPass')"
+      @close="cancellingTicket = null"
+      @cancelled="handleTicketCancelled"
+    />
   </main>
 </template>

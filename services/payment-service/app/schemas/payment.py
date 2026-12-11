@@ -50,6 +50,9 @@ class PaymentResponseSchema(BaseModel):
     status: PaymentStatus
     card_last4: str | None
     failure_reason: str | None
+    refund_id: str | None = None
+    refund_reason: str | None = None
+    refunded_at: datetime | None = None
     created_at: datetime
     updated_at: datetime
 

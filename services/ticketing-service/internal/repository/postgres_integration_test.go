@@ -469,4 +469,66 @@ func TestPostgresQuotaLockingAndRedisCheckInIntegration(t *testing.T) {
 	if err != nil || reloadedPG20.UsedCount != 0 {
 		t.Fatalf("expected PG20 used_count restored to 0 after cancel, got %+v (%v)", reloadedPG20, err)
 	}
+
+	// Step 4B: CancelIssuedTicket releases both tier sold_count and promo used_count atomically,
+	// stores cancellation metadata, and blocks re-cancel or cancelling checked-in tickets.
+	resIssued, err := repo.ReserveAndCreateTicket(ctx, repository.ReserveTicketParams{
+		EventID:        promoEventID,
+		TicketTypeID:   promoTier.ID,
+		UserID:         uuid.New(),
+		IdempotencyKey: "pg-cancel-issued-1",
+		AttendeeName:   "Cancelable Buyer",
+		AttendeeEmail:  "cancelable@xhibia.test",
+		PromoCode:      "PG20",
+		GenerateQR:     func(id, _ uuid.UUID) (string, error) { return "qr_cancel_" + id.String(), nil },
+	})
+	if err != nil {
+		t.Fatalf("reserve for cancel issued test failed: %v", err)
+	}
+	issuedForCancel, _, err := repo.MarkTicketIssued(ctx, resIssued.Ticket.ID, func(id, _ uuid.UUID) (string, error) {
+		return "qr_cancel_" + id.String(), nil
+	})
+	if err != nil || issuedForCancel.QRToken == nil {
+		t.Fatalf("MarkTicketIssued failed: %v", err)
+	}
+
+	cancellerID := uuid.New()
+	cancelReason := "Attendee changed plans"
+	refundID := "re_pg_test_123"
+	cancelledIssued, err := repo.CancelIssuedTicket(ctx, repository.CancelIssuedTicketParams{
+		TicketID:          issuedForCancel.ID,
+		CancelledByUserID: cancellerID,
+		Reason:            &cancelReason,
+		RefundID:          &refundID,
+	})
+	if err != nil {
+		t.Fatalf("CancelIssuedTicket failed: %v", err)
+	}
+	if cancelledIssued.Status != domain.TicketStatusCancelled ||
+		cancelledIssued.CancelledAt == nil ||
+		cancelledIssued.CancelledByUserID == nil || *cancelledIssued.CancelledByUserID != cancellerID ||
+		cancelledIssued.CancellationReason == nil || *cancelledIssued.CancellationReason != cancelReason ||
+		cancelledIssued.RefundID == nil || *cancelledIssued.RefundID != refundID {
+		t.Fatalf("unexpected CancelIssuedTicket metadata: %+v", cancelledIssued)
+	}
+	reloadedPG20After, err := repo.GetPromoCodeByEventAndCode(ctx, promoEventID, "PG20")
+	if err != nil || reloadedPG20After.UsedCount != 0 {
+		t.Fatalf("expected PG20 used_count=0 after CancelIssuedTicket, got %+v (%v)", reloadedPG20After, err)
+	}
+	if _, err := repo.CancelIssuedTicket(ctx, repository.CancelIssuedTicketParams{
+		TicketID:          issuedForCancel.ID,
+		CancelledByUserID: cancellerID,
+	}); !errors.Is(err, domain.ErrTicketAlreadyCancelled) {
+		t.Fatalf("expected ErrTicketAlreadyCancelled on repeat cancel, got %v", err)
+	}
+	if _, err := repo.CheckInByQRToken(ctx, *issuedForCancel.QRToken, promoEventID); !errors.Is(err, domain.ErrInvalidState) {
+		t.Fatalf("expected ErrInvalidState checking in cancelled ticket, got %v", err)
+	}
+	// Checked-in ticket cannot be cancelled.
+	if _, err := repo.CancelIssuedTicket(ctx, repository.CancelIssuedTicketParams{
+		TicketID:          attendees[0].TicketID,
+		CancelledByUserID: cancellerID,
+	}); !errors.Is(err, domain.ErrCannotCancelCheckedInTicket) {
+		t.Fatalf("expected ErrCannotCancelCheckedInTicket on checked-in ticket, got %v", err)
+	}
 }

@@ -24,6 +24,11 @@ class PaymentRepository:
         result = await self._session.execute(stmt)
         return result.scalar_one_or_none()
 
+    async def get_by_refund_idempotency_key(self, idempotency_key: str) -> Payment | None:
+        stmt = select(Payment).where(Payment.refund_idempotency_key == idempotency_key)
+        result = await self._session.execute(stmt)
+        return result.scalar_one_or_none()
+
     async def add(self, payment: Payment) -> Payment:
         self._session.add(payment)
         await self._session.flush()

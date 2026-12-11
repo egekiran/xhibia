@@ -122,28 +122,40 @@ type EventCapacity struct {
 type Ticket struct {
 	ID              uuid.UUID    `json:"id"`
 	EventID         uuid.UUID    `json:"event_id"`
-	TicketTypeID    uuid.UUID    `json:"ticket_type_id"`
-	TicketTypeName  string       `json:"ticket_type_name,omitempty"`
-	Section         *string      `json:"section"`
-	Perks           []string     `json:"perks"`
-	BadgeLabel      *string      `json:"badge_label"`
-	UserID          uuid.UUID    `json:"user_id"`
-	IdempotencyKey  string       `json:"idempotency_key"`
-	AttendeeName    string       `json:"attendee_name"`
-	AttendeeEmail   string       `json:"attendee_email"`
-	AttendeeCompany *string      `json:"attendee_company"`
-	AttendeeTitle   *string      `json:"attendee_title"`
-	PaymentID       *uuid.UUID     `json:"payment_id"`
-	PaymentChannel  PaymentChannel `json:"payment_channel,omitempty"`
-	IssuedByUserID  *uuid.UUID     `json:"issued_by_user_id,omitempty"`
-	PromoCodeID     *uuid.UUID     `json:"promo_code_id,omitempty"`
-	DiscountMinor   int64          `json:"discount_minor"`
-	FinalPriceMinor *int64         `json:"final_price_minor,omitempty"`
-	Status          TicketStatus   `json:"status"`
-	QRToken         *string      `json:"qr_token"`
-	CheckedInAt     *time.Time   `json:"checked_in_at"`
-	CreatedAt       time.Time    `json:"created_at"`
-	UpdatedAt       time.Time    `json:"updated_at"`
+	TicketTypeID       uuid.UUID      `json:"ticket_type_id"`
+	TicketTypeName     string         `json:"ticket_type_name,omitempty"`
+	TicketTypePrice    int64          `json:"-"`
+	Currency           string         `json:"currency,omitempty"`
+	Section            *string        `json:"section"`
+	Perks              []string       `json:"perks"`
+	BadgeLabel         *string        `json:"badge_label"`
+	UserID             uuid.UUID      `json:"user_id"`
+	IdempotencyKey     string         `json:"idempotency_key"`
+	AttendeeName       string         `json:"attendee_name"`
+	AttendeeEmail      string         `json:"attendee_email"`
+	AttendeeCompany    *string        `json:"attendee_company"`
+	AttendeeTitle      *string        `json:"attendee_title"`
+	PaymentID          *uuid.UUID     `json:"payment_id"`
+	PaymentChannel     PaymentChannel `json:"payment_channel,omitempty"`
+	IssuedByUserID     *uuid.UUID     `json:"issued_by_user_id,omitempty"`
+	PromoCodeID        *uuid.UUID     `json:"promo_code_id,omitempty"`
+	DiscountMinor      int64          `json:"discount_minor"`
+	FinalPriceMinor    *int64         `json:"final_price_minor,omitempty"`
+	Status             TicketStatus   `json:"status"`
+	QRToken            *string        `json:"qr_token"`
+	CheckedInAt        *time.Time     `json:"checked_in_at"`
+	CancelledAt        *time.Time     `json:"cancelled_at,omitempty"`
+	CancelledByUserID  *uuid.UUID     `json:"cancelled_by_user_id,omitempty"`
+	CancellationReason *string        `json:"cancellation_reason,omitempty"`
+	RefundID           *string        `json:"refund_id,omitempty"`
+	CreatedAt          time.Time      `json:"created_at"`
+	UpdatedAt          time.Time      `json:"updated_at"`
+}
+
+type CancelTicketResult struct {
+	Ticket
+	RefundedAmountMinor int64  `json:"refunded_amount_minor"`
+	RefundStatus        string `json:"refund_status,omitempty"`
 }
 
 type CheckinBadge struct {
@@ -232,4 +244,19 @@ type TicketIssuedEvent struct {
 	AttendeeEmail  string    `json:"attendee_email"`
 	QRToken        string    `json:"qr_token"`
 	IssuedAt       time.Time `json:"issued_at"`
+}
+
+type TicketCancelledEvent struct {
+	EventType           string    `json:"event_type"`
+	TicketID            uuid.UUID `json:"ticket_id"`
+	EventID             uuid.UUID `json:"event_id"`
+	TicketTypeID        uuid.UUID `json:"ticket_type_id"`
+	TicketTypeName      string    `json:"ticket_type_name"`
+	AttendeeName        string    `json:"attendee_name"`
+	AttendeeEmail       string    `json:"attendee_email"`
+	RefundedAmountMinor int64     `json:"refunded_amount_minor"`
+	Currency            string    `json:"currency"`
+	RefundID            *string   `json:"refund_id"`
+	Reason              *string   `json:"reason"`
+	CancelledAt         time.Time `json:"cancelled_at"`
 }

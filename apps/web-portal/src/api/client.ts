@@ -142,6 +142,8 @@ const TRANSLATED_ERROR_CODES = new Set([
   'promo_expired',
   'promo_quota_exceeded',
   'duplicate_promo_code',
+  'ticket_already_cancelled',
+  'cannot_cancel_checked_in_ticket',
 ])
 
 export function extractApiErrorMessage(err: unknown, fallback?: string): string {

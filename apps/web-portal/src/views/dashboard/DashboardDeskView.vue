@@ -10,13 +10,16 @@ import {
   RefreshCw,
   Search,
   Ticket as TicketIcon,
+  XCircle,
 } from 'lucide-vue-next'
 import { deskApi, eventsApi, ticketingApi } from '@/api/services'
 import { extractApiErrorCode, extractApiErrorMessage } from '@/api/client'
 import BaseModal from '@/components/BaseModal.vue'
+import CancelTicketModal from '@/components/CancelTicketModal.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
 import { useAuthStore } from '@/stores/auth'
 import type {
+  CancelTicketResult,
   DeskAttendee,
   DeskBadge,
   EventItem,
@@ -108,6 +111,25 @@ const badgeModalOpen = ref(false)
 const activeBadge = ref<DeskBadge | null>(null)
 const activeBadgePdf = ref<GeneratedBadgePdf | null>(null)
 const badgeIframeRef = ref<HTMLIFrameElement | null>(null)
+
+// Cancel Ticket Modal state
+const cancellingAttendee = ref<DeskAttendee | null>(null)
+
+async function handleDeskTicketCancelled(result: CancelTicketResult): Promise<void> {
+  const detail =
+    result.refunded_amount_minor > 0 && result.refund_id
+      ? t('dashboardDesk.feedback.ticketCancelledRefundDetail', {
+          amount: formatMoney(result.refunded_amount_minor, result.currency || 'TRY'),
+          refundId: result.refund_id,
+        })
+      : t('dashboardDesk.feedback.ticketCancelledDetail')
+
+  bannerNotice.value = {
+    title: t('dashboardDesk.feedback.ticketCancelledTitle', { name: result.attendee_name }),
+    detail,
+  }
+  await Promise.all([loadAttendees(), loadTicketTypes()])
+}
 
 function generateRequestKey(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -691,6 +713,16 @@ onBeforeUnmount(() => {
                   </button>
 
                   <button
+                    v-if="attendee.status === 'issued'"
+                    type="button"
+                    class="inline-flex items-center gap-1 rounded-md border border-rose-200 bg-white px-2.5 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-50 cursor-pointer"
+                    @click="cancellingAttendee = attendee"
+                  >
+                    <XCircle class="h-3.5 w-3.5" />
+                    <span>{{ t('dashboardDesk.cancelTicket') }}</span>
+                  </button>
+
+                  <button
                     type="button"
                     :disabled="
                       attendee.status === 'cancelled' ||
@@ -1076,5 +1108,14 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </BaseModal>
+
+    <CancelTicketModal
+      :open="cancellingAttendee !== null"
+      :ticket-id="cancellingAttendee?.ticket_id ?? null"
+      :attendee-name="cancellingAttendee?.attendee_name ?? ''"
+      :ticket-type-name="cancellingAttendee?.ticket_type_name ?? ''"
+      @close="cancellingAttendee = null"
+      @cancelled="handleDeskTicketCancelled"
+    />
   </div>
 </template>

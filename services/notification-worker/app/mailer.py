@@ -8,7 +8,11 @@ from email.utils import formataddr
 import aiosmtplib
 
 from app.config import Settings
-from app.schemas import ExhibitorProvisionedPayload, TicketIssuedPayload
+from app.schemas import (
+    ExhibitorProvisionedPayload,
+    TicketCancelledPayload,
+    TicketIssuedPayload,
+)
 
 
 class TicketMailer:
@@ -25,6 +29,10 @@ class TicketMailer:
         self, payload: ExhibitorProvisionedPayload
     ) -> None:
         message = self._build_exhibitor_onboarding_message(payload)
+        await self._send_email(message)
+
+    async def send_ticket_cancelled_email(self, payload: TicketCancelledPayload) -> None:
+        message = self._build_ticket_cancelled_message(payload)
         await self._send_email(message)
 
     async def _send_email(self, message: EmailMessage) -> None:
@@ -305,6 +313,140 @@ class TicketMailer:
           </tr>
         </table>
         {credentials_html}
+      </div>
+    </div>
+  </body>
+</html>
+"""
+        msg.add_alternative(html_body, subtype="html")
+        return msg
+
+    def _build_ticket_cancelled_message(self, payload: TicketCancelledPayload) -> EmailMessage:
+        msg = EmailMessage()
+        msg["From"] = formataddr((self._settings.smtp_from_name, self._settings.smtp_from_email))
+        msg["To"] = payload.attendee_email
+
+        has_refund = payload.refunded_amount_minor > 0
+        formatted_refund = f"{payload.refunded_amount_minor / 100:.2f} {payload.currency}"
+
+        if has_refund:
+            msg["Subject"] = f"Ticket Cancelled & Refund Processed — {payload.ticket_type_name}"
+            subtitle = "Ticket cancellation and refund confirmation"
+            intro_plain = (
+                f"Your ticket ({payload.ticket_type_name}) has been cancelled and a refund of "
+                f"{formatted_refund} has been processed."
+            )
+            intro_html = (
+                f"Your ticket (<strong>{html.escape(payload.ticket_type_name)}</strong>) has been "
+                f"cancelled and a refund of <strong>{html.escape(formatted_refund)}</strong> "
+                "has been processed."
+            )
+        else:
+            msg["Subject"] = f"Ticket Cancelled — {payload.ticket_type_name}"
+            subtitle = "Ticket cancellation confirmation"
+            intro_plain = f"Your ticket ({payload.ticket_type_name}) has been cancelled."
+            intro_html = (
+                f"Your ticket (<strong>{html.escape(payload.ticket_type_name)}</strong>) "
+                "has been cancelled."
+            )
+
+        refund_plain = ""
+        if has_refund:
+            refund_plain = f"Refund Amount: {formatted_refund}\n"
+            if payload.refund_id:
+                refund_plain += f"Refund ID: {payload.refund_id}\n"
+
+        reason_plain = f"Reason: {payload.reason}\n" if payload.reason else ""
+        cancelled_at_plain = (
+            f"Cancelled At: {payload.cancelled_at.astimezone(UTC).strftime('%Y-%m-%d %H:%M UTC')}\n"
+            if payload.cancelled_at is not None
+            else ""
+        )
+
+        plain_body = (
+            f"Hello {payload.attendee_name},\n\n"
+            f"{intro_plain}\n\n"
+            f"Ticket Type: {payload.ticket_type_name}\n"
+            f"Ticket ID: {payload.ticket_id}\n"
+            f"{refund_plain}"
+            f"{reason_plain}"
+            f"{cancelled_at_plain}\n"
+            "Your previous QR code is no longer valid for event entry.\n\n"
+            "— Xhibia Platform\n"
+        )
+        msg.set_content(plain_body)
+
+        safe_name = html.escape(payload.attendee_name)
+        safe_type = html.escape(payload.ticket_type_name)
+        safe_ticket_id = html.escape(str(payload.ticket_id))
+
+        refund_rows = ""
+        if has_refund:
+            refund_rows += f"""
+          <tr>
+            <td style="padding: 6px 0; color: #64748b;">Refund Amount</td>
+            <td style="padding: 6px 0; font-weight: 600; color: #047857;">
+              {html.escape(formatted_refund)}
+            </td>
+          </tr>"""
+            if payload.refund_id:
+                refund_rows += f"""
+          <tr>
+            <td style="padding: 6px 0; color: #64748b;">Refund ID</td>
+            <td style="padding: 6px 0; font-family: monospace;">
+              {html.escape(payload.refund_id)}
+            </td>
+          </tr>"""
+
+        reason_row = (
+            f"""
+          <tr>
+            <td style="padding: 6px 0; color: #64748b;">Reason</td>
+            <td style="padding: 6px 0;">{html.escape(payload.reason)}</td>
+          </tr>"""
+            if payload.reason
+            else ""
+        )
+        cancelled_at_row = (
+            f"""
+          <tr>
+            <td style="padding: 6px 0; color: #64748b;">Cancelled At</td>
+            <td style="padding: 6px 0;">
+              {payload.cancelled_at.astimezone(UTC).strftime('%Y-%m-%d %H:%M UTC')}
+            </td>
+          </tr>"""
+            if payload.cancelled_at is not None
+            else ""
+        )
+
+        html_body = f"""<!DOCTYPE html>
+<html lang="en">
+  <body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+               color: #0f172a; margin: 0; padding: 24px; background-color: #f8fafc;">
+    <div style="max-width: 560px; margin: 0 auto; background: #ffffff;
+                border: 1px solid #e2e8f0; border-radius: 8px; overflow: hidden;">
+      <div style="background: #0f172a; color: #ffffff; padding: 20px 24px;">
+        <h1 style="margin: 0; font-size: 18px;">Xhibia</h1>
+        <p style="margin: 4px 0 0; font-size: 13px; color: #cbd5e1;">
+          {subtitle}
+        </p>
+      </div>
+      <div style="padding: 24px;">
+        <p style="margin-top: 0;">Hello <strong>{safe_name}</strong>,</p>
+        <p>{intro_html}</p>
+        <table style="width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 14px;">
+          <tr>
+            <td style="padding: 6px 0; color: #64748b;">Ticket Type</td>
+            <td style="padding: 6px 0; font-weight: 600;">{safe_type}</td>
+          </tr>
+          <tr>
+            <td style="padding: 6px 0; color: #64748b;">Ticket ID</td>
+            <td style="padding: 6px 0; font-family: monospace;">{safe_ticket_id}</td>
+          </tr>{refund_rows}{reason_row}{cancelled_at_row}
+        </table>
+        <p style="margin-bottom: 0; font-size: 13px; color: #475569;">
+          Your previous QR code is no longer valid for event entry.
+        </p>
       </div>
     </div>
   </body>

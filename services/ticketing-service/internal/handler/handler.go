@@ -481,6 +481,41 @@ func (h *Handler) FinalizeTicket(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"data": ticket})
 }
 
+type cancelTicketRequest struct {
+	Reason *string `json:"reason"`
+}
+
+func (h *Handler) CancelTicket(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.ClaimsFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "Unauthenticated.")
+		return
+	}
+
+	ticketID, err := uuid.Parse(chi.URLParam(r, "ticket_id"))
+	if err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "Ticket not found.")
+		return
+	}
+
+	var req cancelTicketRequest
+	if err := decodeOptionalJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+
+	res, err := h.svc.CancelTicket(r.Context(), claims, service.CancelTicketInput{
+		TicketID: ticketID,
+		Reason:   req.Reason,
+	})
+	if err != nil {
+		h.handleDomainError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"data": res})
+}
+
 func (h *Handler) ListMyTickets(w http.ResponseWriter, r *http.Request) {
 	claims, ok := auth.ClaimsFromContext(r.Context())
 	if !ok {
@@ -770,6 +805,10 @@ func (h *Handler) handleDomainError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusBadRequest, "promo_expired", "Promo code has expired.")
 	case errors.Is(err, domain.ErrPromoQuotaExceeded):
 		writeError(w, http.StatusConflict, "promo_quota_exceeded", "Promo code usage limit has been reached.")
+	case errors.Is(err, domain.ErrTicketAlreadyCancelled):
+		writeError(w, http.StatusConflict, "ticket_already_cancelled", "Ticket has already been cancelled.")
+	case errors.Is(err, domain.ErrCannotCancelCheckedInTicket):
+		writeError(w, http.StatusConflict, "cannot_cancel_checked_in_ticket", "Checked-in tickets cannot be cancelled.")
 	case errors.Is(err, domain.ErrPaymentUpstream):
 		writeError(w, http.StatusBadGateway, "payment_service_error", "Failed to communicate with payment service.")
 	default:

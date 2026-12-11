@@ -294,6 +294,8 @@ func (m *memoryTicketStore) ReserveAndCreateTicket(_ context.Context, params rep
 		EventID:         params.EventID,
 		TicketTypeID:    tt.ID,
 		TicketTypeName:  tt.Name,
+		TicketTypePrice: tt.PriceMinor,
+		Currency:        tt.Currency,
 		Section:         tt.Section,
 		Perks:           perks,
 		BadgeLabel:      tt.BadgeLabel,
@@ -407,6 +409,46 @@ func (m *memoryTicketStore) CancelTicketAndReleaseQuota(_ context.Context, ticke
 	}
 	t.Status = domain.TicketStatusCancelled
 	m.tickets[ticketID] = t
+	return t, nil
+}
+
+func (m *memoryTicketStore) CancelIssuedTicket(_ context.Context, params repository.CancelIssuedTicketParams) (domain.Ticket, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	t, ok := m.tickets[params.TicketID]
+	if !ok {
+		return domain.Ticket{}, domain.ErrNotFound
+	}
+	switch t.Status {
+	case domain.TicketStatusCancelled:
+		return domain.Ticket{}, domain.ErrTicketAlreadyCancelled
+	case domain.TicketStatusCheckedIn:
+		return domain.Ticket{}, domain.ErrCannotCancelCheckedInTicket
+	case domain.TicketStatusIssued:
+	default:
+		return domain.Ticket{}, domain.ErrInvalidState
+	}
+	tt := m.ticketTypes[t.TicketTypeID]
+	if tt.SoldCount > 0 {
+		tt.SoldCount--
+		tt.Remaining = tt.Quota - tt.SoldCount
+		m.ticketTypes[tt.ID] = tt
+	}
+	if t.PromoCodeID != nil {
+		if p, exists := m.promoCodes[*t.PromoCodeID]; exists && p.UsedCount > 0 {
+			p.UsedCount--
+			m.promoCodes[p.ID] = p
+		}
+	}
+	now := time.Now().UTC()
+	by := params.CancelledByUserID
+	t.Status = domain.TicketStatusCancelled
+	t.CancelledAt = &now
+	t.CancelledByUserID = &by
+	t.CancellationReason = params.Reason
+	t.RefundID = params.RefundID
+	t.UpdatedAt = now
+	m.tickets[t.ID] = t
 	return t, nil
 }
 
@@ -620,6 +662,8 @@ func (m *memoryTicketStore) CreateWalkInTicket(_ context.Context, params reposit
 		EventID:         params.EventID,
 		TicketTypeID:    tt.ID,
 		TicketTypeName:  tt.Name,
+		TicketTypePrice: tt.PriceMinor,
+		Currency:        tt.Currency,
 		Section:         tt.Section,
 		Perks:           perks,
 		BadgeLabel:      tt.BadgeLabel,
@@ -798,6 +842,14 @@ func (s *memoryCheckinStore) MarkCheckedIn(_ context.Context, qrToken string, _ 
 	return nil
 }
 
+func (s *memoryCheckinStore) ClearCheckIn(_ context.Context, qrToken string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.done, qrToken)
+	delete(s.locks, qrToken)
+	return nil
+}
+
 type publishedMessage struct {
 	routingKey string
 	payload    any
@@ -839,17 +891,24 @@ func (p *spyPublisher) lastByRoutingKey(key string) (any, bool) {
 }
 
 type stubPaymentGateway struct {
-	mu           sync.Mutex
-	statuses     map[uuid.UUID]paymentv1.PaymentStatus
-	failCreate   bool
-	createCalls  int
-	getCalls     int
-	lastAmount   int64
+	mu              sync.Mutex
+	statuses        map[uuid.UUID]paymentv1.PaymentStatus
+	amounts         map[uuid.UUID]int64
+	currencies      map[uuid.UUID]string
+	failCreate      bool
+	failRefund      bool
+	createCalls     int
+	getCalls        int
+	refundCalls     int
+	lastAmount      int64
+	lastRefundInput grpcclient.RefundPaymentInput
 }
 
 func newStubPaymentGateway() *stubPaymentGateway {
 	return &stubPaymentGateway{
-		statuses: make(map[uuid.UUID]paymentv1.PaymentStatus),
+		statuses:   make(map[uuid.UUID]paymentv1.PaymentStatus),
+		amounts:    make(map[uuid.UUID]int64),
+		currencies: make(map[uuid.UUID]string),
 	}
 }
 
@@ -863,6 +922,8 @@ func (g *stubPaymentGateway) CreatePaymentIntent(_ context.Context, input grpccl
 	}
 	id := uuid.New()
 	g.statuses[id] = paymentv1.PaymentStatus_PENDING
+	g.amounts[id] = input.AmountMinor
+	g.currencies[id] = input.Currency
 	return grpcclient.PaymentResult{
 		PaymentID: id,
 		Status:    paymentv1.PaymentStatus_PENDING,
@@ -880,6 +941,27 @@ func (g *stubPaymentGateway) GetPaymentStatus(_ context.Context, paymentID uuid.
 	return grpcclient.PaymentResult{
 		PaymentID: paymentID,
 		Status:    status,
+	}, nil
+}
+
+func (g *stubPaymentGateway) RefundPayment(_ context.Context, input grpcclient.RefundPaymentInput) (grpcclient.RefundPaymentResult, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.refundCalls++
+	g.lastRefundInput = input
+	if g.failRefund {
+		return grpcclient.RefundPaymentResult{}, errors.New("refund rpc failed")
+	}
+	g.statuses[input.TransactionID] = paymentv1.PaymentStatus_REFUNDED
+	currency := g.currencies[input.TransactionID]
+	if currency == "" {
+		currency = "TRY"
+	}
+	return grpcclient.RefundPaymentResult{
+		RefundID:            "re_stub_" + input.TransactionID.String()[:8],
+		Status:              "refunded",
+		RefundedAmountMinor: g.amounts[input.TransactionID],
+		Currency:            currency,
 	}, nil
 }
 
@@ -2192,5 +2274,182 @@ func TestPromoCodesLifecycleValidationDiscountsAndConcurrency(t *testing.T) {
 	wg.Wait()
 	if okCount.Load() != 3 || quotaCount.Load() != workers-3 {
 		t.Fatalf("expected 3 successes and %d quota_exceeded, got ok=%d quota=%d", workers-3, okCount.Load(), quotaCount.Load())
+	}
+}
+
+func TestCancelTicketRefundsOnlineReleasesQuotaPromoAndPublishesEvent(t *testing.T) {
+	ctx := context.Background()
+	store := newMemoryTicketStore()
+	gw := newStubPaymentGateway()
+	pub := &spyPublisher{}
+	checkin := newMemoryCheckinStore()
+	svc := service.NewTicketingService(store, gw, pub, checkin, "test-secret", nil)
+
+	eventID := uuid.New()
+	otherEventID := uuid.New()
+	admin := &auth.Claims{UserID: uuid.New(), Email: "admin@xhibia.test", Role: domain.RoleSuperAdmin}
+	orgScoped := &auth.Claims{UserID: uuid.New(), Email: "org@xhibia.test", Role: domain.RoleOrganizer, EventID: &eventID}
+	otherOrg := &auth.Claims{UserID: uuid.New(), Email: "other-org@xhibia.test", Role: domain.RoleOrganizer, EventID: &otherEventID}
+	kioskScoped := &auth.Claims{UserID: uuid.New(), Email: "kiosk@xhibia.test", Role: domain.RoleKiosk, EventID: &eventID}
+	owner := &auth.Claims{UserID: uuid.New(), Email: "owner@xhibia.test", Role: domain.RoleVisitor}
+	stranger := &auth.Claims{UserID: uuid.New(), Email: "stranger@xhibia.test", Role: domain.RoleVisitor}
+
+	paidTier, err := svc.CreateTicketType(ctx, admin, service.CreateTicketTypeInput{
+		EventID:    eventID,
+		Name:       "VIP Pass",
+		PriceMinor: 25000,
+		Currency:   "TRY",
+		Quota:      5,
+	})
+	if err != nil {
+		t.Fatalf("create paid tier: %v", err)
+	}
+	freeTier, err := svc.CreateTicketType(ctx, admin, service.CreateTicketTypeInput{
+		EventID:    eventID,
+		Name:       "Free Pass",
+		PriceMinor: 0,
+		Currency:   "TRY",
+		Quota:      5,
+	})
+	if err != nil {
+		t.Fatalf("create free tier: %v", err)
+	}
+
+	maxOne := 1
+	_, err = svc.CreatePromoCode(ctx, admin, service.CreatePromoCodeInput{
+		EventID:       eventID,
+		Code:          "REFUND20",
+		DiscountType:  "percentage",
+		DiscountValue: 20,
+		MaxUses:       &maxOne,
+	})
+	if err != nil {
+		t.Fatalf("create promo: %v", err)
+	}
+
+	// Purchase paid ticket with promo code -> 20000 TRY charged.
+	promoStr := "REFUND20"
+	pending, err := svc.PurchaseTicket(ctx, owner, service.PurchaseTicketInput{
+		EventID:        eventID,
+		TicketTypeID:   paidTier.ID,
+		AttendeeName:   "Owner Buyer",
+		AttendeeEmail:  "owner@xhibia.test",
+		PromoCode:      &promoStr,
+		IdempotencyKey: "cancel-paid-1",
+	})
+	if err != nil || pending.PaymentID == nil {
+		t.Fatalf("purchase paid ticket failed: %+v (%v)", pending, err)
+	}
+	gw.setStatus(*pending.PaymentID, paymentv1.PaymentStatus_PAID)
+	issued, err := svc.FinalizeTicket(ctx, owner, pending.ID)
+	if err != nil || issued.Status != domain.TicketStatusIssued || issued.QRToken == nil {
+		t.Fatalf("finalize ticket failed: %+v (%v)", issued, err)
+	}
+
+	// Unauthorized stranger & wrong-event organizer receive ErrForbidden.
+	if _, err := svc.CancelTicket(ctx, stranger, service.CancelTicketInput{TicketID: issued.ID}); !errors.Is(err, domain.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden for stranger, got %v", err)
+	}
+	if _, err := svc.CancelTicket(ctx, otherOrg, service.CancelTicketInput{TicketID: issued.ID}); !errors.Is(err, domain.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden for wrong-event organizer, got %v", err)
+	}
+
+	// Owner cancels paid ticket with reason -> calls RefundPayment, releases quota + promo, clears Redis, publishes event.
+	reason := "Schedule changed"
+	_ = checkin.MarkCheckedIn(ctx, *issued.QRToken, time.Hour) // seed stale marker to verify ClearCheckIn
+	cancelled, err := svc.CancelTicket(ctx, owner, service.CancelTicketInput{
+		TicketID: issued.ID,
+		Reason:   &reason,
+	})
+	if err != nil {
+		t.Fatalf("owner cancel failed: %v", err)
+	}
+	if cancelled.Status != domain.TicketStatusCancelled {
+		t.Fatalf("expected cancelled status, got %s", cancelled.Status)
+	}
+	if cancelled.RefundID == nil || !strings.HasPrefix(*cancelled.RefundID, "re_stub_") {
+		t.Fatalf("expected refund_id, got %+v", cancelled.RefundID)
+	}
+	if cancelled.RefundedAmountMinor != 20000 || cancelled.RefundStatus != "refunded" || cancelled.Currency != "TRY" {
+		t.Fatalf("unexpected refund details: %+v", cancelled)
+	}
+	if gw.refundCalls != 1 || gw.lastRefundInput.IdempotencyKey != "refund:"+issued.ID.String() {
+		t.Fatalf("unexpected gRPC RefundPayment call: calls=%d input=%+v", gw.refundCalls, gw.lastRefundInput)
+	}
+
+	// Redis check-in marker cleared.
+	if stillMarked, _ := checkin.IsCheckedIn(ctx, *issued.QRToken); stillMarked {
+		t.Fatalf("expected redis checkin marker cleared on cancel")
+	}
+
+	// Tier sold_count and promo used_count decremented back to 0.
+	tiers, _ := svc.ListActiveTicketTypes(ctx, eventID)
+	for _, tt := range tiers {
+		if tt.ID == paidTier.ID && tt.SoldCount != 0 {
+			t.Fatalf("expected paid tier sold_count=0 after cancel, got %d", tt.SoldCount)
+		}
+	}
+	promos, _ := svc.ListPromoCodes(ctx, admin, eventID)
+	if len(promos) != 1 || promos[0].UsedCount != 0 {
+		t.Fatalf("expected promo used_count=0 after cancel, got %+v", promos)
+	}
+
+	// ticket.cancelled RabbitMQ event published.
+	if pub.countByRoutingKey(service.RoutingKeyTicketCancelled) != 1 {
+		t.Fatalf("expected 1 ticket.cancelled event, got %d", pub.countByRoutingKey(service.RoutingKeyTicketCancelled))
+	}
+	rawEv, ok := pub.lastByRoutingKey(service.RoutingKeyTicketCancelled)
+	if !ok {
+		t.Fatalf("missing ticket.cancelled payload")
+	}
+	cancelEv, ok := rawEv.(domain.TicketCancelledEvent)
+	if !ok || cancelEv.RefundedAmountMinor != 20000 || cancelEv.RefundID == nil || cancelEv.Reason == nil || *cancelEv.Reason != reason {
+		t.Fatalf("unexpected ticket.cancelled payload: %+v", rawEv)
+	}
+
+	// Second cancellation returns ErrTicketAlreadyCancelled.
+	if _, err := svc.CancelTicket(ctx, owner, service.CancelTicketInput{TicketID: issued.ID}); !errors.Is(err, domain.ErrTicketAlreadyCancelled) {
+		t.Fatalf("expected ErrTicketAlreadyCancelled, got %v", err)
+	}
+
+	// QR scan on cancelled ticket is rejected.
+	if _, err := svc.ScanCheckIn(ctx, kioskScoped, service.CheckinScanInput{QRToken: *issued.QRToken, EventID: eventID}); !errors.Is(err, domain.ErrInvalidState) {
+		t.Fatalf("expected ErrInvalidState scanning cancelled ticket, got %v", err)
+	}
+
+	// Staff (organizer / kiosk) can cancel a free ticket without calling RefundPayment; checked-in ticket cannot be cancelled.
+	freeT1, err := svc.PurchaseTicket(ctx, owner, service.PurchaseTicketInput{
+		EventID:        eventID,
+		TicketTypeID:   freeTier.ID,
+		AttendeeName:   "Free Guest 1",
+		AttendeeEmail:  "free1@xhibia.test",
+		IdempotencyKey: "cancel-free-1",
+	})
+	if err != nil {
+		t.Fatalf("purchase free1: %v", err)
+	}
+	freeRes, err := svc.CancelTicket(ctx, orgScoped, service.CancelTicketInput{TicketID: freeT1.ID})
+	if err != nil || freeRes.Status != domain.TicketStatusCancelled || freeRes.RefundID != nil || freeRes.RefundedAmountMinor != 0 {
+		t.Fatalf("expected clean free cancel by organizer, got %+v (%v)", freeRes, err)
+	}
+	if gw.refundCalls != 1 {
+		t.Fatalf("expected no RefundPayment call for free ticket, got %d", gw.refundCalls)
+	}
+
+	freeT2, err := svc.PurchaseTicket(ctx, owner, service.PurchaseTicketInput{
+		EventID:        eventID,
+		TicketTypeID:   freeTier.ID,
+		AttendeeName:   "Checked-In Guest",
+		AttendeeEmail:  "free2@xhibia.test",
+		IdempotencyKey: "cancel-free-2",
+	})
+	if err != nil || freeT2.QRToken == nil {
+		t.Fatalf("purchase free2: %v", err)
+	}
+	if _, err := svc.ScanCheckIn(ctx, kioskScoped, service.CheckinScanInput{QRToken: *freeT2.QRToken, EventID: eventID}); err != nil {
+		t.Fatalf("checkin free2: %v", err)
+	}
+	if _, err := svc.CancelTicket(ctx, kioskScoped, service.CancelTicketInput{TicketID: freeT2.ID}); !errors.Is(err, domain.ErrCannotCancelCheckedInTicket) {
+		t.Fatalf("expected ErrCannotCancelCheckedInTicket, got %v", err)
 	}
 }
