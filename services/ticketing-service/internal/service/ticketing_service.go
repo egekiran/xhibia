@@ -36,6 +36,7 @@ const (
 	maxAttendeeNameLength    = 255
 	maxAttendeeCompanyLength = 150
 	maxAttendeeTitleLength   = 120
+	maxPromoCodeLength       = 50
 	defaultDeskLimit         = 50
 	maxDeskLimit             = 100
 )
@@ -43,6 +44,12 @@ const (
 type TicketStore interface {
 	CreateTicketType(ctx context.Context, tt domain.TicketType) (domain.TicketType, error)
 	ListActiveTicketTypes(ctx context.Context, eventID uuid.UUID) ([]domain.TicketType, error)
+	GetTicketTypeByID(ctx context.Context, eventID, ticketTypeID uuid.UUID) (domain.TicketType, error)
+	CreatePromoCode(ctx context.Context, promo domain.PromoCode) (domain.PromoCode, error)
+	ListPromoCodes(ctx context.Context, eventID uuid.UUID) ([]domain.PromoCode, error)
+	GetPromoCodeByID(ctx context.Context, promoCodeID uuid.UUID) (domain.PromoCode, error)
+	GetPromoCodeByEventAndCode(ctx context.Context, eventID uuid.UUID, code string) (domain.PromoCode, error)
+	UpdatePromoCode(ctx context.Context, params repository.UpdatePromoCodeParams) (domain.PromoCode, error)
 	SetEventCapacity(ctx context.Context, eventID uuid.UUID, maxCapacity *int) (domain.EventCapacity, error)
 	GetEventCapacity(ctx context.Context, eventID uuid.UUID) (domain.EventCapacity, error)
 	ReserveAndCreateTicket(ctx context.Context, params repository.ReserveTicketParams) (repository.ReserveTicketResult, error)
@@ -107,7 +114,34 @@ type PurchaseTicketInput struct {
 	AttendeeEmail   string
 	AttendeeCompany *string
 	AttendeeTitle   *string
+	PromoCode       *string
 	IdempotencyKey  string
+}
+
+type CreatePromoCodeInput struct {
+	EventID       uuid.UUID
+	Code          string
+	DiscountType  string
+	DiscountValue int
+	MaxUses       *int
+	ExpiresAt     *time.Time
+	IsActive      *bool
+}
+
+type UpdatePromoCodeInput struct {
+	PromoCodeID  uuid.UUID
+	SetIsActive  bool
+	IsActive     bool
+	SetMaxUses   bool
+	MaxUses      *int
+	SetExpiresAt bool
+	ExpiresAt    *time.Time
+}
+
+type ValidatePromoCodeInput struct {
+	EventID      uuid.UUID
+	TicketTypeID uuid.UUID
+	Code         string
 }
 
 type ListDeskAttendeesInput struct {
@@ -271,6 +305,132 @@ func (s *TicketingService) GetEventCapacity(ctx context.Context, eventID uuid.UU
 	return s.repo.GetEventCapacity(ctx, eventID)
 }
 
+func (s *TicketingService) CreatePromoCode(ctx context.Context, claims *auth.Claims, input CreatePromoCodeInput) (domain.PromoCode, error) {
+	if input.EventID == uuid.Nil {
+		return domain.PromoCode{}, domain.ErrInvalidInput
+	}
+	if claims.Role == domain.RoleOrganizer && claims.EventID != nil && *claims.EventID != input.EventID {
+		return domain.PromoCode{}, domain.ErrForbidden
+	}
+
+	code := strings.ToUpper(strings.TrimSpace(input.Code))
+	if code == "" || utf8.RuneCountInString(code) > maxPromoCodeLength {
+		return domain.PromoCode{}, domain.ErrInvalidInput
+	}
+
+	var discountType domain.DiscountType
+	switch strings.ToLower(strings.TrimSpace(input.DiscountType)) {
+	case string(domain.DiscountTypePercentage):
+		discountType = domain.DiscountTypePercentage
+		if input.DiscountValue < 1 || input.DiscountValue > 100 {
+			return domain.PromoCode{}, domain.ErrInvalidInput
+		}
+	case string(domain.DiscountTypeFixed):
+		discountType = domain.DiscountTypeFixed
+		if input.DiscountValue <= 0 {
+			return domain.PromoCode{}, domain.ErrInvalidInput
+		}
+	default:
+		return domain.PromoCode{}, domain.ErrInvalidInput
+	}
+
+	if input.MaxUses != nil && *input.MaxUses < 1 {
+		return domain.PromoCode{}, domain.ErrInvalidInput
+	}
+
+	isActive := true
+	if input.IsActive != nil {
+		isActive = *input.IsActive
+	}
+
+	return s.repo.CreatePromoCode(ctx, domain.PromoCode{
+		ID:            uuid.New(),
+		EventID:       input.EventID,
+		Code:          code,
+		DiscountType:  discountType,
+		DiscountValue: input.DiscountValue,
+		MaxUses:       input.MaxUses,
+		ExpiresAt:     input.ExpiresAt,
+		IsActive:      isActive,
+	})
+}
+
+func (s *TicketingService) ListPromoCodes(ctx context.Context, claims *auth.Claims, eventID uuid.UUID) ([]domain.PromoCode, error) {
+	if eventID == uuid.Nil {
+		return nil, domain.ErrInvalidInput
+	}
+	if claims.Role == domain.RoleOrganizer && claims.EventID != nil && *claims.EventID != eventID {
+		return nil, domain.ErrForbidden
+	}
+	return s.repo.ListPromoCodes(ctx, eventID)
+}
+
+func (s *TicketingService) UpdatePromoCode(ctx context.Context, claims *auth.Claims, input UpdatePromoCodeInput) (domain.PromoCode, error) {
+	if input.PromoCodeID == uuid.Nil {
+		return domain.PromoCode{}, domain.ErrInvalidInput
+	}
+	existing, err := s.repo.GetPromoCodeByID(ctx, input.PromoCodeID)
+	if err != nil {
+		return domain.PromoCode{}, err
+	}
+	if claims.Role == domain.RoleOrganizer && claims.EventID != nil && *claims.EventID != existing.EventID {
+		return domain.PromoCode{}, domain.ErrForbidden
+	}
+	if input.SetMaxUses && input.MaxUses != nil && *input.MaxUses < 1 {
+		return domain.PromoCode{}, domain.ErrInvalidInput
+	}
+
+	return s.repo.UpdatePromoCode(ctx, repository.UpdatePromoCodeParams{
+		ID:           input.PromoCodeID,
+		SetIsActive:  input.SetIsActive,
+		IsActive:     input.IsActive,
+		SetMaxUses:   input.SetMaxUses,
+		MaxUses:      input.MaxUses,
+		SetExpiresAt: input.SetExpiresAt,
+		ExpiresAt:    input.ExpiresAt,
+	})
+}
+
+func (s *TicketingService) ValidatePromoCode(ctx context.Context, input ValidatePromoCodeInput) (domain.PromoValidationResult, error) {
+	code := strings.ToUpper(strings.TrimSpace(input.Code))
+	if input.EventID == uuid.Nil || input.TicketTypeID == uuid.Nil || code == "" || utf8.RuneCountInString(code) > maxPromoCodeLength {
+		return domain.PromoValidationResult{}, domain.ErrInvalidInput
+	}
+
+	tt, err := s.repo.GetTicketTypeByID(ctx, input.EventID, input.TicketTypeID)
+	if err != nil {
+		return domain.PromoValidationResult{}, err
+	}
+	if !tt.IsActive {
+		return domain.PromoValidationResult{}, domain.ErrTicketInactive
+	}
+
+	promo, err := s.repo.GetPromoCodeByEventAndCode(ctx, input.EventID, code)
+	if err != nil {
+		return domain.PromoValidationResult{}, err
+	}
+	if !promo.IsActive {
+		return domain.PromoValidationResult{}, domain.ErrPromoInactive
+	}
+	now := time.Now().UTC()
+	if promo.ExpiresAt != nil && now.After(*promo.ExpiresAt) {
+		return domain.PromoValidationResult{}, domain.ErrPromoExpired
+	}
+	if promo.MaxUses != nil && promo.UsedCount >= *promo.MaxUses {
+		return domain.PromoValidationResult{}, domain.ErrPromoQuotaExceeded
+	}
+
+	discountMinor, finalPriceMinor := domain.ComputeDiscount(tt.PriceMinor, promo.DiscountType, promo.DiscountValue)
+	return domain.PromoValidationResult{
+		Code:               promo.Code,
+		DiscountType:       promo.DiscountType,
+		DiscountValue:      promo.DiscountValue,
+		OriginalPriceMinor: tt.PriceMinor,
+		DiscountMinor:      discountMinor,
+		FinalPriceMinor:    finalPriceMinor,
+	}, nil
+}
+
 func (s *TicketingService) PurchaseTicket(ctx context.Context, claims *auth.Claims, input PurchaseTicketInput) (domain.Ticket, error) {
 	name := strings.TrimSpace(input.AttendeeName)
 	email := strings.ToLower(strings.TrimSpace(input.AttendeeEmail))
@@ -289,6 +449,14 @@ func (s *TicketingService) PurchaseTicket(ctx context.Context, claims *auth.Clai
 		return domain.Ticket{}, err
 	}
 
+	var promoCode string
+	if input.PromoCode != nil {
+		promoCode = strings.ToUpper(strings.TrimSpace(*input.PromoCode))
+		if utf8.RuneCountInString(promoCode) > maxPromoCodeLength {
+			return domain.Ticket{}, domain.ErrInvalidInput
+		}
+	}
+
 	reserved, err := s.repo.ReserveAndCreateTicket(ctx, repository.ReserveTicketParams{
 		EventID:         input.EventID,
 		TicketTypeID:    input.TicketTypeID,
@@ -298,6 +466,7 @@ func (s *TicketingService) PurchaseTicket(ctx context.Context, claims *auth.Clai
 		AttendeeEmail:   email,
 		AttendeeCompany: company,
 		AttendeeTitle:   title,
+		PromoCode:       promoCode,
 		GenerateQR:      s.generateQRToken,
 	})
 	if err != nil {
@@ -308,8 +477,8 @@ func (s *TicketingService) PurchaseTicket(ctx context.Context, claims *auth.Clai
 		return reserved.Ticket, nil
 	}
 
-	// Free ticket: already atomically issued with QR token -> publish ticket.issued event.
-	if reserved.TicketType.PriceMinor == 0 {
+	// Free ticket (or 100% discounted): already atomically issued with QR token -> skip payment gRPC.
+	if reserved.FinalPriceMinor == 0 {
 		s.metrics.RecordTicketIssued(metrics.TicketTypeFree)
 		s.publishTicketIssued(ctx, reserved.Ticket)
 		return reserved.Ticket, nil
@@ -321,7 +490,7 @@ func (s *TicketingService) PurchaseTicket(ctx context.Context, claims *auth.Clai
 		EventID:        reserved.Ticket.EventID,
 		OrderID:        reserved.Ticket.ID,
 		UserID:         claims.UserID,
-		AmountMinor:    reserved.TicketType.PriceMinor,
+		AmountMinor:    reserved.FinalPriceMinor,
 		Currency:       reserved.TicketType.Currency,
 	})
 	if err != nil {

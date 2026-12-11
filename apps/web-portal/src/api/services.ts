@@ -18,6 +18,9 @@ import type {
   PaymentRecord,
   Product,
   ProductAttributeValue,
+  PromoCode,
+  PromoValidationResult,
+  DiscountType,
   Ticket,
   TicketType,
   WalkInPaymentMethod,
@@ -109,7 +112,29 @@ export interface PurchaseTicketPayload {
   attendee_email: string
   attendee_company?: string | null
   attendee_title?: string | null
+  promo_code?: string | null
   idempotency_key: string
+}
+
+export interface CreatePromoCodePayload {
+  code: string
+  discount_type: DiscountType
+  discount_value: number
+  max_uses?: number | null
+  expires_at?: string | null
+  is_active?: boolean
+}
+
+export interface UpdatePromoCodePayload {
+  is_active?: boolean
+  max_uses?: number | null
+  expires_at?: string | null
+}
+
+export interface ValidatePromoCodePayload {
+  event_id: string
+  ticket_type_id: string
+  code: string
 }
 
 export interface ListDeskAttendeesParams {
@@ -306,6 +331,40 @@ export const ticketingApi = {
   async getEventCapacity(eventId: string): Promise<EventCapacity> {
     const res = await apiClient.get<ApiEnvelope<EventCapacity>>(
       `/tickets/events/${encodeURIComponent(eventId)}/capacity`,
+    )
+    return res.data.data
+  },
+
+  async listPromoCodes(eventId: string): Promise<PromoCode[]> {
+    const res = await apiClient.get<ApiEnvelope<PromoCode[]>>(
+      `/tickets/events/${encodeURIComponent(eventId)}/promo-codes`,
+    )
+    return res.data.data
+  },
+
+  async createPromoCode(eventId: string, payload: CreatePromoCodePayload): Promise<PromoCode> {
+    const res = await apiClient.post<ApiEnvelope<PromoCode>>(
+      `/tickets/events/${encodeURIComponent(eventId)}/promo-codes`,
+      payload,
+    )
+    return res.data.data
+  },
+
+  async updatePromoCode(
+    promoCodeId: string,
+    payload: UpdatePromoCodePayload,
+  ): Promise<PromoCode> {
+    const res = await apiClient.patch<ApiEnvelope<PromoCode>>(
+      `/tickets/promo-codes/${encodeURIComponent(promoCodeId)}`,
+      payload,
+    )
+    return res.data.data
+  },
+
+  async validatePromoCode(payload: ValidatePromoCodePayload): Promise<PromoValidationResult> {
+    const res = await apiClient.post<ApiEnvelope<PromoValidationResult>>(
+      '/tickets/promo-codes/validate',
+      payload,
     )
     return res.data.data
   },

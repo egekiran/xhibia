@@ -82,6 +82,7 @@ type simpleRepo struct {
 	mu              sync.Mutex
 	ticketTypes     map[uuid.UUID]domain.TicketType
 	eventCapacities map[uuid.UUID]int
+	promoCodes      map[uuid.UUID]domain.PromoCode
 	tickets         map[uuid.UUID]domain.Ticket
 	byQR            map[string]uuid.UUID
 }
@@ -103,6 +104,82 @@ func (r *simpleRepo) ListActiveTicketTypes(_ context.Context, eventID uuid.UUID)
 		}
 	}
 	return out, nil
+}
+func (r *simpleRepo) GetTicketTypeByID(_ context.Context, eventID, ticketTypeID uuid.UUID) (domain.TicketType, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	tt, ok := r.ticketTypes[ticketTypeID]
+	if !ok || tt.EventID != eventID {
+		return domain.TicketType{}, domain.ErrNotFound
+	}
+	return tt, nil
+}
+func (r *simpleRepo) CreatePromoCode(_ context.Context, promo domain.PromoCode) (domain.PromoCode, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.promoCodes == nil {
+		r.promoCodes = make(map[uuid.UUID]domain.PromoCode)
+	}
+	for _, existing := range r.promoCodes {
+		if existing.EventID == promo.EventID && existing.Code == promo.Code {
+			return domain.PromoCode{}, domain.ErrDuplicatePromoCode
+		}
+	}
+	if promo.ID == uuid.Nil {
+		promo.ID = uuid.New()
+	}
+	promo.CreatedAt = time.Now().UTC()
+	r.promoCodes[promo.ID] = promo
+	return promo, nil
+}
+func (r *simpleRepo) ListPromoCodes(_ context.Context, eventID uuid.UUID) ([]domain.PromoCode, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]domain.PromoCode, 0)
+	for _, p := range r.promoCodes {
+		if p.EventID == eventID {
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+func (r *simpleRepo) GetPromoCodeByID(_ context.Context, promoCodeID uuid.UUID) (domain.PromoCode, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	p, ok := r.promoCodes[promoCodeID]
+	if !ok {
+		return domain.PromoCode{}, domain.ErrPromoNotFound
+	}
+	return p, nil
+}
+func (r *simpleRepo) GetPromoCodeByEventAndCode(_ context.Context, eventID uuid.UUID, code string) (domain.PromoCode, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, p := range r.promoCodes {
+		if p.EventID == eventID && p.Code == code {
+			return p, nil
+		}
+	}
+	return domain.PromoCode{}, domain.ErrPromoNotFound
+}
+func (r *simpleRepo) UpdatePromoCode(_ context.Context, params repository.UpdatePromoCodeParams) (domain.PromoCode, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	p, ok := r.promoCodes[params.ID]
+	if !ok {
+		return domain.PromoCode{}, domain.ErrPromoNotFound
+	}
+	if params.SetIsActive {
+		p.IsActive = params.IsActive
+	}
+	if params.SetMaxUses {
+		p.MaxUses = params.MaxUses
+	}
+	if params.SetExpiresAt {
+		p.ExpiresAt = params.ExpiresAt
+	}
+	r.promoCodes[p.ID] = p
+	return p, nil
 }
 func (r *simpleRepo) SetEventCapacity(_ context.Context, eventID uuid.UUID, maxCapacity *int) (domain.EventCapacity, error) {
 	r.mu.Lock()
@@ -175,14 +252,54 @@ func (r *simpleRepo) ReserveAndCreateTicket(_ context.Context, params repository
 	if tt.SoldCount >= tt.Quota {
 		return repository.ReserveTicketResult{}, domain.ErrSoldOut
 	}
+	var promoCodeID *uuid.UUID
+	discountMinor := int64(0)
+	finalPriceMinor := tt.PriceMinor
+	if code := strings.ToUpper(strings.TrimSpace(params.PromoCode)); code != "" {
+		var found *domain.PromoCode
+		for _, p := range r.promoCodes {
+			if p.EventID == params.EventID && p.Code == code {
+				cp := p
+				found = &cp
+				break
+			}
+		}
+		if found == nil {
+			return repository.ReserveTicketResult{}, domain.ErrPromoNotFound
+		}
+		if !found.IsActive {
+			return repository.ReserveTicketResult{}, domain.ErrPromoInactive
+		}
+		if found.ExpiresAt != nil && now.After(*found.ExpiresAt) {
+			return repository.ReserveTicketResult{}, domain.ErrPromoExpired
+		}
+		if found.MaxUses != nil && found.UsedCount >= *found.MaxUses {
+			return repository.ReserveTicketResult{}, domain.ErrPromoQuotaExceeded
+		}
+		discountMinor, finalPriceMinor = domain.ComputeDiscount(tt.PriceMinor, found.DiscountType, found.DiscountValue)
+		found.UsedCount++
+		r.promoCodes[found.ID] = *found
+		idCopy := found.ID
+		promoCodeID = &idCopy
+	}
 	tt.SoldCount++
 	tt.Remaining = tt.Quota - tt.SoldCount
 	r.ticketTypes[tt.ID] = tt
 	id := uuid.New()
-	tok, err := params.GenerateQR(id, params.EventID)
-	if err != nil {
-		return repository.ReserveTicketResult{}, err
+	status := domain.TicketStatusPendingPayment
+	paymentChannel := domain.PaymentChannelOnline
+	var qrPtr *string
+	if finalPriceMinor == 0 {
+		tok, err := params.GenerateQR(id, params.EventID)
+		if err != nil {
+			return repository.ReserveTicketResult{}, err
+		}
+		status = domain.TicketStatusIssued
+		paymentChannel = domain.PaymentChannelFree
+		qrPtr = &tok
+		r.byQR[tok] = id
 	}
+	finalCopy := finalPriceMinor
 	t := domain.Ticket{
 		ID:              id,
 		EventID:         params.EventID,
@@ -197,12 +314,15 @@ func (r *simpleRepo) ReserveAndCreateTicket(_ context.Context, params repository
 		AttendeeEmail:   params.AttendeeEmail,
 		AttendeeCompany: params.AttendeeCompany,
 		AttendeeTitle:   params.AttendeeTitle,
-		Status:          domain.TicketStatusIssued,
-		QRToken:         &tok,
+		PaymentChannel:  paymentChannel,
+		PromoCodeID:     promoCodeID,
+		DiscountMinor:   discountMinor,
+		FinalPriceMinor: &finalCopy,
+		Status:          status,
+		QRToken:         qrPtr,
 	}
 	r.tickets[id] = t
-	r.byQR[tok] = id
-	return repository.ReserveTicketResult{Ticket: t, TicketType: tt}, nil
+	return repository.ReserveTicketResult{Ticket: t, TicketType: tt, FinalPriceMinor: finalPriceMinor}, nil
 }
 func (r *simpleRepo) SetPaymentID(_ context.Context, id, _ uuid.UUID) (domain.Ticket, error) {
 	return r.tickets[id], nil
@@ -880,5 +1000,168 @@ func TestHTTPHandlersHealthRBACAndKioskDoubleScan(t *testing.T) {
 		walkInResp.Data.Reprint ||
 		walkInResp.Data.QRToken == nil {
 		t.Fatalf("unexpected walk-in badge payload: %+v", walkInResp.Data)
+	}
+}
+
+func TestPromoCodeEndpoints(t *testing.T) {
+	priv, pubPEM := generateTestRSA(t)
+	verifier := auth.NewVerifier("xhibia-auth", "", pubPEM, time.Hour, 2*time.Second)
+
+	repo := &simpleRepo{
+		ticketTypes: make(map[uuid.UUID]domain.TicketType),
+		promoCodes:  make(map[uuid.UUID]domain.PromoCode),
+		tickets:     make(map[uuid.UUID]domain.Ticket),
+		byQR:        make(map[string]uuid.UUID),
+	}
+	svc := service.NewTicketingService(repo, mockPayments{}, noopPublisher{}, &simpleCheckin{
+		locks: make(map[string]bool),
+		done:  make(map[string]bool),
+	}, "test-secret", nil)
+	h := handler.NewHandler(svc, okPinger{}, okPinger{}, okPinger{}, nil)
+	router := handler.NewRouter(h, verifier, metrics.New())
+
+	eventID := uuid.New()
+	orgToken := signTestJWT(t, priv, uuid.New(), domain.RoleOrganizer, &eventID)
+	visitorToken := signTestJWT(t, priv, uuid.New(), domain.RoleVisitor, nil)
+
+	// Create paid tier (10000 TRY minor)
+	ttBody := mustMarshal(t, map[string]any{
+		"event_id":    eventID.String(),
+		"name":        "VIP Ticket",
+		"price_minor": 10000,
+		"currency":    "TRY",
+		"quota":       20,
+	})
+	reqTT := httptest.NewRequest(http.MethodPost, "/api/v1/tickets/types", bytes.NewReader(ttBody))
+	reqTT.Header.Set("Authorization", "Bearer "+orgToken)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, reqTT)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 creating tier, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var ttResp struct {
+		Data domain.TicketType `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &ttResp); err != nil {
+		t.Fatalf("decode tier: %v", err)
+	}
+
+	// Visitor cannot create promo code -> 403
+	promoBody := mustMarshal(t, map[string]any{
+		"code":           "welcome20",
+		"discount_type":  "percentage",
+		"discount_value": 20,
+		"max_uses":       1,
+	})
+	reqForbidden := httptest.NewRequest(http.MethodPost, "/api/v1/tickets/events/"+eventID.String()+"/promo-codes", bytes.NewReader(promoBody))
+	reqForbidden.Header.Set("Authorization", "Bearer "+visitorToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, reqForbidden)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for visitor creating promo, got %d", rec.Code)
+	}
+
+	// Organizer creates WELCOME20 -> 201
+	reqCreate := httptest.NewRequest(http.MethodPost, "/api/v1/tickets/events/"+eventID.String()+"/promo-codes", bytes.NewReader(promoBody))
+	reqCreate.Header.Set("Authorization", "Bearer "+orgToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, reqCreate)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 creating promo, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var createdPromo struct {
+		Data domain.PromoCode `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &createdPromo); err != nil {
+		t.Fatalf("decode promo: %v", err)
+	}
+	if createdPromo.Data.Code != "WELCOME20" {
+		t.Fatalf("expected uppercase WELCOME20, got %s", createdPromo.Data.Code)
+	}
+
+	// Duplicate -> 409 duplicate_promo_code
+	reqDup := httptest.NewRequest(http.MethodPost, "/api/v1/tickets/events/"+eventID.String()+"/promo-codes", bytes.NewReader(promoBody))
+	reqDup.Header.Set("Authorization", "Bearer "+orgToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, reqDup)
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "duplicate_promo_code") {
+		t.Fatalf("expected 409 duplicate_promo_code, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Validate -> 200 with computed discount
+	valBody := mustMarshal(t, map[string]any{
+		"event_id":       eventID.String(),
+		"ticket_type_id": ttResp.Data.ID.String(),
+		"code":           "WELCOME20",
+	})
+	reqVal := httptest.NewRequest(http.MethodPost, "/api/v1/tickets/promo-codes/validate", bytes.NewReader(valBody))
+	reqVal.Header.Set("Authorization", "Bearer "+visitorToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, reqVal)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 validate promo, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var valResp struct {
+		Data domain.PromoValidationResult `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &valResp); err != nil {
+		t.Fatalf("decode validate response: %v", err)
+	}
+	if valResp.Data.DiscountMinor != 2000 || valResp.Data.FinalPriceMinor != 8000 {
+		t.Fatalf("unexpected validation payload: %+v", valResp.Data)
+	}
+
+	// Purchase with WELCOME20 -> 201; second purchase -> 409 promo_quota_exceeded
+	buy1 := mustMarshal(t, map[string]any{
+		"event_id":        eventID.String(),
+		"ticket_type_id":  ttResp.Data.ID.String(),
+		"attendee_name":   "Alice",
+		"attendee_email":  "alice@xhibia.test",
+		"promo_code":      "WELCOME20",
+		"idempotency_key": "http-promo-buy-1",
+	})
+	reqBuy1 := httptest.NewRequest(http.MethodPost, "/api/v1/tickets/purchase", bytes.NewReader(buy1))
+	reqBuy1.Header.Set("Authorization", "Bearer "+visitorToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, reqBuy1)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 purchase with promo, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	buy2 := mustMarshal(t, map[string]any{
+		"event_id":        eventID.String(),
+		"ticket_type_id":  ttResp.Data.ID.String(),
+		"attendee_name":   "Bob",
+		"attendee_email":  "bob@xhibia.test",
+		"promo_code":      "WELCOME20",
+		"idempotency_key": "http-promo-buy-2",
+	})
+	reqBuy2 := httptest.NewRequest(http.MethodPost, "/api/v1/tickets/purchase", bytes.NewReader(buy2))
+	reqBuy2.Header.Set("Authorization", "Bearer "+visitorToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, reqBuy2)
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "promo_quota_exceeded") {
+		t.Fatalf("expected 409 promo_quota_exceeded, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// PATCH deactivate promo -> validate returns 400 promo_inactive
+	patchBody := mustMarshal(t, map[string]any{
+		"is_active": false,
+		"max_uses":  nil,
+	})
+	reqPatch := httptest.NewRequest(http.MethodPatch, "/api/v1/tickets/promo-codes/"+createdPromo.Data.ID.String(), bytes.NewReader(patchBody))
+	reqPatch.Header.Set("Authorization", "Bearer "+orgToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, reqPatch)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 patching promo, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	reqValInactive := httptest.NewRequest(http.MethodPost, "/api/v1/tickets/promo-codes/validate", bytes.NewReader(valBody))
+	reqValInactive.Header.Set("Authorization", "Bearer "+visitorToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, reqValInactive)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "promo_inactive") {
+		t.Fatalf("expected 400 promo_inactive, got %d: %s", rec.Code, rec.Body.String())
 	}
 }

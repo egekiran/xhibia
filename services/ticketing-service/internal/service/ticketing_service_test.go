@@ -23,6 +23,7 @@ type memoryTicketStore struct {
 	mu              sync.Mutex
 	ticketTypes     map[uuid.UUID]domain.TicketType
 	eventCapacities map[uuid.UUID]int
+	promoCodes      map[uuid.UUID]domain.PromoCode
 	tickets         map[uuid.UUID]domain.Ticket
 	byIdem          map[string]uuid.UUID
 	byQR            map[string]uuid.UUID
@@ -32,6 +33,7 @@ func newMemoryTicketStore() *memoryTicketStore {
 	return &memoryTicketStore{
 		ticketTypes:     make(map[uuid.UUID]domain.TicketType),
 		eventCapacities: make(map[uuid.UUID]int),
+		promoCodes:      make(map[uuid.UUID]domain.PromoCode),
 		tickets:         make(map[uuid.UUID]domain.Ticket),
 		byIdem:          make(map[string]uuid.UUID),
 		byQR:            make(map[string]uuid.UUID),
@@ -63,6 +65,86 @@ func (m *memoryTicketStore) ListActiveTicketTypes(_ context.Context, eventID uui
 		}
 	}
 	return out, nil
+}
+
+func (m *memoryTicketStore) GetTicketTypeByID(_ context.Context, eventID, ticketTypeID uuid.UUID) (domain.TicketType, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	tt, ok := m.ticketTypes[ticketTypeID]
+	if !ok || tt.EventID != eventID {
+		return domain.TicketType{}, domain.ErrNotFound
+	}
+	tt.Remaining = tt.Quota - tt.SoldCount
+	return tt, nil
+}
+
+func (m *memoryTicketStore) CreatePromoCode(_ context.Context, promo domain.PromoCode) (domain.PromoCode, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, existing := range m.promoCodes {
+		if existing.EventID == promo.EventID && existing.Code == promo.Code {
+			return domain.PromoCode{}, domain.ErrDuplicatePromoCode
+		}
+	}
+	if promo.ID == uuid.Nil {
+		promo.ID = uuid.New()
+	}
+	promo.CreatedAt = time.Now().UTC()
+	m.promoCodes[promo.ID] = promo
+	return promo, nil
+}
+
+func (m *memoryTicketStore) ListPromoCodes(_ context.Context, eventID uuid.UUID) ([]domain.PromoCode, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]domain.PromoCode, 0)
+	for _, p := range m.promoCodes {
+		if p.EventID == eventID {
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+
+func (m *memoryTicketStore) GetPromoCodeByID(_ context.Context, promoCodeID uuid.UUID) (domain.PromoCode, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, ok := m.promoCodes[promoCodeID]
+	if !ok {
+		return domain.PromoCode{}, domain.ErrPromoNotFound
+	}
+	return p, nil
+}
+
+func (m *memoryTicketStore) GetPromoCodeByEventAndCode(_ context.Context, eventID uuid.UUID, code string) (domain.PromoCode, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, p := range m.promoCodes {
+		if p.EventID == eventID && p.Code == code {
+			return p, nil
+		}
+	}
+	return domain.PromoCode{}, domain.ErrPromoNotFound
+}
+
+func (m *memoryTicketStore) UpdatePromoCode(_ context.Context, params repository.UpdatePromoCodeParams) (domain.PromoCode, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, ok := m.promoCodes[params.ID]
+	if !ok {
+		return domain.PromoCode{}, domain.ErrPromoNotFound
+	}
+	if params.SetIsActive {
+		p.IsActive = params.IsActive
+	}
+	if params.SetMaxUses {
+		p.MaxUses = params.MaxUses
+	}
+	if params.SetExpiresAt {
+		p.ExpiresAt = params.ExpiresAt
+	}
+	m.promoCodes[p.ID] = p
+	return p, nil
 }
 
 func (m *memoryTicketStore) SetEventCapacity(_ context.Context, eventID uuid.UUID, maxCapacity *int) (domain.EventCapacity, error) {
@@ -154,25 +236,59 @@ func (m *memoryTicketStore) ReserveAndCreateTicket(_ context.Context, params rep
 		return repository.ReserveTicketResult{}, domain.ErrSoldOut
 	}
 
+	var promoCodeID *uuid.UUID
+	discountMinor := int64(0)
+	finalPriceMinor := tt.PriceMinor
+	if code := strings.ToUpper(strings.TrimSpace(params.PromoCode)); code != "" {
+		var found *domain.PromoCode
+		for _, p := range m.promoCodes {
+			if p.EventID == params.EventID && p.Code == code {
+				cp := p
+				found = &cp
+				break
+			}
+		}
+		if found == nil {
+			return repository.ReserveTicketResult{}, domain.ErrPromoNotFound
+		}
+		if !found.IsActive {
+			return repository.ReserveTicketResult{}, domain.ErrPromoInactive
+		}
+		if found.ExpiresAt != nil && now.After(*found.ExpiresAt) {
+			return repository.ReserveTicketResult{}, domain.ErrPromoExpired
+		}
+		if found.MaxUses != nil && found.UsedCount >= *found.MaxUses {
+			return repository.ReserveTicketResult{}, domain.ErrPromoQuotaExceeded
+		}
+		discountMinor, finalPriceMinor = domain.ComputeDiscount(tt.PriceMinor, found.DiscountType, found.DiscountValue)
+		found.UsedCount++
+		m.promoCodes[found.ID] = *found
+		idCopy := found.ID
+		promoCodeID = &idCopy
+	}
+
 	tt.SoldCount++
 	tt.Remaining = tt.Quota - tt.SoldCount
 	m.ticketTypes[tt.ID] = tt
 
 	ticketID := uuid.New()
 	status := domain.TicketStatusPendingPayment
+	paymentChannel := domain.PaymentChannelOnline
 	var qrToken *string
-	if tt.PriceMinor == 0 {
+	if finalPriceMinor == 0 {
 		tok, err := params.GenerateQR(ticketID, params.EventID)
 		if err != nil {
 			return repository.ReserveTicketResult{}, err
 		}
 		status = domain.TicketStatusIssued
+		paymentChannel = domain.PaymentChannelFree
 		qrToken = &tok
 		m.byQR[tok] = ticketID
 	}
 
 	perks := make([]string, len(tt.Perks))
 	copy(perks, tt.Perks)
+	finalPriceCopy := finalPriceMinor
 	ticket := domain.Ticket{
 		ID:              ticketID,
 		EventID:         params.EventID,
@@ -187,6 +303,10 @@ func (m *memoryTicketStore) ReserveAndCreateTicket(_ context.Context, params rep
 		AttendeeEmail:   params.AttendeeEmail,
 		AttendeeCompany: params.AttendeeCompany,
 		AttendeeTitle:   params.AttendeeTitle,
+		PaymentChannel:  paymentChannel,
+		PromoCodeID:     promoCodeID,
+		DiscountMinor:   discountMinor,
+		FinalPriceMinor: &finalPriceCopy,
 		Status:          status,
 		QRToken:         qrToken,
 		CreatedAt:       now,
@@ -195,7 +315,11 @@ func (m *memoryTicketStore) ReserveAndCreateTicket(_ context.Context, params rep
 	m.tickets[ticket.ID] = ticket
 	m.byIdem[params.IdempotencyKey] = ticket.ID
 
-	return repository.ReserveTicketResult{Ticket: ticket, TicketType: tt}, nil
+	return repository.ReserveTicketResult{
+		Ticket:          ticket,
+		TicketType:      tt,
+		FinalPriceMinor: finalPriceMinor,
+	}, nil
 }
 
 func (m *memoryTicketStore) SetPaymentID(_ context.Context, ticketID, paymentID uuid.UUID) (domain.Ticket, error) {
@@ -274,6 +398,12 @@ func (m *memoryTicketStore) CancelTicketAndReleaseQuota(_ context.Context, ticke
 		tt.SoldCount--
 		tt.Remaining = tt.Quota - tt.SoldCount
 		m.ticketTypes[tt.ID] = tt
+	}
+	if t.PromoCodeID != nil {
+		if p, exists := m.promoCodes[*t.PromoCodeID]; exists && p.UsedCount > 0 {
+			p.UsedCount--
+			m.promoCodes[p.ID] = p
+		}
 	}
 	t.Status = domain.TicketStatusCancelled
 	m.tickets[ticketID] = t
@@ -714,6 +844,7 @@ type stubPaymentGateway struct {
 	failCreate   bool
 	createCalls  int
 	getCalls     int
+	lastAmount   int64
 }
 
 func newStubPaymentGateway() *stubPaymentGateway {
@@ -722,10 +853,11 @@ func newStubPaymentGateway() *stubPaymentGateway {
 	}
 }
 
-func (g *stubPaymentGateway) CreatePaymentIntent(_ context.Context, _ grpcclient.PaymentIntentInput) (grpcclient.PaymentResult, error) {
+func (g *stubPaymentGateway) CreatePaymentIntent(_ context.Context, input grpcclient.PaymentIntentInput) (grpcclient.PaymentResult, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.createCalls++
+	g.lastAmount = input.AmountMinor
 	if g.failCreate {
 		return grpcclient.PaymentResult{}, errors.New("rpc unavailable")
 	}
@@ -1801,5 +1933,264 @@ func TestHandleExhibitorPassRequestedStaffInviteeAndIdempotency(t *testing.T) {
 		AttendeeEmail:  "test@example.com",
 	}); !errors.Is(err, domain.ErrInvalidInput) {
 		t.Fatalf("expected ErrInvalidInput for invalid pass_kind, got %v", err)
+	}
+}
+
+func TestPromoCodesLifecycleValidationDiscountsAndConcurrency(t *testing.T) {
+	ctx := context.Background()
+	store := newMemoryTicketStore()
+	payments := newStubPaymentGateway()
+	pub := &spyPublisher{}
+	checkin := newMemoryCheckinStore()
+	svc := service.NewTicketingService(store, payments, pub, checkin, "promo-secret", nil)
+
+	eventID := uuid.New()
+	admin := &auth.Claims{UserID: uuid.New(), Email: "admin@xhibia.test", Role: domain.RoleSuperAdmin}
+	visitor := &auth.Claims{UserID: uuid.New(), Email: "visitor@xhibia.test", Role: domain.RoleVisitor}
+
+	paidTier, err := svc.CreateTicketType(ctx, admin, service.CreateTicketTypeInput{
+		EventID:    eventID,
+		Name:       "VIP Pass",
+		PriceMinor: 10000,
+		Currency:   "TRY",
+		Quota:      50,
+	})
+	if err != nil {
+		t.Fatalf("create paid tier: %v", err)
+	}
+
+	// 1. Create 20% promo code (trimmed & uppercased) and verify duplicate rejection.
+	maxOne := 1
+	pctPromo, err := svc.CreatePromoCode(ctx, admin, service.CreatePromoCodeInput{
+		EventID:       eventID,
+		Code:          "  welcome20  ",
+		DiscountType:  "percentage",
+		DiscountValue: 20,
+		MaxUses:       &maxOne,
+	})
+	if err != nil {
+		t.Fatalf("create percentage promo: %v", err)
+	}
+	if pctPromo.Code != "WELCOME20" || pctPromo.DiscountType != domain.DiscountTypePercentage {
+		t.Fatalf("unexpected promo: %+v", pctPromo)
+	}
+	if _, err := svc.CreatePromoCode(ctx, admin, service.CreatePromoCodeInput{
+		EventID:       eventID,
+		Code:          "WELCOME20",
+		DiscountType:  "percentage",
+		DiscountValue: 10,
+	}); !errors.Is(err, domain.ErrDuplicatePromoCode) {
+		t.Fatalf("expected ErrDuplicatePromoCode, got %v", err)
+	}
+
+	// Invalid percentage (>100) rejected.
+	if _, err := svc.CreatePromoCode(ctx, admin, service.CreatePromoCodeInput{
+		EventID:       eventID,
+		Code:          "BAD101",
+		DiscountType:  "percentage",
+		DiscountValue: 101,
+	}); !errors.Is(err, domain.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for percentage > 100, got %v", err)
+	}
+
+	// 2. Validate 20% promo code -> 10000 -> 2000 discount -> 8000 final.
+	valRes, err := svc.ValidatePromoCode(ctx, service.ValidatePromoCodeInput{
+		EventID:      eventID,
+		TicketTypeID: paidTier.ID,
+		Code:         "welcome20",
+	})
+	if err != nil {
+		t.Fatalf("validate WELCOME20: %v", err)
+	}
+	if valRes.OriginalPriceMinor != 10000 || valRes.DiscountMinor != 2000 || valRes.FinalPriceMinor != 8000 {
+		t.Fatalf("unexpected validation result: %+v", valRes)
+	}
+
+	// 3. Purchase with 20% promo -> charges 8000 via gRPC, persists promo_code_id/discount/final_price.
+	code20 := "welcome20"
+	discountedTicket, err := svc.PurchaseTicket(ctx, visitor, service.PurchaseTicketInput{
+		EventID:        eventID,
+		TicketTypeID:   paidTier.ID,
+		AttendeeName:   "Discount Buyer",
+		AttendeeEmail:  "buyer@xhibia.test",
+		PromoCode:      &code20,
+		IdempotencyKey: "promo-pct-1",
+	})
+	if err != nil {
+		t.Fatalf("purchase with WELCOME20 failed: %v", err)
+	}
+	if discountedTicket.Status != domain.TicketStatusPendingPayment ||
+		discountedTicket.DiscountMinor != 2000 ||
+		discountedTicket.FinalPriceMinor == nil || *discountedTicket.FinalPriceMinor != 8000 ||
+		discountedTicket.PromoCodeID == nil || *discountedTicket.PromoCodeID != pctPromo.ID {
+		t.Fatalf("unexpected discounted ticket: %+v", discountedTicket)
+	}
+	if payments.createCalls != 1 || payments.lastAmount != 8000 {
+		t.Fatalf("expected gRPC CreatePaymentIntent called once with 8000, got calls=%d amount=%d", payments.createCalls, payments.lastAmount)
+	}
+
+	// Second purchase with exhausted max_uses=1 -> ErrPromoQuotaExceeded.
+	if _, err := svc.PurchaseTicket(ctx, visitor, service.PurchaseTicketInput{
+		EventID:        eventID,
+		TicketTypeID:   paidTier.ID,
+		AttendeeName:   "Second Buyer",
+		AttendeeEmail:  "buyer2@xhibia.test",
+		PromoCode:      &code20,
+		IdempotencyKey: "promo-pct-2",
+	}); !errors.Is(err, domain.ErrPromoQuotaExceeded) {
+		t.Fatalf("expected ErrPromoQuotaExceeded on second use, got %v", err)
+	}
+
+	// 4. Fixed amount promo (2500 minor units) -> charges 7500.
+	_, err = svc.CreatePromoCode(ctx, admin, service.CreatePromoCodeInput{
+		EventID:       eventID,
+		Code:          "FLAT25",
+		DiscountType:  "fixed",
+		DiscountValue: 2500,
+	})
+	if err != nil {
+		t.Fatalf("create fixed promo: %v", err)
+	}
+	codeFlat := "FLAT25"
+	flatTicket, err := svc.PurchaseTicket(ctx, visitor, service.PurchaseTicketInput{
+		EventID:        eventID,
+		TicketTypeID:   paidTier.ID,
+		AttendeeName:   "Flat Buyer",
+		AttendeeEmail:  "flat@xhibia.test",
+		PromoCode:      &codeFlat,
+		IdempotencyKey: "promo-flat-1",
+	})
+	if err != nil {
+		t.Fatalf("purchase with FLAT25 failed: %v", err)
+	}
+	if flatTicket.DiscountMinor != 2500 || flatTicket.FinalPriceMinor == nil || *flatTicket.FinalPriceMinor != 7500 || payments.lastAmount != 7500 {
+		t.Fatalf("unexpected flat discounted ticket: %+v (lastAmount=%d)", flatTicket, payments.lastAmount)
+	}
+
+	// 5. 100% discount promo -> skips gRPC payment, issues immediately with payment_channel="free".
+	callsBeforeFree := payments.createCalls
+	_, err = svc.CreatePromoCode(ctx, admin, service.CreatePromoCodeInput{
+		EventID:       eventID,
+		Code:          "VIPFREE100",
+		DiscountType:  "percentage",
+		DiscountValue: 100,
+	})
+	if err != nil {
+		t.Fatalf("create 100%% promo: %v", err)
+	}
+	codeFree := "VIPFREE100"
+	freeTicket, err := svc.PurchaseTicket(ctx, visitor, service.PurchaseTicketInput{
+		EventID:        eventID,
+		TicketTypeID:   paidTier.ID,
+		AttendeeName:   "Comp VIP",
+		AttendeeEmail:  "comp@xhibia.test",
+		PromoCode:      &codeFree,
+		IdempotencyKey: "promo-free-100",
+	})
+	if err != nil {
+		t.Fatalf("purchase with VIPFREE100 failed: %v", err)
+	}
+	if freeTicket.Status != domain.TicketStatusIssued ||
+		freeTicket.PaymentChannel != domain.PaymentChannelFree ||
+		freeTicket.QRToken == nil ||
+		freeTicket.DiscountMinor != 10000 ||
+		freeTicket.FinalPriceMinor == nil || *freeTicket.FinalPriceMinor != 0 {
+		t.Fatalf("expected immediate free issued ticket, got %+v", freeTicket)
+	}
+	if payments.createCalls != callsBeforeFree {
+		t.Fatalf("expected gRPC payment skipped for 100%% discount, calls jumped from %d to %d", callsBeforeFree, payments.createCalls)
+	}
+
+	// 6. Expired & Inactive promos fail cleanly.
+	past := time.Now().UTC().Add(-1 * time.Hour)
+	_, err = svc.CreatePromoCode(ctx, admin, service.CreatePromoCodeInput{
+		EventID:       eventID,
+		Code:          "EXPIRED10",
+		DiscountType:  "percentage",
+		DiscountValue: 10,
+		ExpiresAt:     &past,
+	})
+	if err != nil {
+		t.Fatalf("create expired promo: %v", err)
+	}
+	if _, err := svc.ValidatePromoCode(ctx, service.ValidatePromoCodeInput{
+		EventID: eventID, TicketTypeID: paidTier.ID, Code: "EXPIRED10",
+	}); !errors.Is(err, domain.ErrPromoExpired) {
+		t.Fatalf("expected ErrPromoExpired, got %v", err)
+	}
+
+	inactiveFlag := false
+	inactivePromo, err := svc.CreatePromoCode(ctx, admin, service.CreatePromoCodeInput{
+		EventID:       eventID,
+		Code:          "OFF50",
+		DiscountType:  "percentage",
+		DiscountValue: 50,
+		IsActive:      &inactiveFlag,
+	})
+	if err != nil {
+		t.Fatalf("create inactive promo: %v", err)
+	}
+	if _, err := svc.ValidatePromoCode(ctx, service.ValidatePromoCodeInput{
+		EventID: eventID, TicketTypeID: paidTier.ID, Code: "OFF50",
+	}); !errors.Is(err, domain.ErrPromoInactive) {
+		t.Fatalf("expected ErrPromoInactive, got %v", err)
+	}
+
+	// Reactivate via UpdatePromoCode and verify it validates.
+	reactivated, err := svc.UpdatePromoCode(ctx, admin, service.UpdatePromoCodeInput{
+		PromoCodeID: inactivePromo.ID,
+		SetIsActive: true,
+		IsActive:    true,
+	})
+	if err != nil || !reactivated.IsActive {
+		t.Fatalf("expected reactivated promo, got %+v (%v)", reactivated, err)
+	}
+
+	// 7. Concurrency test: 20 goroutines competing for max_uses=3 on a 100% promo.
+	maxThree := 3
+	_, err = svc.CreatePromoCode(ctx, admin, service.CreatePromoCodeInput{
+		EventID:       eventID,
+		Code:          "RACE3",
+		DiscountType:  "percentage",
+		DiscountValue: 100,
+		MaxUses:       &maxThree,
+	})
+	if err != nil {
+		t.Fatalf("create RACE3 promo: %v", err)
+	}
+	const workers = 20
+	var okCount atomic.Int32
+	var quotaCount atomic.Int32
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := range workers {
+		go func(idx int) {
+			defer wg.Done()
+			raceCode := "RACE3"
+			_, purchaseErr := svc.PurchaseTicket(ctx, &auth.Claims{
+				UserID: uuid.New(),
+				Email:  fmt.Sprintf("r%d@xhibia.test", idx),
+				Role:   domain.RoleVisitor,
+			}, service.PurchaseTicketInput{
+				EventID:        eventID,
+				TicketTypeID:   paidTier.ID,
+				AttendeeName:   fmt.Sprintf("Racer %d", idx),
+				AttendeeEmail:  fmt.Sprintf("r%d@xhibia.test", idx),
+				PromoCode:      &raceCode,
+				IdempotencyKey: fmt.Sprintf("promo-race-%d", idx),
+			})
+			switch {
+			case purchaseErr == nil:
+				okCount.Add(1)
+			case errors.Is(purchaseErr, domain.ErrPromoQuotaExceeded):
+				quotaCount.Add(1)
+			default:
+				t.Errorf("unexpected race error: %v", purchaseErr)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if okCount.Load() != 3 || quotaCount.Load() != workers-3 {
+		t.Fatalf("expected 3 successes and %d quota_exceeded, got ok=%d quota=%d", workers-3, okCount.Load(), quotaCount.Load())
 	}
 }

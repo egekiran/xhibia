@@ -137,6 +137,11 @@ const TRANSLATED_ERROR_CODES = new Set([
   'sold_out',
   'forbidden',
   'invalid_input',
+  'promo_not_found',
+  'promo_inactive',
+  'promo_expired',
+  'promo_quota_exceeded',
+  'duplicate_promo_code',
 ])
 
 export function extractApiErrorMessage(err: unknown, fallback?: string): string {

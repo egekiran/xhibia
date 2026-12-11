@@ -171,6 +171,30 @@ export type PaymentChannel = 'online' | 'cash' | 'pos' | 'free'
 
 export type WalkInPaymentMethod = 'free' | 'cash' | 'pos'
 
+export type DiscountType = 'percentage' | 'fixed'
+
+export interface PromoCode {
+  id: string
+  event_id: string
+  code: string
+  discount_type: DiscountType
+  discount_value: number
+  max_uses: number | null
+  used_count: number
+  expires_at: string | null
+  is_active: boolean
+  created_at: string
+}
+
+export interface PromoValidationResult {
+  code: string
+  discount_type: DiscountType
+  discount_value: number
+  original_price_minor: number
+  discount_minor: number
+  final_price_minor: number
+}
+
 export interface Ticket {
   id: string
   event_id: string
@@ -188,6 +212,9 @@ export interface Ticket {
   payment_id: string | null
   payment_channel?: PaymentChannel
   issued_by_user_id?: string | null
+  promo_code_id?: string | null
+  discount_minor?: number
+  final_price_minor?: number | null
   status: TicketStatus
   qr_token: string | null
   checked_in_at: string | null

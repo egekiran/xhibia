@@ -2,13 +2,13 @@
 import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute } from 'vue-router'
-import { ArrowLeft, CheckCircle2, CreditCard, XCircle } from 'lucide-vue-next'
+import { ArrowLeft, CheckCircle2, CreditCard, Tag, X, XCircle } from 'lucide-vue-next'
 import { extractApiErrorCode, extractApiErrorMessage } from '@/api/client'
 import { eventsApi, paymentsApi, ticketingApi } from '@/api/services'
 import QrCodeCanvas from '@/components/QrCodeCanvas.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
 import { useAuthStore } from '@/stores/auth'
-import type { EventItem, Ticket, TicketType } from '@/types/api'
+import type { EventItem, PromoValidationResult, Ticket, TicketType } from '@/types/api'
 import { formatDateTime, formatMoney } from '@/utils/format'
 
 type Step = 'attendee' | 'payment' | 'issued' | 'failed'
@@ -40,6 +40,16 @@ const pendingTicket = ref<Ticket | null>(null)
 const issuedTicket = ref<Ticket | null>(null)
 const cardLast4 = ref('4242')
 const failureReason = ref<string | null>(null)
+
+const promoCodeInput = ref('')
+const appliedPromo = ref<PromoValidationResult | null>(null)
+const validatingPromo = ref(false)
+const promoError = ref<string | null>(null)
+
+const isPaidTier = computed(() => (ticketType.value?.price_minor ?? 0) > 0)
+const effectiveTotalMinor = computed(() =>
+  appliedPromo.value ? appliedPromo.value.final_price_minor : (ticketType.value?.price_minor ?? 0),
+)
 
 async function loadCheckoutData(): Promise<void> {
   loading.value = true
@@ -111,9 +121,46 @@ function mapCheckoutError(err: unknown): string {
       return t('errors.event_capacity_reached')
     case 'sold_out':
       return t('errors.sold_out')
+    case 'promo_not_found':
+      return t('errors.promo_not_found')
+    case 'promo_inactive':
+      return t('errors.promo_inactive')
+    case 'promo_expired':
+      return t('errors.promo_expired')
+    case 'promo_quota_exceeded':
+      return t('errors.promo_quota_exceeded')
     default:
       return extractApiErrorMessage(err, t('checkout.purchaseError'))
   }
+}
+
+async function handleApplyPromoCode(): Promise<void> {
+  if (!ticketType.value) return
+  const trimmed = promoCodeInput.value.trim()
+  if (!trimmed) return
+
+  promoError.value = null
+  validatingPromo.value = true
+  try {
+    const result = await ticketingApi.validatePromoCode({
+      event_id: ticketType.value.event_id,
+      ticket_type_id: ticketType.value.id,
+      code: trimmed,
+    })
+    appliedPromo.value = result
+    promoCodeInput.value = result.code
+  } catch (err) {
+    appliedPromo.value = null
+    promoError.value = extractApiErrorMessage(err, t('checkout.promoValidateError'))
+  } finally {
+    validatingPromo.value = false
+  }
+}
+
+function handleRemovePromoCode(): void {
+  appliedPromo.value = null
+  promoCodeInput.value = ''
+  promoError.value = null
 }
 
 async function handleReserveOrPurchase(): Promise<void> {
@@ -129,6 +176,7 @@ async function handleReserveOrPurchase(): Promise<void> {
       attendee_email: attendeeEmail.value.trim(),
       attendee_company: collectCompanyInfo.value ? attendeeCompany.value.trim() || null : null,
       attendee_title: collectCompanyInfo.value ? attendeeTitle.value.trim() || null : null,
+      promo_code: appliedPromo.value?.code ?? null,
       idempotency_key: requestKey.value,
     })
 
@@ -184,6 +232,7 @@ function resetCheckout(): void {
   issuedTicket.value = null
   failureReason.value = null
   errorMessage.value = null
+  promoError.value = null
   cardLast4.value = '4242'
   requestKey.value = crypto.randomUUID()
   step.value = 'attendee'
@@ -224,6 +273,9 @@ onMounted(loadCheckoutData)
         </div>
         <div class="text-right">
           <p class="text-lg font-semibold text-slate-900">
+            {{ formatMoney(effectiveTotalMinor, ticketType.currency) }}
+          </p>
+          <p v-if="appliedPromo" class="text-xs text-slate-400 line-through">
             {{ formatMoney(ticketType.price_minor, ticketType.currency) }}
           </p>
           <p class="text-xs text-slate-500">
@@ -317,6 +369,70 @@ onMounted(loadCheckoutData)
           </div>
         </div>
 
+        <!-- Promo Code & Price Breakdown (Paid Tickets Only) -->
+        <div v-if="isPaidTier" class="space-y-3 rounded-md border border-slate-200 bg-slate-50/70 p-3.5">
+          <div>
+            <label for="checkout-promo-code" class="block text-xs font-medium text-slate-700">
+              {{ t('checkout.promoLabel') }}
+            </label>
+
+            <div v-if="appliedPromo" class="mt-1.5 flex items-center justify-between gap-2 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800">
+              <div class="inline-flex items-center gap-1.5 font-medium">
+                <Tag class="h-3.5 w-3.5 text-emerald-600" />
+                <span>{{ t('checkout.promoApplied', { code: appliedPromo.code }) }}</span>
+              </div>
+              <button
+                type="button"
+                class="inline-flex items-center gap-1 font-medium text-emerald-700 hover:text-emerald-950 cursor-pointer"
+                @click="handleRemovePromoCode"
+              >
+                <X class="h-3.5 w-3.5" />
+                <span>{{ t('common.remove') }}</span>
+              </button>
+            </div>
+
+            <div v-else class="mt-1.5 flex gap-2">
+              <input
+                id="checkout-promo-code"
+                v-model="promoCodeInput"
+                type="text"
+                maxlength="50"
+                :disabled="validatingPromo || submitting"
+                :placeholder="t('checkout.promoPlaceholder')"
+                class="block flex-1 rounded-md border border-slate-300 bg-white px-3 py-1.5 font-mono text-sm text-slate-900 placeholder:font-sans placeholder:text-slate-400 focus:border-slate-900 focus:outline-none disabled:bg-slate-100"
+                @keydown.enter.prevent="handleApplyPromoCode"
+              />
+              <button
+                type="button"
+                :disabled="validatingPromo || submitting || !promoCodeInput.trim()"
+                class="rounded-md border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
+                @click="handleApplyPromoCode"
+              >
+                {{ validatingPromo ? t('checkout.promoApplying') : t('checkout.promoApply') }}
+              </button>
+            </div>
+
+            <p v-if="promoError" role="alert" class="mt-1.5 text-xs text-rose-700">
+              {{ promoError }}
+            </p>
+          </div>
+
+          <dl class="space-y-1 border-t border-slate-200 pt-2.5 text-xs">
+            <div class="flex items-center justify-between text-slate-600">
+              <dt>{{ t('checkout.subtotal') }}</dt>
+              <dd>{{ formatMoney(ticketType.price_minor, ticketType.currency) }}</dd>
+            </div>
+            <div v-if="appliedPromo" class="flex items-center justify-between font-medium text-emerald-700">
+              <dt>{{ t('checkout.discount') }} ({{ appliedPromo.code }})</dt>
+              <dd>-{{ formatMoney(appliedPromo.discount_minor, ticketType.currency) }}</dd>
+            </div>
+            <div class="flex items-center justify-between border-t border-slate-200 pt-1.5 text-sm font-semibold text-slate-900">
+              <dt>{{ t('checkout.total') }}</dt>
+              <dd>{{ formatMoney(effectiveTotalMinor, ticketType.currency) }}</dd>
+            </div>
+          </dl>
+        </div>
+
         <button
           type="submit"
           :disabled="submitting || purchaseUnavailableReason !== null"
@@ -325,7 +441,7 @@ onMounted(loadCheckoutData)
           {{
             submitting
               ? t('checkout.processing')
-              : ticketType.price_minor === 0
+              : effectiveTotalMinor === 0
                 ? t('checkout.issueFreeTicket')
                 : t('checkout.continueToPayment')
           }}
@@ -374,7 +490,7 @@ onMounted(loadCheckoutData)
           {{
             submitting
               ? t('checkout.confirmingPayment')
-              : t('checkout.payAmount', { amount: formatMoney(ticketType.price_minor, ticketType.currency) })
+              : t('checkout.payAmount', { amount: formatMoney(effectiveTotalMinor, ticketType.currency) })
           }}
         </button>
       </form>

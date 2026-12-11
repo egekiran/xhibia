@@ -38,7 +38,7 @@ func TestPostgresQuotaLockingAndRedisCheckInIntegration(t *testing.T) {
 		t.Fatalf("run migrations: %v", err)
 	}
 
-	if _, err := pool.Exec(ctx, "TRUNCATE TABLE tickets, ticket_types, event_capacities"); err != nil {
+	if _, err := pool.Exec(ctx, "TRUNCATE TABLE tickets, promo_codes, ticket_types, event_capacities"); err != nil {
 		t.Fatalf("truncate tables: %v", err)
 	}
 
@@ -354,5 +354,119 @@ func TestPostgresQuotaLockingAndRedisCheckInIntegration(t *testing.T) {
 	})
 	if err != nil || !passResReplay.AlreadyExists || passResReplay.Ticket.ID != passRes1.Ticket.ID {
 		t.Fatalf("expected idempotent replay on exhibitor pass, got %+v (%v)", passResReplay, err)
+	}
+
+	// Step 4A: Verify real PostgreSQL promo codes, discounts, 100% free issuance, and concurrent quota locking.
+	promoEventID := uuid.New()
+	promoTier, err := repo.CreateTicketType(ctx, domain.TicketType{
+		EventID:    promoEventID,
+		Name:       "Paid Conference Pass",
+		PriceMinor: 10000,
+		Currency:   "TRY",
+		Quota:      50,
+		IsActive:   true,
+	})
+	if err != nil {
+		t.Fatalf("create promo tier: %v", err)
+	}
+
+	maxThree := 3
+	freePromo, err := repo.CreatePromoCode(ctx, domain.PromoCode{
+		EventID:       promoEventID,
+		Code:          "PGFREE100",
+		DiscountType:  domain.DiscountTypePercentage,
+		DiscountValue: 100,
+		MaxUses:       &maxThree,
+		IsActive:      true,
+	})
+	if err != nil {
+		t.Fatalf("CreatePromoCode failed: %v", err)
+	}
+	if _, err := repo.CreatePromoCode(ctx, domain.PromoCode{
+		EventID:       promoEventID,
+		Code:          "PGFREE100",
+		DiscountType:  domain.DiscountTypePercentage,
+		DiscountValue: 10,
+		IsActive:      true,
+	}); !errors.Is(err, domain.ErrDuplicatePromoCode) {
+		t.Fatalf("expected ErrDuplicatePromoCode in postgres, got %v", err)
+	}
+
+	const promoWorkers = 12
+	var promoIssued atomic.Int32
+	var promoExhausted atomic.Int32
+	var promoWG sync.WaitGroup
+	promoWG.Add(promoWorkers)
+	for i := range promoWorkers {
+		go func(idx int) {
+			defer promoWG.Done()
+			res, rErr := repo.ReserveAndCreateTicket(ctx, repository.ReserveTicketParams{
+				EventID:        promoEventID,
+				TicketTypeID:   promoTier.ID,
+				UserID:         uuid.New(),
+				IdempotencyKey: fmt.Sprintf("pg-promo-race-%d", idx),
+				AttendeeName:   fmt.Sprintf("Promo Racer %d", idx),
+				AttendeeEmail:  fmt.Sprintf("pr%d@xhibia.test", idx),
+				PromoCode:      "PGFREE100",
+				GenerateQR:     func(id, _ uuid.UUID) (string, error) { return "qr_promo_" + id.String(), nil },
+			})
+			switch {
+			case rErr == nil:
+				if res.FinalPriceMinor != 0 || res.Ticket.DiscountMinor != 10000 ||
+					res.Ticket.PaymentChannel != domain.PaymentChannelFree ||
+					res.Ticket.Status != domain.TicketStatusIssued ||
+					res.Ticket.PromoCodeID == nil || *res.Ticket.PromoCodeID != freePromo.ID {
+					t.Errorf("unexpected 100%% promo ticket: %+v", res.Ticket)
+				}
+				promoIssued.Add(1)
+			case errors.Is(rErr, domain.ErrPromoQuotaExceeded):
+				promoExhausted.Add(1)
+			default:
+				t.Errorf("unexpected postgres promo reserve error: %v", rErr)
+			}
+		}(i)
+	}
+	promoWG.Wait()
+	if promoIssued.Load() != 3 || promoExhausted.Load() != promoWorkers-3 {
+		t.Fatalf("expected 3 issued and %d promo_quota_exceeded in postgres, got issued=%d exhausted=%d",
+			promoWorkers-3, promoIssued.Load(), promoExhausted.Load())
+	}
+
+	// Verify 20% discount + cancellation releases promo used_count.
+	maxOne := 1
+	_, err = repo.CreatePromoCode(ctx, domain.PromoCode{
+		EventID:       promoEventID,
+		Code:          "PG20",
+		DiscountType:  domain.DiscountTypePercentage,
+		DiscountValue: 20,
+		MaxUses:       &maxOne,
+		IsActive:      true,
+	})
+	if err != nil {
+		t.Fatalf("create PG20 promo: %v", err)
+	}
+	res20, err := repo.ReserveAndCreateTicket(ctx, repository.ReserveTicketParams{
+		EventID:        promoEventID,
+		TicketTypeID:   promoTier.ID,
+		UserID:         uuid.New(),
+		IdempotencyKey: "pg-promo-20-1",
+		AttendeeName:   "Discounted Buyer",
+		AttendeeEmail:  "disc@xhibia.test",
+		PromoCode:      "PG20",
+		GenerateQR:     func(id, _ uuid.UUID) (string, error) { return "qr_" + id.String(), nil },
+	})
+	if err != nil {
+		t.Fatalf("reserve PG20 failed: %v", err)
+	}
+	if res20.FinalPriceMinor != 8000 || res20.Ticket.DiscountMinor != 2000 || res20.Ticket.Status != domain.TicketStatusPendingPayment {
+		t.Fatalf("unexpected PG20 reservation: %+v", res20)
+	}
+	// Cancelling the pending ticket releases both ticket_type sold_count and promo_code used_count.
+	if _, err := repo.CancelTicketAndReleaseQuota(ctx, res20.Ticket.ID); err != nil {
+		t.Fatalf("cancel PG20 ticket failed: %v", err)
+	}
+	reloadedPG20, err := repo.GetPromoCodeByEventAndCode(ctx, promoEventID, "PG20")
+	if err != nil || reloadedPG20.UsedCount != 0 {
+		t.Fatalf("expected PG20 used_count restored to 0 after cancel, got %+v (%v)", reloadedPG20, err)
 	}
 }

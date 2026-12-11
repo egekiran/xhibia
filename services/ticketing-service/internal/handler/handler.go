@@ -216,7 +216,204 @@ type purchaseTicketRequest struct {
 	AttendeeEmail   string  `json:"attendee_email"`
 	AttendeeCompany *string `json:"attendee_company"`
 	AttendeeTitle   *string `json:"attendee_title"`
+	PromoCode       *string `json:"promo_code"`
 	IdempotencyKey  string  `json:"idempotency_key"`
+}
+
+type createPromoCodeRequest struct {
+	Code          string     `json:"code"`
+	DiscountType  string     `json:"discount_type"`
+	DiscountValue int        `json:"discount_value"`
+	MaxUses       *int       `json:"max_uses"`
+	ExpiresAt     *time.Time `json:"expires_at"`
+	IsActive      *bool      `json:"is_active"`
+}
+
+type patchInt struct {
+	Set   bool
+	Value *int
+}
+
+func (p *patchInt) UnmarshalJSON(data []byte) error {
+	p.Set = true
+	if string(data) == "null" {
+		p.Value = nil
+		return nil
+	}
+	var v int
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	p.Value = &v
+	return nil
+}
+
+type patchTime struct {
+	Set   bool
+	Value *time.Time
+}
+
+func (p *patchTime) UnmarshalJSON(data []byte) error {
+	p.Set = true
+	if string(data) == "null" {
+		p.Value = nil
+		return nil
+	}
+	var v time.Time
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	p.Value = &v
+	return nil
+}
+
+type updatePromoCodeRequest struct {
+	IsActive  *bool     `json:"is_active"`
+	MaxUses   patchInt  `json:"max_uses"`
+	ExpiresAt patchTime `json:"expires_at"`
+}
+
+type validatePromoCodeRequest struct {
+	EventID      string `json:"event_id"`
+	TicketTypeID string `json:"ticket_type_id"`
+	Code         string `json:"code"`
+}
+
+func (h *Handler) CreatePromoCode(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.ClaimsFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "Unauthenticated.")
+		return
+	}
+
+	eventID, err := uuid.Parse(chi.URLParam(r, "event_id"))
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "invalid_input", "event_id path parameter must be a valid UUID.")
+		return
+	}
+
+	var req createPromoCodeRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+
+	created, err := h.svc.CreatePromoCode(r.Context(), claims, service.CreatePromoCodeInput{
+		EventID:       eventID,
+		Code:          req.Code,
+		DiscountType:  req.DiscountType,
+		DiscountValue: req.DiscountValue,
+		MaxUses:       req.MaxUses,
+		ExpiresAt:     req.ExpiresAt,
+		IsActive:      req.IsActive,
+	})
+	if err != nil {
+		h.handleDomainError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, map[string]any{"data": created})
+}
+
+func (h *Handler) ListPromoCodes(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.ClaimsFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "Unauthenticated.")
+		return
+	}
+
+	eventID, err := uuid.Parse(chi.URLParam(r, "event_id"))
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "invalid_input", "event_id path parameter must be a valid UUID.")
+		return
+	}
+
+	promos, err := h.svc.ListPromoCodes(r.Context(), claims, eventID)
+	if err != nil {
+		h.handleDomainError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"data": promos})
+}
+
+func (h *Handler) UpdatePromoCode(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.ClaimsFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "Unauthenticated.")
+		return
+	}
+
+	promoCodeID, err := uuid.Parse(chi.URLParam(r, "promo_code_id"))
+	if err != nil {
+		writeError(w, http.StatusNotFound, "promo_not_found", "Promo code not found.")
+		return
+	}
+
+	var req updatePromoCodeRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+
+	var isActive bool
+	setIsActive := req.IsActive != nil
+	if setIsActive {
+		isActive = *req.IsActive
+	}
+
+	updated, err := h.svc.UpdatePromoCode(r.Context(), claims, service.UpdatePromoCodeInput{
+		PromoCodeID:  promoCodeID,
+		SetIsActive:  setIsActive,
+		IsActive:     isActive,
+		SetMaxUses:   req.MaxUses.Set,
+		MaxUses:      req.MaxUses.Value,
+		SetExpiresAt: req.ExpiresAt.Set,
+		ExpiresAt:    req.ExpiresAt.Value,
+	})
+	if err != nil {
+		h.handleDomainError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"data": updated})
+}
+
+func (h *Handler) ValidatePromoCode(w http.ResponseWriter, r *http.Request) {
+	if _, ok := auth.ClaimsFromContext(r.Context()); !ok {
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "Unauthenticated.")
+		return
+	}
+
+	var req validatePromoCodeRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+
+	eventID, err := uuid.Parse(req.EventID)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "invalid_input", "event_id must be a valid UUID.")
+		return
+	}
+
+	ticketTypeID, err := uuid.Parse(req.TicketTypeID)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "invalid_input", "ticket_type_id must be a valid UUID.")
+		return
+	}
+
+	res, err := h.svc.ValidatePromoCode(r.Context(), service.ValidatePromoCodeInput{
+		EventID:      eventID,
+		TicketTypeID: ticketTypeID,
+		Code:         req.Code,
+	})
+	if err != nil {
+		h.handleDomainError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"data": res})
 }
 
 func (h *Handler) PurchaseTicket(w http.ResponseWriter, r *http.Request) {
@@ -251,6 +448,7 @@ func (h *Handler) PurchaseTicket(w http.ResponseWriter, r *http.Request) {
 		AttendeeEmail:   req.AttendeeEmail,
 		AttendeeCompany: req.AttendeeCompany,
 		AttendeeTitle:   req.AttendeeTitle,
+		PromoCode:       req.PromoCode,
 		IdempotencyKey:  req.IdempotencyKey,
 	})
 	if err != nil {
@@ -562,6 +760,16 @@ func (h *Handler) handleDomainError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "per_user_limit_reached", "Maximum ticket limit per user reached for this tier.")
 	case errors.Is(err, domain.ErrEventCapacityReached):
 		writeError(w, http.StatusConflict, "event_capacity_reached", "Event total venue capacity has been reached.")
+	case errors.Is(err, domain.ErrDuplicatePromoCode):
+		writeError(w, http.StatusConflict, "duplicate_promo_code", "A promo code with this code already exists for this event.")
+	case errors.Is(err, domain.ErrPromoNotFound):
+		writeError(w, http.StatusNotFound, "promo_not_found", "Promo code not found.")
+	case errors.Is(err, domain.ErrPromoInactive):
+		writeError(w, http.StatusBadRequest, "promo_inactive", "Promo code is not active.")
+	case errors.Is(err, domain.ErrPromoExpired):
+		writeError(w, http.StatusBadRequest, "promo_expired", "Promo code has expired.")
+	case errors.Is(err, domain.ErrPromoQuotaExceeded):
+		writeError(w, http.StatusConflict, "promo_quota_exceeded", "Promo code usage limit has been reached.")
 	case errors.Is(err, domain.ErrPaymentUpstream):
 		writeError(w, http.StatusBadGateway, "payment_service_error", "Failed to communicate with payment service.")
 	default:

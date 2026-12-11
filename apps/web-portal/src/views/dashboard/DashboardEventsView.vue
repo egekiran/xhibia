@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { ArrowLeft, ArrowRight, Check, Copy, KeyRound, Pencil, Plus, Ticket, X } from 'lucide-vue-next'
+import { ArrowLeft, ArrowRight, Check, Copy, KeyRound, Pencil, Plus, Tag, Ticket, X } from 'lucide-vue-next'
 import { extractApiErrorMessage } from '@/api/client'
 import { eventsApi, ticketingApi } from '@/api/services'
 import BaseModal from '@/components/BaseModal.vue'
@@ -10,11 +10,13 @@ import StatusBadge from '@/components/StatusBadge.vue'
 import TicketSegmentDraftList from '@/components/TicketSegmentDraftList.vue'
 import { useAuthStore } from '@/stores/auth'
 import type {
+  DiscountType,
   EventApiKeyCreated,
   EventItem,
   EventSettings,
   EventStatus,
   EventType,
+  PromoCode,
   TicketType,
 } from '@/types/api'
 import {
@@ -229,6 +231,29 @@ const apiKeyName = ref('')
 const generatingKey = ref(false)
 const createdApiKey = ref<EventApiKeyCreated | null>(null)
 const copiedKey = ref(false)
+
+// Promo Codes Modal
+const promoModalEvent = ref<EventItem | null>(null)
+const promoCodes = ref<PromoCode[]>([])
+const loadingPromos = ref(false)
+const savingPromo = ref(false)
+const togglingPromoId = ref<string | null>(null)
+const promoModalError = ref<string | null>(null)
+const promoModalNotice = ref<string | null>(null)
+const promoDisplayCurrency = ref('TRY')
+const promoForm = reactive<{
+  code: string
+  discount_type: DiscountType
+  discount_value: string | number
+  max_uses: string | number
+  expires_at: string
+}>({
+  code: '',
+  discount_type: 'percentage',
+  discount_value: '20',
+  max_uses: '',
+  expires_at: '',
+})
 
 async function loadEvents(): Promise<void> {
   loading.value = true
@@ -501,6 +526,127 @@ async function copyApiKey(): Promise<void> {
   copiedKey.value = true
 }
 
+function formatPromoDiscount(promo: PromoCode): string {
+  if (promo.discount_type === 'percentage') {
+    return `${promo.discount_value}%`
+  }
+  return formatMoney(promo.discount_value, promoDisplayCurrency.value)
+}
+
+async function openPromoModal(event: EventItem): Promise<void> {
+  promoModalEvent.value = event
+  promoCodes.value = []
+  promoModalError.value = null
+  promoModalNotice.value = null
+  promoForm.code = ''
+  promoForm.discount_type = 'percentage'
+  promoForm.discount_value = '20'
+  promoForm.max_uses = ''
+  promoForm.expires_at = ''
+  promoDisplayCurrency.value =
+    selectedEventForTiers.value?.id === event.id
+      ? (selectedEventTicketTypes.value[0]?.currency ?? 'TRY')
+      : 'TRY'
+
+  loadingPromos.value = true
+  try {
+    const [loadedPromos, loadedTiers] = await Promise.all([
+      ticketingApi.listPromoCodes(event.id),
+      selectedEventForTiers.value?.id === event.id
+        ? Promise.resolve(selectedEventTicketTypes.value)
+        : ticketingApi.listTicketTypes(event.id).catch(() => []),
+    ])
+    promoCodes.value = loadedPromos
+    if (loadedTiers[0]?.currency) {
+      promoDisplayCurrency.value = loadedTiers[0].currency
+    }
+  } catch (err) {
+    promoModalError.value = extractApiErrorMessage(err, t('dashboardEvents.promoLoadFailed'))
+  } finally {
+    loadingPromos.value = false
+  }
+}
+
+async function handleCreatePromoCode(): Promise<void> {
+  if (!promoModalEvent.value) return
+  promoModalError.value = null
+  promoModalNotice.value = null
+
+  const normalizedCode = promoForm.code.trim()
+  if (!normalizedCode) {
+    promoModalError.value = t('dashboardEvents.promoValidationCodeRequired')
+    return
+  }
+
+  let discountValueInt = 0
+  const rawVal = normalizeNumericInput(promoForm.discount_value)
+  if (promoForm.discount_type === 'percentage') {
+    const parsedPct = Number.parseInt(rawVal, 10)
+    if (!Number.isFinite(parsedPct) || parsedPct < 1 || parsedPct > 100 || String(parsedPct) !== rawVal) {
+      promoModalError.value = t('dashboardEvents.promoValidationPercentageRange')
+      return
+    }
+    discountValueInt = parsedPct
+  } else {
+    const parsedFixed = Number.parseFloat(rawVal)
+    if (!Number.isFinite(parsedFixed) || parsedFixed <= 0) {
+      promoModalError.value = t('dashboardEvents.promoValidationFixedPositive')
+      return
+    }
+    discountValueInt = Math.round(parsedFixed * 100)
+    if (discountValueInt <= 0) {
+      promoModalError.value = t('dashboardEvents.promoValidationFixedPositive')
+      return
+    }
+  }
+
+  const maxUses = parseOptionalPositiveInt(promoForm.max_uses)
+  if (normalizeNumericInput(promoForm.max_uses) && maxUses === null) {
+    promoModalError.value = t('dashboardEvents.promoValidationMaxUsesInvalid')
+    return
+  }
+
+  const expiresAt = promoForm.expires_at ? new Date(promoForm.expires_at).toISOString() : null
+
+  savingPromo.value = true
+  try {
+    const created = await ticketingApi.createPromoCode(promoModalEvent.value.id, {
+      code: normalizedCode,
+      discount_type: promoForm.discount_type,
+      discount_value: discountValueInt,
+      max_uses: maxUses,
+      expires_at: expiresAt,
+      is_active: true,
+    })
+    promoCodes.value = [created, ...promoCodes.value]
+    promoForm.code = ''
+    promoForm.max_uses = ''
+    promoForm.expires_at = ''
+    promoModalNotice.value = t('dashboardEvents.promoCreatedFeedback', { code: created.code })
+  } catch (err) {
+    promoModalError.value = extractApiErrorMessage(err, t('dashboardEvents.promoCreateFailed'))
+  } finally {
+    savingPromo.value = false
+  }
+}
+
+async function handleTogglePromoActive(promo: PromoCode): Promise<void> {
+  togglingPromoId.value = promo.id
+  promoModalError.value = null
+  promoModalNotice.value = null
+  try {
+    const updated = await ticketingApi.updatePromoCode(promo.id, {
+      is_active: !promo.is_active,
+    })
+    promoCodes.value = promoCodes.value.map((item) => (item.id === updated.id ? updated : item))
+    promoModalNotice.value = t('dashboardEvents.promoStatusUpdatedFeedback', { code: updated.code })
+  } catch (err) {
+    promoModalError.value = extractApiErrorMessage(err, t('dashboardEvents.promoUpdateFailed'))
+  } finally {
+    togglingPromoId.value = null
+  }
+}
+
 onMounted(loadEvents)
 </script>
 
@@ -621,6 +767,14 @@ onMounted(loadEvents)
                   >
                     <Ticket class="h-3.5 w-3.5" />
                     <span>{{ t('dashboardEvents.addTierShort') }}</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 cursor-pointer"
+                    @click="openPromoModal(event)"
+                  >
+                    <Tag class="h-3.5 w-3.5" />
+                    <span>{{ t('dashboardEvents.promoCodesButton') }}</span>
                   </button>
                   <button
                     type="button"
@@ -1347,6 +1501,206 @@ onMounted(loadEvents)
           </button>
         </div>
       </form>
+    </BaseModal>
+
+    <!-- Promo Codes Modal -->
+    <BaseModal
+      :open="promoModalEvent !== null"
+      :title="t('dashboardEvents.promoModalTitle', { title: promoModalEvent?.title ?? '' })"
+      max-width-class="max-w-2xl"
+      @close="promoModalEvent = null"
+    >
+      <div class="space-y-5">
+        <div
+          v-if="promoModalError"
+          role="alert"
+          class="rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700"
+        >
+          {{ promoModalError }}
+        </div>
+
+        <div
+          v-if="promoModalNotice"
+          role="status"
+          class="rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-700"
+        >
+          {{ promoModalNotice }}
+        </div>
+
+        <!-- Create Promo Code Form -->
+        <form
+          class="space-y-3 rounded-md border border-slate-200 bg-slate-50/70 p-4"
+          @submit.prevent="handleCreatePromoCode"
+        >
+          <p class="text-xs font-semibold text-slate-700">
+            {{ t('dashboardEvents.promoCreateHeading') }}
+          </p>
+
+          <div class="grid gap-3 sm:grid-cols-3">
+            <div>
+              <label for="promo-code-input" class="block text-xs font-medium text-slate-700">
+                {{ t('dashboardEvents.promoFieldCode') }}
+              </label>
+              <input
+                id="promo-code-input"
+                v-model="promoForm.code"
+                type="text"
+                maxlength="50"
+                required
+                :placeholder="t('dashboardEvents.promoFieldCodePlaceholder')"
+                class="mt-1 block w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-sm text-slate-900 focus:border-slate-900 focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label for="promo-type-select" class="block text-xs font-medium text-slate-700">
+                {{ t('dashboardEvents.promoFieldType') }}
+              </label>
+              <select
+                id="promo-type-select"
+                v-model="promoForm.discount_type"
+                class="mt-1 block w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900 focus:border-slate-900 focus:outline-none"
+              >
+                <option value="percentage">{{ t('dashboardEvents.promoTypePercentage') }}</option>
+                <option value="fixed">{{ t('dashboardEvents.promoTypeFixed') }}</option>
+              </select>
+            </div>
+
+            <div>
+              <label for="promo-value-input" class="block text-xs font-medium text-slate-700">
+                {{
+                  promoForm.discount_type === 'percentage'
+                    ? t('dashboardEvents.promoFieldValuePercentage')
+                    : t('dashboardEvents.promoFieldValueFixed')
+                }}
+              </label>
+              <input
+                id="promo-value-input"
+                v-model="promoForm.discount_value"
+                type="number"
+                :min="promoForm.discount_type === 'percentage' ? 1 : 0.01"
+                :max="promoForm.discount_type === 'percentage' ? 100 : undefined"
+                :step="promoForm.discount_type === 'percentage' ? 1 : 0.01"
+                required
+                class="mt-1 block w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900 focus:border-slate-900 focus:outline-none"
+              />
+            </div>
+          </div>
+
+          <div class="grid gap-3 sm:grid-cols-2">
+            <div>
+              <label for="promo-max-uses" class="block text-xs font-medium text-slate-700">
+                {{ t('dashboardEvents.promoFieldMaxUses') }}
+              </label>
+              <input
+                id="promo-max-uses"
+                v-model="promoForm.max_uses"
+                type="number"
+                min="1"
+                step="1"
+                :placeholder="t('common.unlimited')"
+                class="mt-1 block w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900 focus:border-slate-900 focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label for="promo-expires-at" class="block text-xs font-medium text-slate-700">
+                {{ t('dashboardEvents.promoFieldExpiresAt') }}
+              </label>
+              <input
+                id="promo-expires-at"
+                v-model="promoForm.expires_at"
+                type="datetime-local"
+                class="mt-1 block w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+              />
+            </div>
+          </div>
+
+          <div class="flex justify-end">
+            <button
+              type="submit"
+              :disabled="savingPromo"
+              class="inline-flex items-center gap-1.5 rounded-md bg-slate-900 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-60 cursor-pointer"
+            >
+              <Plus class="h-3.5 w-3.5" />
+              <span>
+                {{
+                  savingPromo
+                    ? t('dashboardEvents.promoCreating')
+                    : t('dashboardEvents.promoCreateSubmit')
+                }}
+              </span>
+            </button>
+          </div>
+        </form>
+
+        <!-- Promo Codes Table -->
+        <div v-if="loadingPromos" class="py-6 text-center text-xs text-slate-400">
+          {{ t('dashboardEvents.promoListLoading') }}
+        </div>
+        <div
+          v-else-if="promoCodes.length === 0"
+          class="rounded-md border border-dashed border-slate-200 py-6 text-center text-xs text-slate-500"
+        >
+          {{ t('dashboardEvents.promoListEmpty') }}
+        </div>
+        <div v-else class="overflow-x-auto rounded-md border border-slate-200">
+          <table class="w-full border-collapse text-left text-xs">
+            <thead class="border-b border-slate-200 bg-slate-50 font-semibold text-slate-600">
+              <tr>
+                <th scope="col" class="px-3 py-2">{{ t('dashboardEvents.promoColCode') }}</th>
+                <th scope="col" class="px-3 py-2">{{ t('dashboardEvents.promoColDiscount') }}</th>
+                <th scope="col" class="px-3 py-2">{{ t('dashboardEvents.promoColUsage') }}</th>
+                <th scope="col" class="px-3 py-2">{{ t('dashboardEvents.promoColExpires') }}</th>
+                <th scope="col" class="px-3 py-2">{{ t('dashboardEvents.promoColStatus') }}</th>
+                <th scope="col" class="px-3 py-2 text-right">{{ t('dashboardEvents.colActions') }}</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100 bg-white">
+              <tr v-for="promo in promoCodes" :key="promo.id" class="hover:bg-slate-50/70">
+                <td class="whitespace-nowrap px-3 py-2.5 font-mono font-semibold text-slate-900">
+                  {{ promo.code }}
+                </td>
+                <td class="whitespace-nowrap px-3 py-2.5 font-medium text-slate-800">
+                  {{ formatPromoDiscount(promo) }}
+                </td>
+                <td class="whitespace-nowrap px-3 py-2.5 text-slate-600">
+                  {{ promo.used_count }} / {{ promo.max_uses ?? t('common.unlimited') }}
+                </td>
+                <td class="whitespace-nowrap px-3 py-2.5 text-slate-600">
+                  {{ promo.expires_at ? formatDateTime(promo.expires_at) : t('dashboardEvents.promoNoExpiry') }}
+                </td>
+                <td class="whitespace-nowrap px-3 py-2.5">
+                  <span
+                    :class="[
+                      'inline-flex items-center rounded-md border px-2 py-0.5 text-[11px] font-medium',
+                      promo.is_active
+                        ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                        : 'border-slate-200 bg-slate-100 text-slate-600',
+                    ]"
+                  >
+                    {{ promo.is_active ? t('dashboardEvents.promoActive') : t('dashboardEvents.promoInactive') }}
+                  </span>
+                </td>
+                <td class="whitespace-nowrap px-3 py-2.5 text-right">
+                  <button
+                    type="button"
+                    :disabled="togglingPromoId === promo.id"
+                    class="rounded border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 cursor-pointer"
+                    @click="handleTogglePromoActive(promo)"
+                  >
+                    {{
+                      promo.is_active
+                        ? t('dashboardEvents.promoToggleDeactivate')
+                        : t('dashboardEvents.promoToggleActivate')
+                    }}
+                  </button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
     </BaseModal>
   </div>
 </template>

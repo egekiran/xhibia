@@ -43,6 +43,55 @@ const (
 	PaymentChannelFree   PaymentChannel = "free"
 )
 
+type DiscountType string
+
+const (
+	DiscountTypePercentage DiscountType = "percentage"
+	DiscountTypeFixed      DiscountType = "fixed"
+)
+
+type PromoCode struct {
+	ID            uuid.UUID    `json:"id"`
+	EventID       uuid.UUID    `json:"event_id"`
+	Code          string       `json:"code"`
+	DiscountType  DiscountType `json:"discount_type"`
+	DiscountValue int          `json:"discount_value"`
+	MaxUses       *int         `json:"max_uses"`
+	UsedCount     int          `json:"used_count"`
+	ExpiresAt     *time.Time   `json:"expires_at"`
+	IsActive      bool         `json:"is_active"`
+	CreatedAt     time.Time    `json:"created_at"`
+}
+
+type PromoValidationResult struct {
+	Code               string       `json:"code"`
+	DiscountType       DiscountType `json:"discount_type"`
+	DiscountValue      int          `json:"discount_value"`
+	OriginalPriceMinor int64        `json:"original_price_minor"`
+	DiscountMinor      int64        `json:"discount_minor"`
+	FinalPriceMinor    int64        `json:"final_price_minor"`
+}
+
+// ComputeDiscount calculates minor-unit discount and final price cleanly without underflow.
+func ComputeDiscount(priceMinor int64, discountType DiscountType, discountValue int) (int64, int64) {
+	if priceMinor <= 0 || discountValue <= 0 {
+		return 0, max(int64(0), priceMinor)
+	}
+	var discountMinor int64
+	switch discountType {
+	case DiscountTypePercentage:
+		discountMinor = (priceMinor * int64(discountValue)) / 100
+		if discountMinor > priceMinor {
+			discountMinor = priceMinor
+		}
+	case DiscountTypeFixed:
+		discountMinor = min(priceMinor, int64(discountValue))
+	default:
+		discountMinor = 0
+	}
+	return discountMinor, priceMinor - discountMinor
+}
+
 type TicketType struct {
 	ID            uuid.UUID  `json:"id"`
 	EventID       uuid.UUID  `json:"event_id"`
@@ -87,6 +136,9 @@ type Ticket struct {
 	PaymentID       *uuid.UUID     `json:"payment_id"`
 	PaymentChannel  PaymentChannel `json:"payment_channel,omitempty"`
 	IssuedByUserID  *uuid.UUID     `json:"issued_by_user_id,omitempty"`
+	PromoCodeID     *uuid.UUID     `json:"promo_code_id,omitempty"`
+	DiscountMinor   int64          `json:"discount_minor"`
+	FinalPriceMinor *int64         `json:"final_price_minor,omitempty"`
 	Status          TicketStatus   `json:"status"`
 	QRToken         *string      `json:"qr_token"`
 	CheckedInAt     *time.Time   `json:"checked_in_at"`

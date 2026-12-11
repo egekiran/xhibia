@@ -41,6 +41,17 @@ func NewRouter(h *Handler, verifier *auth.Verifier, m *metrics.Metrics) http.Han
 			r.With(auth.RequireRoles(domain.RoleSuperAdmin, domain.RoleOrganizer)).
 				Put("/tickets/events/{event_id}/capacity", h.SetEventCapacity)
 
+			r.With(auth.RequireRoles(domain.RoleSuperAdmin, domain.RoleOrganizer)).
+				Post("/tickets/events/{event_id}/promo-codes", h.CreatePromoCode)
+
+			r.With(auth.RequireRoles(domain.RoleSuperAdmin, domain.RoleOrganizer)).
+				Get("/tickets/events/{event_id}/promo-codes", h.ListPromoCodes)
+
+			r.With(auth.RequireRoles(domain.RoleSuperAdmin, domain.RoleOrganizer)).
+				Patch("/tickets/promo-codes/{promo_code_id}", h.UpdatePromoCode)
+
+			r.Post("/tickets/promo-codes/validate", h.ValidatePromoCode)
+
 			r.Post("/tickets/purchase", h.PurchaseTicket)
 			r.Post("/tickets/{ticket_id}/finalize", h.FinalizeTicket)
 			r.Get("/tickets/my", h.ListMyTickets)
