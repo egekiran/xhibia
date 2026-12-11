@@ -99,6 +99,7 @@ type simpleRepo struct {
 	eventCapacities map[uuid.UUID]int
 	promoCodes      map[uuid.UUID]domain.PromoCode
 	tickets         map[uuid.UUID]domain.Ticket
+	waitlist        []domain.WaitlistEntry
 	byQR            map[string]uuid.UUID
 }
 
@@ -672,6 +673,90 @@ func (r *simpleRepo) CreateWalkInTicket(_ context.Context, params repository.Cre
 }
 func (r *simpleRepo) IssueExhibitorPass(_ context.Context, _ repository.IssueExhibitorPassParams) (repository.IssueExhibitorPassResult, error) {
 	return repository.IssueExhibitorPassResult{}, nil
+}
+func (r *simpleRepo) JoinWaitlist(_ context.Context, params repository.JoinWaitlistParams) (domain.WaitlistEntry, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	tt, ok := r.ticketTypes[params.TicketTypeID]
+	if !ok {
+		return domain.WaitlistEntry{}, domain.ErrNotFound
+	}
+	if tt.SoldCount < tt.Quota {
+		return domain.WaitlistEntry{}, domain.ErrTierNotSoldOut
+	}
+	waitingCount := 0
+	for _, w := range r.waitlist {
+		if w.TicketTypeID == params.TicketTypeID && w.Status == domain.WaitlistStatusWaiting {
+			if w.UserID == params.UserID {
+				return domain.WaitlistEntry{}, domain.ErrAlreadyOnWaitlist
+			}
+			waitingCount++
+		}
+	}
+	pos := waitingCount + 1
+	e := domain.WaitlistEntry{
+		ID:             uuid.New(),
+		EventID:        tt.EventID,
+		TicketTypeID:   tt.ID,
+		TicketTypeName: tt.Name,
+		UserID:         params.UserID,
+		AttendeeName:   params.AttendeeName,
+		AttendeeEmail:  params.AttendeeEmail,
+		Status:         domain.WaitlistStatusWaiting,
+		Position:       &pos,
+		CreatedAt:      time.Now().UTC(),
+	}
+	r.waitlist = append(r.waitlist, e)
+	return e, nil
+}
+func (r *simpleRepo) LeaveWaitlist(_ context.Context, ticketTypeID, userID uuid.UUID) (domain.WaitlistEntry, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := range r.waitlist {
+		if r.waitlist[i].TicketTypeID == ticketTypeID && r.waitlist[i].UserID == userID && r.waitlist[i].Status == domain.WaitlistStatusWaiting {
+			r.waitlist[i].Status = domain.WaitlistStatusCancelled
+			r.waitlist[i].Position = nil
+			return r.waitlist[i], nil
+		}
+	}
+	return domain.WaitlistEntry{}, domain.ErrNotFound
+}
+func (r *simpleRepo) ListMyWaitlist(_ context.Context, userID uuid.UUID) ([]domain.WaitlistEntry, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]domain.WaitlistEntry, 0)
+	for _, w := range r.waitlist {
+		if w.UserID == userID && (w.Status == domain.WaitlistStatusWaiting || w.Status == domain.WaitlistStatusNotified) {
+			out = append(out, w)
+		}
+	}
+	return out, nil
+}
+func (r *simpleRepo) ListEventWaitlist(_ context.Context, eventID uuid.UUID) ([]domain.WaitlistEntry, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]domain.WaitlistEntry, 0)
+	for _, w := range r.waitlist {
+		if w.EventID == eventID {
+			out = append(out, w)
+		}
+	}
+	return out, nil
+}
+func (r *simpleRepo) ClaimNextWaitlistEntry(_ context.Context, ticketTypeID uuid.UUID) (*domain.WaitlistEntry, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := range r.waitlist {
+		if r.waitlist[i].TicketTypeID == ticketTypeID && r.waitlist[i].Status == domain.WaitlistStatusWaiting {
+			now := time.Now().UTC()
+			r.waitlist[i].Status = domain.WaitlistStatusNotified
+			r.waitlist[i].NotifiedAt = &now
+			r.waitlist[i].Position = nil
+			cp := r.waitlist[i]
+			return &cp, nil
+		}
+	}
+	return nil, nil
 }
 
 func generateTestRSA(t *testing.T) (*rsa.PrivateKey, string) {
@@ -1342,5 +1427,125 @@ func TestCancelTicketEndpointHTTPAndRBAC(t *testing.T) {
 	router.ServeHTTP(rec, req)
 	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "ticket_already_cancelled") {
 		t.Fatalf("expected 409 ticket_already_cancelled, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestWaitlistEndpointsAndRBAC(t *testing.T) {
+	priv, pubPEM := generateTestRSA(t)
+	verifier := auth.NewVerifier("xhibia-auth", "", pubPEM, time.Hour, 2*time.Second)
+
+	repo := &simpleRepo{
+		ticketTypes:     make(map[uuid.UUID]domain.TicketType),
+		eventCapacities: make(map[uuid.UUID]int),
+		promoCodes:      make(map[uuid.UUID]domain.PromoCode),
+		tickets:         make(map[uuid.UUID]domain.Ticket),
+		byQR:            make(map[string]uuid.UUID),
+	}
+	svc := service.NewTicketingService(repo, mockPayments{}, noopPublisher{}, &simpleCheckin{
+		locks: make(map[string]bool),
+		done:  make(map[string]bool),
+	}, "secret", nil)
+	h := handler.NewHandler(svc, okPinger{}, okPinger{}, okPinger{}, nil)
+	router := handler.NewRouter(h, verifier, metrics.New())
+
+	eventID := uuid.New()
+	orgToken := signTestJWT(t, priv, uuid.New(), domain.RoleOrganizer, &eventID)
+	userAToken := signTestJWT(t, priv, uuid.New(), domain.RoleVisitor, nil)
+	userBToken := signTestJWT(t, priv, uuid.New(), domain.RoleVisitor, nil)
+
+	// Create tier with quota=1
+	ttBody := mustMarshal(t, map[string]any{
+		"event_id":    eventID.String(),
+		"name":        "Tiny Tier",
+		"price_minor": 0,
+		"currency":    "TRY",
+		"quota":       1,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/tickets/types", bytes.NewReader(ttBody))
+	req.Header.Set("Authorization", "Bearer "+orgToken)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	var ttResp struct {
+		Data domain.TicketType `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &ttResp)
+
+	// Join before sold out -> 409 tier_not_sold_out
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/tickets/types/"+ttResp.Data.ID.String()+"/waitlist", nil)
+	req.Header.Set("Authorization", "Bearer "+userBToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "tier_not_sold_out") {
+		t.Fatalf("expected 409 tier_not_sold_out, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// User A fills the spot
+	buyBody := mustMarshal(t, map[string]any{
+		"event_id":        eventID.String(),
+		"ticket_type_id":  ttResp.Data.ID.String(),
+		"attendee_name":   "User A",
+		"attendee_email":  "usera@xhibia.test",
+		"idempotency_key": "http-wl-buy-1",
+	})
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/tickets/purchase", bytes.NewReader(buyBody))
+	req.Header.Set("Authorization", "Bearer "+userAToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 purchase, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// User B joins waitlist -> 201 position 1
+	joinBody := mustMarshal(t, map[string]any{"attendee_name": "User B"})
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/tickets/types/"+ttResp.Data.ID.String()+"/waitlist", bytes.NewReader(joinBody))
+	req.Header.Set("Authorization", "Bearer "+userBToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated || !strings.Contains(rec.Body.String(), `"position":1`) {
+		t.Fatalf("expected 201 waitlist position 1, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Duplicate join -> 409 already_on_waitlist
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/tickets/types/"+ttResp.Data.ID.String()+"/waitlist", nil)
+	req.Header.Set("Authorization", "Bearer "+userBToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "already_on_waitlist") {
+		t.Fatalf("expected 409 already_on_waitlist, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// GET /tickets/waitlist/my -> 200 with 1 entry
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/tickets/waitlist/my", nil)
+	req.Header.Set("Authorization", "Bearer "+userBToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Tiny Tier") {
+		t.Fatalf("expected 200 my waitlist, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// GET /tickets/events/{id}/waitlist -> 403 for visitor, 200 for organizer
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/tickets/events/"+eventID.String()+"/waitlist", nil)
+	req.Header.Set("Authorization", "Bearer "+userBToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for visitor listing event waitlist, got %d", rec.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/tickets/events/"+eventID.String()+"/waitlist", nil)
+	req.Header.Set("Authorization", "Bearer "+orgToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "User B") {
+		t.Fatalf("expected 200 organizer waitlist, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// DELETE /tickets/types/{id}/waitlist -> 200 cancelled
+	req = httptest.NewRequest(http.MethodDelete, "/api/v1/tickets/types/"+ttResp.Data.ID.String()+"/waitlist", nil)
+	req.Header.Set("Authorization", "Bearer "+userBToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"status":"cancelled"`) {
+		t.Fatalf("expected 200 leaving waitlist, got %d: %s", rec.Code, rec.Body.String())
 	}
 }

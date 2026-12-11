@@ -17,6 +17,7 @@ const config = computed(() => {
     case 'approved':
     case 'issued':
     case 'paid':
+    case 'notified':
       return {
         label,
         classes: 'border-emerald-200 bg-emerald-50 text-emerald-700',
@@ -29,6 +30,7 @@ const config = computed(() => {
     case 'pending':
     case 'pending_payment':
     case 'draft':
+    case 'waiting':
       return {
         label,
         classes: 'border-amber-200 bg-amber-50 text-amber-800',

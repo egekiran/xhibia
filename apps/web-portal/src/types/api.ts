@@ -232,6 +232,22 @@ export interface CancelTicketResult extends Ticket {
   refund_status?: string
 }
 
+export type WaitlistStatus = 'waiting' | 'notified' | 'cancelled'
+
+export interface WaitlistEntry {
+  id: string
+  event_id: string
+  ticket_type_id: string
+  ticket_type_name?: string
+  user_id: string
+  attendee_name: string
+  attendee_email: string
+  status: WaitlistStatus
+  position?: number | null
+  notified_at?: string | null
+  created_at: string
+}
+
 export interface DeskAttendee {
   ticket_id: string
   event_id: string

@@ -260,3 +260,35 @@ type TicketCancelledEvent struct {
 	Reason              *string   `json:"reason"`
 	CancelledAt         time.Time `json:"cancelled_at"`
 }
+
+type WaitlistStatus string
+
+const (
+	WaitlistStatusWaiting   WaitlistStatus = "waiting"
+	WaitlistStatusNotified  WaitlistStatus = "notified"
+	WaitlistStatusCancelled WaitlistStatus = "cancelled"
+)
+
+type WaitlistEntry struct {
+	ID             uuid.UUID      `json:"id"`
+	EventID        uuid.UUID      `json:"event_id"`
+	TicketTypeID   uuid.UUID      `json:"ticket_type_id"`
+	TicketTypeName string         `json:"ticket_type_name,omitempty"`
+	UserID         uuid.UUID      `json:"user_id"`
+	AttendeeName   string         `json:"attendee_name"`
+	AttendeeEmail  string         `json:"attendee_email"`
+	Status         WaitlistStatus `json:"status"`
+	Position       *int           `json:"position,omitempty"`
+	NotifiedAt     *time.Time     `json:"notified_at,omitempty"`
+	CreatedAt      time.Time      `json:"created_at"`
+}
+
+type WaitlistSpotAvailableEvent struct {
+	EventType       string    `json:"event_type"`
+	WaitlistEntryID uuid.UUID `json:"waitlist_entry_id"`
+	EventID         uuid.UUID `json:"event_id"`
+	TicketTypeID    uuid.UUID `json:"ticket_type_id"`
+	TicketTypeName  string    `json:"ticket_type_name"`
+	AttendeeName    string    `json:"attendee_name"`
+	AttendeeEmail   string    `json:"attendee_email"`
+}

@@ -25,6 +25,7 @@ type memoryTicketStore struct {
 	eventCapacities map[uuid.UUID]int
 	promoCodes      map[uuid.UUID]domain.PromoCode
 	tickets         map[uuid.UUID]domain.Ticket
+	waitlist        []domain.WaitlistEntry
 	byIdem          map[string]uuid.UUID
 	byQR            map[string]uuid.UUID
 }
@@ -774,6 +775,128 @@ func (m *memoryTicketStore) IssueExhibitorPass(_ context.Context, params reposit
 		Ticket:        ticket,
 		AlreadyExists: false,
 	}, nil
+}
+
+func (m *memoryTicketStore) JoinWaitlist(_ context.Context, params repository.JoinWaitlistParams) (domain.WaitlistEntry, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	tt, ok := m.ticketTypes[params.TicketTypeID]
+	if !ok {
+		return domain.WaitlistEntry{}, domain.ErrNotFound
+	}
+	if !tt.IsActive {
+		return domain.WaitlistEntry{}, domain.ErrTicketInactive
+	}
+	if tt.SoldCount < tt.Quota {
+		return domain.WaitlistEntry{}, domain.ErrTierNotSoldOut
+	}
+	waitingCount := 0
+	for _, w := range m.waitlist {
+		if w.TicketTypeID == params.TicketTypeID && w.Status == domain.WaitlistStatusWaiting {
+			if w.UserID == params.UserID {
+				return domain.WaitlistEntry{}, domain.ErrAlreadyOnWaitlist
+			}
+			waitingCount++
+		}
+	}
+	pos := waitingCount + 1
+	entry := domain.WaitlistEntry{
+		ID:             uuid.New(),
+		EventID:        tt.EventID,
+		TicketTypeID:   tt.ID,
+		TicketTypeName: tt.Name,
+		UserID:         params.UserID,
+		AttendeeName:   params.AttendeeName,
+		AttendeeEmail:  params.AttendeeEmail,
+		Status:         domain.WaitlistStatusWaiting,
+		Position:       &pos,
+		CreatedAt:      time.Now().UTC(),
+	}
+	m.waitlist = append(m.waitlist, entry)
+	return entry, nil
+}
+
+func (m *memoryTicketStore) LeaveWaitlist(_ context.Context, ticketTypeID, userID uuid.UUID) (domain.WaitlistEntry, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.waitlist {
+		if m.waitlist[i].TicketTypeID == ticketTypeID && m.waitlist[i].UserID == userID && m.waitlist[i].Status == domain.WaitlistStatusWaiting {
+			m.waitlist[i].Status = domain.WaitlistStatusCancelled
+			m.waitlist[i].Position = nil
+			return m.waitlist[i], nil
+		}
+	}
+	return domain.WaitlistEntry{}, domain.ErrNotFound
+}
+
+func (m *memoryTicketStore) ListMyWaitlist(_ context.Context, userID uuid.UUID) ([]domain.WaitlistEntry, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	positions := make(map[uuid.UUID]int)
+	counts := make(map[uuid.UUID]int)
+	for _, w := range m.waitlist {
+		if w.Status == domain.WaitlistStatusWaiting {
+			counts[w.TicketTypeID]++
+			positions[w.ID] = counts[w.TicketTypeID]
+		}
+	}
+	out := make([]domain.WaitlistEntry, 0)
+	for _, w := range m.waitlist {
+		if w.UserID == userID && (w.Status == domain.WaitlistStatusWaiting || w.Status == domain.WaitlistStatusNotified) {
+			cp := w
+			if pos, ok := positions[w.ID]; ok {
+				p := pos
+				cp.Position = &p
+			} else {
+				cp.Position = nil
+			}
+			out = append(out, cp)
+		}
+	}
+	return out, nil
+}
+
+func (m *memoryTicketStore) ListEventWaitlist(_ context.Context, eventID uuid.UUID) ([]domain.WaitlistEntry, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	positions := make(map[uuid.UUID]int)
+	counts := make(map[uuid.UUID]int)
+	for _, w := range m.waitlist {
+		if w.EventID == eventID && w.Status == domain.WaitlistStatusWaiting {
+			counts[w.TicketTypeID]++
+			positions[w.ID] = counts[w.TicketTypeID]
+		}
+	}
+	out := make([]domain.WaitlistEntry, 0)
+	for _, w := range m.waitlist {
+		if w.EventID == eventID {
+			cp := w
+			if pos, ok := positions[w.ID]; ok {
+				p := pos
+				cp.Position = &p
+			} else {
+				cp.Position = nil
+			}
+			out = append(out, cp)
+		}
+	}
+	return out, nil
+}
+
+func (m *memoryTicketStore) ClaimNextWaitlistEntry(_ context.Context, ticketTypeID uuid.UUID) (*domain.WaitlistEntry, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.waitlist {
+		if m.waitlist[i].TicketTypeID == ticketTypeID && m.waitlist[i].Status == domain.WaitlistStatusWaiting {
+			now := time.Now().UTC()
+			m.waitlist[i].Status = domain.WaitlistStatusNotified
+			m.waitlist[i].NotifiedAt = &now
+			m.waitlist[i].Position = nil
+			cp := m.waitlist[i]
+			return &cp, nil
+		}
+	}
+	return nil, nil
 }
 
 func memTicketToDeskBadge(t domain.Ticket) domain.DeskBadge {
@@ -2451,5 +2574,131 @@ func TestCancelTicketRefundsOnlineReleasesQuotaPromoAndPublishesEvent(t *testing
 	}
 	if _, err := svc.CancelTicket(ctx, kioskScoped, service.CancelTicketInput{TicketID: freeT2.ID}); !errors.Is(err, domain.ErrCannotCancelCheckedInTicket) {
 		t.Fatalf("expected ErrCannotCancelCheckedInTicket, got %v", err)
+	}
+}
+
+func TestWaitlistLifecycleAndFIFOCancellationPromotion(t *testing.T) {
+	ctx := context.Background()
+	store := newMemoryTicketStore()
+	gw := newStubPaymentGateway()
+	pub := &spyPublisher{}
+	checkin := newMemoryCheckinStore()
+	svc := service.NewTicketingService(store, gw, pub, checkin, "test-secret", nil)
+
+	eventID := uuid.New()
+	otherEventID := uuid.New()
+	admin := &auth.Claims{UserID: uuid.New(), Email: "admin@xhibia.test", Role: domain.RoleSuperAdmin}
+	org := &auth.Claims{UserID: uuid.New(), Email: "org@xhibia.test", Role: domain.RoleOrganizer, EventID: &eventID}
+	otherOrg := &auth.Claims{UserID: uuid.New(), Email: "other-org@xhibia.test", Role: domain.RoleOrganizer, EventID: &otherEventID}
+	userA := &auth.Claims{UserID: uuid.New(), Email: "usera@xhibia.test", Role: domain.RoleVisitor}
+	userB := &auth.Claims{UserID: uuid.New(), Email: "userb@xhibia.test", Role: domain.RoleVisitor}
+	userC := &auth.Claims{UserID: uuid.New(), Email: "userc@xhibia.test", Role: domain.RoleVisitor}
+	userD := &auth.Claims{UserID: uuid.New(), Email: "userd@xhibia.test", Role: domain.RoleVisitor}
+
+	tier, err := svc.CreateTicketType(ctx, admin, service.CreateTicketTypeInput{
+		EventID:    eventID,
+		Name:       "Limited Pass",
+		PriceMinor: 0,
+		Currency:   "TRY",
+		Quota:      1,
+	})
+	if err != nil {
+		t.Fatalf("create tier: %v", err)
+	}
+
+	// Tier is not sold out yet -> ErrTierNotSoldOut.
+	if _, err := svc.JoinWaitlist(ctx, userB, service.JoinWaitlistInput{
+		TicketTypeID: tier.ID,
+		AttendeeName: "User B",
+	}); !errors.Is(err, domain.ErrTierNotSoldOut) {
+		t.Fatalf("expected ErrTierNotSoldOut before quota filled, got %v", err)
+	}
+
+	// User A fills the single spot.
+	ticketA, err := svc.PurchaseTicket(ctx, userA, service.PurchaseTicketInput{
+		EventID:        eventID,
+		TicketTypeID:   tier.ID,
+		AttendeeName:   "User A",
+		AttendeeEmail:  "usera@xhibia.test",
+		IdempotencyKey: "waitlist-fill-1",
+	})
+	if err != nil {
+		t.Fatalf("purchase by userA: %v", err)
+	}
+
+	// User B joins -> position 1.
+	entryB, err := svc.JoinWaitlist(ctx, userB, service.JoinWaitlistInput{
+		TicketTypeID:  tier.ID,
+		AttendeeName:  "User B",
+		AttendeeEmail: "userb@xhibia.test",
+	})
+	if err != nil || entryB.Position == nil || *entryB.Position != 1 || entryB.Status != domain.WaitlistStatusWaiting {
+		t.Fatalf("unexpected entryB: %+v (%v)", entryB, err)
+	}
+
+	// Duplicate join -> ErrAlreadyOnWaitlist.
+	if _, err := svc.JoinWaitlist(ctx, userB, service.JoinWaitlistInput{
+		TicketTypeID: tier.ID,
+		AttendeeName: "User B",
+	}); !errors.Is(err, domain.ErrAlreadyOnWaitlist) {
+		t.Fatalf("expected ErrAlreadyOnWaitlist, got %v", err)
+	}
+
+	// User C joins -> position 2; User D joins -> position 3 and leaves.
+	entryC, err := svc.JoinWaitlist(ctx, userC, service.JoinWaitlistInput{
+		TicketTypeID: tier.ID,
+		AttendeeName: "User C",
+	})
+	if err != nil || entryC.Position == nil || *entryC.Position != 2 {
+		t.Fatalf("unexpected entryC: %+v (%v)", entryC, err)
+	}
+	entryD, err := svc.JoinWaitlist(ctx, userD, service.JoinWaitlistInput{
+		TicketTypeID: tier.ID,
+		AttendeeName: "User D",
+	})
+	if err != nil || entryD.Position == nil || *entryD.Position != 3 {
+		t.Fatalf("unexpected entryD: %+v (%v)", entryD, err)
+	}
+	leftD, err := svc.LeaveWaitlist(ctx, userD, tier.ID)
+	if err != nil || leftD.Status != domain.WaitlistStatusCancelled {
+		t.Fatalf("expected cancelled waitlist entry for userD, got %+v (%v)", leftD, err)
+	}
+	if _, err := svc.LeaveWaitlist(ctx, userD, tier.ID); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound leaving twice, got %v", err)
+	}
+
+	// Organizer list enforces event scope.
+	if _, err := svc.ListEventWaitlist(ctx, otherOrg, eventID); !errors.Is(err, domain.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden for wrong-event organizer, got %v", err)
+	}
+	evList, err := svc.ListEventWaitlist(ctx, org, eventID)
+	if err != nil || len(evList) != 3 {
+		t.Fatalf("expected 3 event waitlist rows, got len=%d err=%v", len(evList), err)
+	}
+
+	// User A cancels -> User B (FIFO #1) is promoted to notified & emailed, User C stays waiting at #1!
+	if _, err := svc.CancelTicket(ctx, userA, service.CancelTicketInput{TicketID: ticketA.ID}); err != nil {
+		t.Fatalf("cancel ticketA: %v", err)
+	}
+
+	if pub.countByRoutingKey(service.RoutingKeyWaitlistSpotAvailable) != 1 {
+		t.Fatalf("expected 1 waitlist.spot_available event, got %d", pub.countByRoutingKey(service.RoutingKeyWaitlistSpotAvailable))
+	}
+	rawEv, ok := pub.lastByRoutingKey(service.RoutingKeyWaitlistSpotAvailable)
+	if !ok {
+		t.Fatalf("missing waitlist.spot_available payload")
+	}
+	wlEv, ok := rawEv.(domain.WaitlistSpotAvailableEvent)
+	if !ok || wlEv.WaitlistEntryID != entryB.ID || wlEv.AttendeeEmail != "userb@xhibia.test" || wlEv.TicketTypeName != "Limited Pass" {
+		t.Fatalf("unexpected waitlist.spot_available payload: %+v", rawEv)
+	}
+
+	myB, err := svc.ListMyWaitlist(ctx, userB)
+	if err != nil || len(myB) != 1 || myB[0].Status != domain.WaitlistStatusNotified || myB[0].NotifiedAt == nil {
+		t.Fatalf("expected userB waitlist status=notified, got %+v (%v)", myB, err)
+	}
+	myC, err := svc.ListMyWaitlist(ctx, userC)
+	if err != nil || len(myC) != 1 || myC[0].Status != domain.WaitlistStatusWaiting || myC[0].Position == nil || *myC[0].Position != 1 {
+		t.Fatalf("expected userC still waiting at position=1, got %+v (%v)", myC, err)
 	}
 }

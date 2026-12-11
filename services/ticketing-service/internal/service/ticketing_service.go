@@ -23,9 +23,10 @@ import (
 )
 
 const (
-	RoutingKeyTicketIssued    = "ticket.issued"
-	RoutingKeyTicketCancelled = "ticket.cancelled"
-	RoutingKeyCheckinRecorded = "checkin.recorded"
+	RoutingKeyTicketIssued          = "ticket.issued"
+	RoutingKeyTicketCancelled       = "ticket.cancelled"
+	RoutingKeyWaitlistSpotAvailable = "waitlist.spot_available"
+	RoutingKeyCheckinRecorded       = "checkin.recorded"
 
 	checkinLockTTL = 10 * time.Second
 	checkinDoneTTL = 24 * time.Hour
@@ -39,6 +40,7 @@ const (
 	maxAttendeeTitleLength      = 120
 	maxPromoCodeLength          = 50
 	maxCancellationReasonLength = 255
+	maxWaitlistNameLength       = 150
 	defaultDeskLimit         = 50
 	maxDeskLimit             = 100
 )
@@ -67,6 +69,11 @@ type TicketStore interface {
 	GetOrPrintDeskBadge(ctx context.Context, ticketID uuid.UUID, markCheckedIn bool) (domain.DeskBadge, bool, error)
 	CreateWalkInTicket(ctx context.Context, params repository.CreateWalkInTicketParams) (repository.CreateWalkInTicketResult, error)
 	IssueExhibitorPass(ctx context.Context, params repository.IssueExhibitorPassParams) (repository.IssueExhibitorPassResult, error)
+	JoinWaitlist(ctx context.Context, params repository.JoinWaitlistParams) (domain.WaitlistEntry, error)
+	LeaveWaitlist(ctx context.Context, ticketTypeID, userID uuid.UUID) (domain.WaitlistEntry, error)
+	ListMyWaitlist(ctx context.Context, userID uuid.UUID) ([]domain.WaitlistEntry, error)
+	ListEventWaitlist(ctx context.Context, eventID uuid.UUID) ([]domain.WaitlistEntry, error)
+	ClaimNextWaitlistEntry(ctx context.Context, ticketTypeID uuid.UUID) (*domain.WaitlistEntry, error)
 }
 
 type PaymentGateway interface {
@@ -191,6 +198,12 @@ type CheckinScanInput struct {
 type CancelTicketInput struct {
 	TicketID uuid.UUID
 	Reason   *string
+}
+
+type JoinWaitlistInput struct {
+	TicketTypeID  uuid.UUID
+	AttendeeName  string
+	AttendeeEmail string
 }
 
 type TicketingService struct {
@@ -684,11 +697,99 @@ func (s *TicketingService) CancelTicket(ctx context.Context, claims *auth.Claims
 		CancelledAt:         cancelledAt,
 	})
 
+	// Automatically promote and notify the next FIFO waiting user for this tier.
+	s.notifyNextWaitlistEntry(ctx, updated.TicketTypeID)
+
 	return domain.CancelTicketResult{
 		Ticket:              updated,
 		RefundedAmountMinor: refundedAmountMinor,
 		RefundStatus:        refundStatus,
 	}, nil
+}
+
+func (s *TicketingService) JoinWaitlist(ctx context.Context, claims *auth.Claims, input JoinWaitlistInput) (domain.WaitlistEntry, error) {
+	if input.TicketTypeID == uuid.Nil {
+		return domain.WaitlistEntry{}, domain.ErrInvalidInput
+	}
+
+	email := strings.ToLower(strings.TrimSpace(input.AttendeeEmail))
+	if email == "" {
+		email = strings.ToLower(strings.TrimSpace(claims.Email))
+	}
+	if !strings.Contains(email, "@") || utf8.RuneCountInString(email) > maxAttendeeNameLength {
+		return domain.WaitlistEntry{}, domain.ErrInvalidInput
+	}
+
+	name := strings.TrimSpace(input.AttendeeName)
+	if name == "" {
+		if localPart, _, found := strings.Cut(email, "@"); found && strings.TrimSpace(localPart) != "" {
+			name = strings.TrimSpace(localPart)
+		} else {
+			name = "Visitor"
+		}
+	}
+	if utf8.RuneCountInString(name) > maxWaitlistNameLength {
+		return domain.WaitlistEntry{}, domain.ErrInvalidInput
+	}
+
+	return s.repo.JoinWaitlist(ctx, repository.JoinWaitlistParams{
+		TicketTypeID:  input.TicketTypeID,
+		UserID:        claims.UserID,
+		AttendeeName:  name,
+		AttendeeEmail: email,
+	})
+}
+
+func (s *TicketingService) LeaveWaitlist(ctx context.Context, claims *auth.Claims, ticketTypeID uuid.UUID) (domain.WaitlistEntry, error) {
+	if ticketTypeID == uuid.Nil {
+		return domain.WaitlistEntry{}, domain.ErrInvalidInput
+	}
+	return s.repo.LeaveWaitlist(ctx, ticketTypeID, claims.UserID)
+}
+
+func (s *TicketingService) ListMyWaitlist(ctx context.Context, claims *auth.Claims) ([]domain.WaitlistEntry, error) {
+	return s.repo.ListMyWaitlist(ctx, claims.UserID)
+}
+
+func (s *TicketingService) ListEventWaitlist(ctx context.Context, claims *auth.Claims, eventID uuid.UUID) ([]domain.WaitlistEntry, error) {
+	if eventID == uuid.Nil {
+		return nil, domain.ErrInvalidInput
+	}
+	if claims.Role == domain.RoleOrganizer && claims.EventID != nil && *claims.EventID != eventID {
+		return nil, domain.ErrForbidden
+	}
+	return s.repo.ListEventWaitlist(ctx, eventID)
+}
+
+func (s *TicketingService) notifyNextWaitlistEntry(ctx context.Context, ticketTypeID uuid.UUID) {
+	claimed, err := s.repo.ClaimNextWaitlistEntry(ctx, ticketTypeID)
+	if err != nil {
+		s.logger.Error("failed to claim next waitlist entry after ticket cancellation",
+			"ticket_type_id", ticketTypeID,
+			"error", err,
+		)
+		return
+	}
+	if claimed == nil {
+		return
+	}
+
+	event := domain.WaitlistSpotAvailableEvent{
+		EventType:       RoutingKeyWaitlistSpotAvailable,
+		WaitlistEntryID: claimed.ID,
+		EventID:         claimed.EventID,
+		TicketTypeID:    claimed.TicketTypeID,
+		TicketTypeName:  claimed.TicketTypeName,
+		AttendeeName:    claimed.AttendeeName,
+		AttendeeEmail:   claimed.AttendeeEmail,
+	}
+	if pubErr := s.publisher.Publish(ctx, RoutingKeyWaitlistSpotAvailable, event); pubErr != nil {
+		s.logger.Error("failed to publish waitlist.spot_available event to RabbitMQ",
+			"waitlist_entry_id", claimed.ID,
+			"ticket_type_id", claimed.TicketTypeID,
+			"error", pubErr,
+		)
+	}
 }
 
 func (s *TicketingService) ScanCheckIn(ctx context.Context, claims *auth.Claims, input CheckinScanInput) (domain.CheckinBadge, error) {

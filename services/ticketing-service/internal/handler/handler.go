@@ -532,6 +532,103 @@ func (h *Handler) ListMyTickets(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"data": tickets})
 }
 
+type joinWaitlistRequest struct {
+	AttendeeName  string `json:"attendee_name"`
+	AttendeeEmail string `json:"attendee_email"`
+}
+
+func (h *Handler) JoinWaitlist(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.ClaimsFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "Unauthenticated.")
+		return
+	}
+
+	ticketTypeID, err := uuid.Parse(chi.URLParam(r, "ticket_type_id"))
+	if err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "Ticket type not found.")
+		return
+	}
+
+	var req joinWaitlistRequest
+	if err := decodeOptionalJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+
+	entry, err := h.svc.JoinWaitlist(r.Context(), claims, service.JoinWaitlistInput{
+		TicketTypeID:  ticketTypeID,
+		AttendeeName:  req.AttendeeName,
+		AttendeeEmail: req.AttendeeEmail,
+	})
+	if err != nil {
+		h.handleDomainError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, map[string]any{"data": entry})
+}
+
+func (h *Handler) LeaveWaitlist(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.ClaimsFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "Unauthenticated.")
+		return
+	}
+
+	ticketTypeID, err := uuid.Parse(chi.URLParam(r, "ticket_type_id"))
+	if err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "Ticket type not found.")
+		return
+	}
+
+	entry, err := h.svc.LeaveWaitlist(r.Context(), claims, ticketTypeID)
+	if err != nil {
+		h.handleDomainError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"data": entry})
+}
+
+func (h *Handler) ListMyWaitlist(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.ClaimsFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "Unauthenticated.")
+		return
+	}
+
+	entries, err := h.svc.ListMyWaitlist(r.Context(), claims)
+	if err != nil {
+		h.handleDomainError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"data": entries})
+}
+
+func (h *Handler) ListEventWaitlist(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.ClaimsFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "Unauthenticated.")
+		return
+	}
+
+	eventID, err := uuid.Parse(chi.URLParam(r, "event_id"))
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "invalid_input", "event_id path parameter must be a valid UUID.")
+		return
+	}
+
+	entries, err := h.svc.ListEventWaitlist(r.Context(), claims, eventID)
+	if err != nil {
+		h.handleDomainError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"data": entries})
+}
+
 type checkinScanRequest struct {
 	QRToken string `json:"qr_token"`
 	EventID string `json:"event_id"`
@@ -809,6 +906,10 @@ func (h *Handler) handleDomainError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "ticket_already_cancelled", "Ticket has already been cancelled.")
 	case errors.Is(err, domain.ErrCannotCancelCheckedInTicket):
 		writeError(w, http.StatusConflict, "cannot_cancel_checked_in_ticket", "Checked-in tickets cannot be cancelled.")
+	case errors.Is(err, domain.ErrTierNotSoldOut):
+		writeError(w, http.StatusConflict, "tier_not_sold_out", "This ticket tier still has available spots.")
+	case errors.Is(err, domain.ErrAlreadyOnWaitlist):
+		writeError(w, http.StatusConflict, "already_on_waitlist", "You are already on the waitlist for this tier.")
 	case errors.Is(err, domain.ErrPaymentUpstream):
 		writeError(w, http.StatusBadGateway, "payment_service_error", "Failed to communicate with payment service.")
 	default:

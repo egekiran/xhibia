@@ -1904,3 +1904,263 @@ func rollbackTx(ctx context.Context, tx pgx.Tx) {
 		return
 	}
 }
+
+type JoinWaitlistParams struct {
+	TicketTypeID  uuid.UUID
+	UserID        uuid.UUID
+	AttendeeName  string
+	AttendeeEmail string
+}
+
+// JoinWaitlist verifies that the ticket tier is sold out, inserts a waiting entry
+// atomically, and computes the 1-based FIFO position.
+func (r *PostgresTicketRepository) JoinWaitlist(ctx context.Context, params JoinWaitlistParams) (domain.WaitlistEntry, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return domain.WaitlistEntry{}, fmt.Errorf("begin join waitlist tx: %w", err)
+	}
+	defer rollbackTx(ctx, tx)
+
+	var eventID uuid.UUID
+	var tierName string
+	var quota int
+	var soldCount int
+	var isActive bool
+	if err := tx.QueryRow(ctx, `
+		SELECT event_id, name, quota, sold_count, is_active
+		FROM ticket_types
+		WHERE id = $1
+		FOR UPDATE
+	`, params.TicketTypeID).Scan(&eventID, &tierName, &quota, &soldCount, &isActive); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.WaitlistEntry{}, domain.ErrNotFound
+		}
+		return domain.WaitlistEntry{}, fmt.Errorf("lock ticket type for waitlist: %w", err)
+	}
+
+	if !isActive {
+		return domain.WaitlistEntry{}, domain.ErrTicketInactive
+	}
+	if soldCount < quota {
+		return domain.WaitlistEntry{}, domain.ErrTierNotSoldOut
+	}
+
+	var entry domain.WaitlistEntry
+	var status string
+	if err := tx.QueryRow(ctx, `
+		INSERT INTO waitlist_entries (
+			event_id, ticket_type_id, user_id, attendee_name, attendee_email, status
+		)
+		VALUES ($1, $2, $3, $4, $5, $6)
+		RETURNING id, event_id, ticket_type_id, user_id, attendee_name, attendee_email, status, notified_at, created_at
+	`, eventID, params.TicketTypeID, params.UserID, params.AttendeeName, params.AttendeeEmail, string(domain.WaitlistStatusWaiting)).Scan(
+		&entry.ID,
+		&entry.EventID,
+		&entry.TicketTypeID,
+		&entry.UserID,
+		&entry.AttendeeName,
+		&entry.AttendeeEmail,
+		&status,
+		&entry.NotifiedAt,
+		&entry.CreatedAt,
+	); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return domain.WaitlistEntry{}, domain.ErrAlreadyOnWaitlist
+		}
+		return domain.WaitlistEntry{}, fmt.Errorf("insert waitlist entry: %w", err)
+	}
+	entry.Status = domain.WaitlistStatus(status)
+	entry.TicketTypeName = tierName
+
+	var position int
+	if err := tx.QueryRow(ctx, `
+		SELECT COUNT(*)
+		FROM waitlist_entries
+		WHERE ticket_type_id = $1
+		  AND status = 'waiting'
+		  AND (created_at < $2 OR (created_at = $2 AND id <= $3))
+	`, entry.TicketTypeID, entry.CreatedAt, entry.ID).Scan(&position); err != nil {
+		return domain.WaitlistEntry{}, fmt.Errorf("compute waitlist position: %w", err)
+	}
+	entry.Position = &position
+
+	if err := tx.Commit(ctx); err != nil {
+		return domain.WaitlistEntry{}, fmt.Errorf("commit join waitlist tx: %w", err)
+	}
+	return entry, nil
+}
+
+func (r *PostgresTicketRepository) LeaveWaitlist(ctx context.Context, ticketTypeID, userID uuid.UUID) (domain.WaitlistEntry, error) {
+	var entry domain.WaitlistEntry
+	var status string
+	if err := r.pool.QueryRow(ctx, `
+		UPDATE waitlist_entries w
+		SET status = $3
+		FROM ticket_types tt
+		WHERE w.ticket_type_id = $1
+		  AND w.user_id = $2
+		  AND w.status = $4
+		  AND tt.id = w.ticket_type_id
+		RETURNING w.id, w.event_id, w.ticket_type_id, tt.name, w.user_id,
+		          w.attendee_name, w.attendee_email, w.status, w.notified_at, w.created_at
+	`, ticketTypeID, userID, string(domain.WaitlistStatusCancelled), string(domain.WaitlistStatusWaiting)).Scan(
+		&entry.ID,
+		&entry.EventID,
+		&entry.TicketTypeID,
+		&entry.TicketTypeName,
+		&entry.UserID,
+		&entry.AttendeeName,
+		&entry.AttendeeEmail,
+		&status,
+		&entry.NotifiedAt,
+		&entry.CreatedAt,
+	); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.WaitlistEntry{}, domain.ErrNotFound
+		}
+		return domain.WaitlistEntry{}, fmt.Errorf("leave waitlist: %w", err)
+	}
+	entry.Status = domain.WaitlistStatus(status)
+	return entry, nil
+}
+
+func (r *PostgresTicketRepository) ListMyWaitlist(ctx context.Context, userID uuid.UUID) ([]domain.WaitlistEntry, error) {
+	rows, err := r.pool.Query(ctx, `
+		WITH ranked AS (
+			SELECT id,
+			       ROW_NUMBER() OVER (PARTITION BY ticket_type_id ORDER BY created_at ASC, id ASC) AS pos
+			FROM waitlist_entries
+			WHERE status = 'waiting'
+		)
+		SELECT w.id, w.event_id, w.ticket_type_id, tt.name, w.user_id,
+		       w.attendee_name, w.attendee_email, w.status, r.pos, w.notified_at, w.created_at
+		FROM waitlist_entries w
+		JOIN ticket_types tt ON tt.id = w.ticket_type_id
+		LEFT JOIN ranked r ON r.id = w.id
+		WHERE w.user_id = $1
+		  AND w.status IN ('waiting', 'notified')
+		ORDER BY w.created_at DESC
+	`, userID)
+	if err != nil {
+		return nil, fmt.Errorf("list my waitlist: %w", err)
+	}
+	defer rows.Close()
+
+	return scanWaitlistEntries(rows)
+}
+
+func (r *PostgresTicketRepository) ListEventWaitlist(ctx context.Context, eventID uuid.UUID) ([]domain.WaitlistEntry, error) {
+	rows, err := r.pool.Query(ctx, `
+		WITH ranked AS (
+			SELECT id,
+			       ROW_NUMBER() OVER (PARTITION BY ticket_type_id ORDER BY created_at ASC, id ASC) AS pos
+			FROM waitlist_entries
+			WHERE event_id = $1 AND status = 'waiting'
+		)
+		SELECT w.id, w.event_id, w.ticket_type_id, tt.name, w.user_id,
+		       w.attendee_name, w.attendee_email, w.status, r.pos, w.notified_at, w.created_at
+		FROM waitlist_entries w
+		JOIN ticket_types tt ON tt.id = w.ticket_type_id
+		LEFT JOIN ranked r ON r.id = w.id
+		WHERE w.event_id = $1
+		ORDER BY w.ticket_type_id ASC, w.created_at ASC, w.id ASC
+	`, eventID)
+	if err != nil {
+		return nil, fmt.Errorf("list event waitlist: %w", err)
+	}
+	defer rows.Close()
+
+	return scanWaitlistEntries(rows)
+}
+
+// ClaimNextWaitlistEntry atomically claims the oldest waiting entry for a tier using
+// FOR UPDATE SKIP LOCKED and transitions it to notified. Returns (nil, nil) if none waiting.
+func (r *PostgresTicketRepository) ClaimNextWaitlistEntry(ctx context.Context, ticketTypeID uuid.UUID) (*domain.WaitlistEntry, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin claim waitlist tx: %w", err)
+	}
+	defer rollbackTx(ctx, tx)
+
+	var entry domain.WaitlistEntry
+	var status string
+	if err := tx.QueryRow(ctx, `
+		SELECT w.id, w.event_id, w.ticket_type_id, tt.name, w.user_id,
+		       w.attendee_name, w.attendee_email, w.status, w.notified_at, w.created_at
+		FROM waitlist_entries w
+		JOIN ticket_types tt ON tt.id = w.ticket_type_id
+		WHERE w.ticket_type_id = $1
+		  AND w.status = 'waiting'
+		ORDER BY w.created_at ASC, w.id ASC
+		FOR UPDATE OF w SKIP LOCKED
+		LIMIT 1
+	`, ticketTypeID).Scan(
+		&entry.ID,
+		&entry.EventID,
+		&entry.TicketTypeID,
+		&entry.TicketTypeName,
+		&entry.UserID,
+		&entry.AttendeeName,
+		&entry.AttendeeEmail,
+		&status,
+		&entry.NotifiedAt,
+		&entry.CreatedAt,
+	); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			if commitErr := tx.Commit(ctx); commitErr != nil {
+				return nil, fmt.Errorf("commit empty claim waitlist tx: %w", commitErr)
+			}
+			return nil, nil
+		}
+		return nil, fmt.Errorf("claim next waitlist entry: %w", err)
+	}
+
+	var notifiedAt time.Time
+	if err := tx.QueryRow(ctx, `
+		UPDATE waitlist_entries
+		SET status = $2, notified_at = NOW()
+		WHERE id = $1
+		RETURNING notified_at
+	`, entry.ID, string(domain.WaitlistStatusNotified)).Scan(&notifiedAt); err != nil {
+		return nil, fmt.Errorf("mark waitlist entry notified: %w", err)
+	}
+	entry.Status = domain.WaitlistStatusNotified
+	entry.NotifiedAt = &notifiedAt
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit claim waitlist tx: %w", err)
+	}
+	return &entry, nil
+}
+
+func scanWaitlistEntries(rows pgx.Rows) ([]domain.WaitlistEntry, error) {
+	entries := make([]domain.WaitlistEntry, 0)
+	for rows.Next() {
+		var e domain.WaitlistEntry
+		var status string
+		var pos *int
+		if err := rows.Scan(
+			&e.ID,
+			&e.EventID,
+			&e.TicketTypeID,
+			&e.TicketTypeName,
+			&e.UserID,
+			&e.AttendeeName,
+			&e.AttendeeEmail,
+			&status,
+			&pos,
+			&e.NotifiedAt,
+			&e.CreatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan waitlist entry: %w", err)
+		}
+		e.Status = domain.WaitlistStatus(status)
+		e.Position = pos
+		entries = append(entries, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate waitlist entries: %w", err)
+	}
+	return entries, nil
+}

@@ -4,8 +4,10 @@ import { useI18n } from 'vue-i18n'
 import { useRoute } from 'vue-router'
 import {
   ArrowLeft,
+  Bell,
   Building2,
   Calendar,
+  CheckCircle2,
   ExternalLink,
   MapPin,
   Package,
@@ -15,12 +17,21 @@ import { extractApiErrorMessage } from '@/api/client'
 import { eventsApi, ticketingApi } from '@/api/services'
 import EventTypeBadge from '@/components/EventTypeBadge.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
-import type { EventCapacity, EventItem, Exhibitor, Product, TicketType } from '@/types/api'
+import { useAuthStore } from '@/stores/auth'
+import type {
+  EventCapacity,
+  EventItem,
+  Exhibitor,
+  Product,
+  TicketType,
+  WaitlistEntry,
+} from '@/types/api'
 import { formatAttributeValue, formatDateRange, formatDateTime, formatMoney } from '@/utils/format'
 
 type TabKey = 'tickets' | 'exhibitors' | 'products'
 
 const { t } = useI18n()
+const auth = useAuthStore()
 const route = useRoute()
 const slug = computed(() => String(route.params.slug ?? ''))
 
@@ -29,6 +40,10 @@ const eventCapacity = ref<EventCapacity | null>(null)
 const ticketTypes = ref<TicketType[]>([])
 const exhibitors = ref<Exhibitor[]>([])
 const products = ref<Product[]>([])
+const myWaitlist = ref<WaitlistEntry[]>([])
+const waitlistBusyTierId = ref<string | null>(null)
+const waitlistNotice = ref<string | null>(null)
+const waitlistError = ref<string | null>(null)
 
 const activeTab = ref<TabKey>('tickets')
 const selectedCategory = ref('')
@@ -71,6 +86,66 @@ const exhibitorMap = computed(() => {
   }
   return map
 })
+
+const waitingByTier = computed(() => {
+  const map = new Map<string, WaitlistEntry>()
+  for (const entry of myWaitlist.value) {
+    if (entry.status === 'waiting') {
+      map.set(entry.ticket_type_id, entry)
+    }
+  }
+  return map
+})
+
+async function loadMyWaitlist(): Promise<void> {
+  if (!auth.isAuthenticated) {
+    myWaitlist.value = []
+    return
+  }
+  try {
+    myWaitlist.value = await ticketingApi.listMyWaitlist()
+  } catch {
+    myWaitlist.value = []
+  }
+}
+
+async function handleJoinWaitlist(tt: TicketType): Promise<void> {
+  if (!auth.isAuthenticated || waitlistBusyTierId.value) return
+  waitlistBusyTierId.value = tt.id
+  waitlistNotice.value = null
+  waitlistError.value = null
+  try {
+    const entry = await ticketingApi.joinWaitlist(tt.id, {
+      attendee_name: auth.user?.name,
+      attendee_email: auth.user?.email,
+    })
+    await loadMyWaitlist()
+    waitlistNotice.value = t('eventDetail.waitlistJoined', {
+      position: entry.position ?? 1,
+      tier: tt.name,
+    })
+  } catch (err) {
+    waitlistError.value = extractApiErrorMessage(err, t('eventDetail.waitlistError'))
+  } finally {
+    waitlistBusyTierId.value = null
+  }
+}
+
+async function handleLeaveWaitlist(tt: TicketType): Promise<void> {
+  if (!auth.isAuthenticated || waitlistBusyTierId.value) return
+  waitlistBusyTierId.value = tt.id
+  waitlistNotice.value = null
+  waitlistError.value = null
+  try {
+    await ticketingApi.leaveWaitlist(tt.id)
+    await loadMyWaitlist()
+    waitlistNotice.value = t('eventDetail.waitlistLeft', { tier: tt.name })
+  } catch (err) {
+    waitlistError.value = extractApiErrorMessage(err, t('eventDetail.waitlistError'))
+  } finally {
+    waitlistBusyTierId.value = null
+  }
+}
 
 function handleTabKeydown(e: KeyboardEvent, index: number): void {
   if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return
@@ -128,12 +203,14 @@ async function loadEventDetail(): Promise<void> {
     const capacityPromise = ticketingApi
       .getEventCapacity(loadedEvent.id)
       .catch(() => null)
+    const waitlistPromise = loadMyWaitlist()
 
     if (!loadedEvent.settings.has_exhibitors) {
       activeTab.value = 'tickets'
       const [loadedTypes, loadedCapacity] = await Promise.all([
         ticketingApi.listTicketTypes(loadedEvent.id),
         capacityPromise,
+        waitlistPromise,
       ])
       ticketTypes.value = loadedTypes
       eventCapacity.value = loadedCapacity
@@ -147,6 +224,7 @@ async function loadEventDetail(): Promise<void> {
       capacityPromise,
       eventsApi.listApprovedExhibitors(loadedEvent.slug),
       eventsApi.listProducts(loadedEvent.slug),
+      waitlistPromise,
     ])
 
     ticketTypes.value = loadedTypes
@@ -260,6 +338,31 @@ watch(slug, loadEventDetail)
         >
           <div class="pt-5">
             <div
+              v-if="waitlistNotice"
+              role="status"
+              class="mb-4 flex items-center justify-between gap-3 rounded-md border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900"
+            >
+              <div class="flex items-center gap-2">
+                <CheckCircle2 class="h-4 w-4 shrink-0 text-emerald-600" />
+                <span>{{ waitlistNotice }}</span>
+              </div>
+              <button
+                type="button"
+                class="text-xs font-medium text-emerald-700 hover:text-emerald-900 cursor-pointer"
+                @click="waitlistNotice = null"
+              >
+                {{ t('common.dismiss') }}
+              </button>
+            </div>
+
+            <div
+              v-if="waitlistError"
+              role="alert"
+              class="mb-4 rounded-md border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700"
+            >
+              {{ waitlistError }}
+            </div>
+            <div
               v-if="ticketTypes.length === 0"
               class="rounded-lg border border-slate-200 bg-white px-6 py-10 text-center text-sm text-slate-500"
             >
@@ -356,6 +459,65 @@ watch(slug, loadEventDetail)
                   >
                     {{ t('eventDetail.salesEnded') }}
                   </button>
+                  <div
+                    v-else-if="tt.sold_count >= tt.quota"
+                    class="flex flex-wrap items-center justify-end gap-2"
+                  >
+                    <template v-if="auth.isAuthenticated">
+                      <template v-if="waitingByTier.get(tt.id)">
+                        <span
+                          class="inline-flex items-center gap-1.5 rounded-md border border-amber-200 bg-amber-50 px-3 py-1.5 text-xs font-medium text-amber-800"
+                        >
+                          <Bell class="h-3.5 w-3.5" />
+                          <span>
+                            {{
+                              waitingByTier.get(tt.id)?.position
+                                ? t('eventDetail.onWaitlistPosition', {
+                                    position: waitingByTier.get(tt.id)?.position,
+                                  })
+                                : t('eventDetail.onWaitlist')
+                            }}
+                          </span>
+                        </span>
+                        <button
+                          type="button"
+                          :disabled="waitlistBusyTierId === tt.id"
+                          class="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+                          @click="handleLeaveWaitlist(tt)"
+                        >
+                          {{
+                            waitlistBusyTierId === tt.id
+                              ? t('eventDetail.leavingWaitlist')
+                              : t('eventDetail.leaveWaitlist')
+                          }}
+                        </button>
+                      </template>
+                      <button
+                        v-else
+                        type="button"
+                        :disabled="waitlistBusyTierId === tt.id"
+                        class="inline-flex items-center gap-1.5 rounded-md border border-slate-900 bg-white px-4 py-2 text-sm font-medium text-slate-900 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+                        @click="handleJoinWaitlist(tt)"
+                      >
+                        <Bell class="h-4 w-4" />
+                        <span>
+                          {{
+                            waitlistBusyTierId === tt.id
+                              ? t('eventDetail.joiningWaitlist')
+                              : t('eventDetail.joinWaitlist')
+                          }}
+                        </span>
+                      </button>
+                    </template>
+                    <RouterLink
+                      v-else
+                      :to="{ path: '/login', query: { redirect: route.fullPath } }"
+                      class="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                    >
+                      <Bell class="h-3.5 w-3.5" />
+                      <span>{{ t('eventDetail.signInForWaitlist') }}</span>
+                    </RouterLink>
+                  </div>
                   <button
                     v-else
                     type="button"

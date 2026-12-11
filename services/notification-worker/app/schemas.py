@@ -170,3 +170,36 @@ class TicketCancelledPayload(BaseModel):
         if not _EMAIL_PATTERN.fullmatch(normalized):
             raise ValueError("attendee_email must be a valid email address.")
         return normalized
+
+
+class WaitlistSpotAvailablePayload(BaseModel):
+    """Event schema published by ticketing-service on `waitlist.spot_available`."""
+
+    event_type: Literal["waitlist.spot_available"] = "waitlist.spot_available"
+    waitlist_entry_id: UUID
+    event_id: UUID
+    ticket_type_id: UUID
+    ticket_type_name: str = Field(default="Event Pass", min_length=1, max_length=255)
+    attendee_name: str = Field(min_length=1, max_length=150)
+    attendee_email: str = Field(min_length=3, max_length=255)
+
+    @field_validator("ticket_type_name", mode="before")
+    @classmethod
+    def normalize_waitlist_ticket_type_name(cls, value: object) -> str:
+        if value is None:
+            return "Event Pass"
+        stripped = str(value).strip()
+        return stripped if stripped else "Event Pass"
+
+    @field_validator("attendee_name", mode="before")
+    @classmethod
+    def strip_waitlist_attendee_name(cls, value: object) -> str:
+        return str(value).strip() if value is not None else ""
+
+    @field_validator("attendee_email")
+    @classmethod
+    def validate_waitlist_email(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if not _EMAIL_PATTERN.fullmatch(normalized):
+            raise ValueError("attendee_email must be a valid email address.")
+        return normalized

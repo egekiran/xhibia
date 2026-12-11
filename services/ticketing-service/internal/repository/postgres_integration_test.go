@@ -38,7 +38,7 @@ func TestPostgresQuotaLockingAndRedisCheckInIntegration(t *testing.T) {
 		t.Fatalf("run migrations: %v", err)
 	}
 
-	if _, err := pool.Exec(ctx, "TRUNCATE TABLE tickets, promo_codes, ticket_types, event_capacities"); err != nil {
+	if _, err := pool.Exec(ctx, "TRUNCATE TABLE waitlist_entries, tickets, promo_codes, ticket_types, event_capacities"); err != nil {
 		t.Fatalf("truncate tables: %v", err)
 	}
 
@@ -530,5 +530,87 @@ func TestPostgresQuotaLockingAndRedisCheckInIntegration(t *testing.T) {
 		CancelledByUserID: cancellerID,
 	}); !errors.Is(err, domain.ErrCannotCancelCheckedInTicket) {
 		t.Fatalf("expected ErrCannotCancelCheckedInTicket on checked-in ticket, got %v", err)
+	}
+
+	// Step 4C: Waitlist FIFO join, duplicate guard, leave, and FOR UPDATE SKIP LOCKED claim.
+	wlEventID := uuid.New()
+	wlTier, err := repo.CreateTicketType(ctx, domain.TicketType{
+		EventID:    wlEventID,
+		Name:       "PG Waitlist Tier",
+		PriceMinor: 0,
+		Currency:   "TRY",
+		Quota:      1,
+		IsActive:   true,
+	})
+	if err != nil {
+		t.Fatalf("create waitlist tier: %v", err)
+	}
+	user1 := uuid.New()
+	user2 := uuid.New()
+	user3 := uuid.New()
+
+	if _, err := repo.JoinWaitlist(ctx, repository.JoinWaitlistParams{
+		TicketTypeID:  wlTier.ID,
+		UserID:        user2,
+		AttendeeName:  "Waiter 2",
+		AttendeeEmail: "w2@xhibia.test",
+	}); !errors.Is(err, domain.ErrTierNotSoldOut) {
+		t.Fatalf("expected ErrTierNotSoldOut before tier sold out, got %v", err)
+	}
+
+	if _, err := repo.ReserveAndCreateTicket(ctx, repository.ReserveTicketParams{
+		EventID:        wlEventID,
+		TicketTypeID:   wlTier.ID,
+		UserID:         user1,
+		IdempotencyKey: "pg-wl-fill-1",
+		AttendeeName:   "Holder 1",
+		AttendeeEmail:  "h1@xhibia.test",
+		GenerateQR:     func(id, _ uuid.UUID) (string, error) { return "qr_wl_" + id.String(), nil },
+	}); err != nil {
+		t.Fatalf("fill wl tier: %v", err)
+	}
+
+	wEntry1, err := repo.JoinWaitlist(ctx, repository.JoinWaitlistParams{
+		TicketTypeID:  wlTier.ID,
+		UserID:        user2,
+		AttendeeName:  "Waiter 2",
+		AttendeeEmail: "w2@xhibia.test",
+	})
+	if err != nil || wEntry1.Position == nil || *wEntry1.Position != 1 {
+		t.Fatalf("expected wEntry1 position=1, got %+v (%v)", wEntry1, err)
+	}
+	if _, err := repo.JoinWaitlist(ctx, repository.JoinWaitlistParams{
+		TicketTypeID:  wlTier.ID,
+		UserID:        user2,
+		AttendeeName:  "Waiter 2",
+		AttendeeEmail: "w2@xhibia.test",
+	}); !errors.Is(err, domain.ErrAlreadyOnWaitlist) {
+		t.Fatalf("expected ErrAlreadyOnWaitlist, got %v", err)
+	}
+	wEntry2, err := repo.JoinWaitlist(ctx, repository.JoinWaitlistParams{
+		TicketTypeID:  wlTier.ID,
+		UserID:        user3,
+		AttendeeName:  "Waiter 3",
+		AttendeeEmail: "w3@xhibia.test",
+	})
+	if err != nil || wEntry2.Position == nil || *wEntry2.Position != 2 {
+		t.Fatalf("expected wEntry2 position=2, got %+v (%v)", wEntry2, err)
+	}
+
+	claimed, err := repo.ClaimNextWaitlistEntry(ctx, wlTier.ID)
+	if err != nil || claimed == nil || claimed.ID != wEntry1.ID || claimed.Status != domain.WaitlistStatusNotified {
+		t.Fatalf("expected ClaimNextWaitlistEntry to promote wEntry1, got %+v (%v)", claimed, err)
+	}
+
+	my3, err := repo.ListMyWaitlist(ctx, user3)
+	if err != nil || len(my3) != 1 || my3[0].Position == nil || *my3[0].Position != 1 {
+		t.Fatalf("expected user3 shifted to position=1, got %+v (%v)", my3, err)
+	}
+	if _, err := repo.LeaveWaitlist(ctx, wlTier.ID, user3); err != nil {
+		t.Fatalf("leave waitlist user3: %v", err)
+	}
+	claimedEmpty, err := repo.ClaimNextWaitlistEntry(ctx, wlTier.ID)
+	if err != nil || claimedEmpty != nil {
+		t.Fatalf("expected nil when waitlist empty, got %+v (%v)", claimedEmpty, err)
 	}
 }

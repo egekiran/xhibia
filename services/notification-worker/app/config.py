@@ -34,6 +34,9 @@ class Settings(BaseSettings):
     rabbitmq_ticket_cancelled_queue: str = "notification.ticket_cancelled"
     rabbitmq_ticket_cancelled_dlq: str = "notification.ticket_cancelled.dlq"
     rabbitmq_ticket_cancelled_routing_key: str = "ticket.cancelled"
+    rabbitmq_waitlist_queue: str = "notification.waitlist_spot_available"
+    rabbitmq_waitlist_dlq: str = "notification.waitlist_spot_available.dlq"
+    rabbitmq_waitlist_routing_key: str = "waitlist.spot_available"
     rabbitmq_prefetch_count: int = 10
     rabbitmq_max_delivery_retries: int = 3
     rabbitmq_retry_delay_seconds: float = 2.0

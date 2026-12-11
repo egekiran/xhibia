@@ -24,4 +24,6 @@ var (
 	ErrPromoQuotaExceeded          = errors.New("promo_quota_exceeded")
 	ErrTicketAlreadyCancelled      = errors.New("ticket_already_cancelled")
 	ErrCannotCancelCheckedInTicket = errors.New("cannot_cancel_checked_in_ticket")
+	ErrTierNotSoldOut              = errors.New("tier_not_sold_out")
+	ErrAlreadyOnWaitlist           = errors.New("already_on_waitlist")
 )

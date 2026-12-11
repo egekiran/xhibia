@@ -24,6 +24,7 @@ import type {
   DiscountType,
   Ticket,
   TicketType,
+  WaitlistEntry,
   WalkInPaymentMethod,
 } from '@/types/api'
 
@@ -392,6 +393,36 @@ export const ticketingApi = {
 
   async listMyTickets(): Promise<Ticket[]> {
     const res = await apiClient.get<ApiEnvelope<Ticket[]>>('/tickets/my')
+    return res.data.data
+  },
+
+  async joinWaitlist(
+    ticketTypeId: string,
+    payload?: { attendee_name?: string; attendee_email?: string },
+  ): Promise<WaitlistEntry> {
+    const res = await apiClient.post<ApiEnvelope<WaitlistEntry>>(
+      `/tickets/types/${encodeURIComponent(ticketTypeId)}/waitlist`,
+      payload ?? {},
+    )
+    return res.data.data
+  },
+
+  async leaveWaitlist(ticketTypeId: string): Promise<WaitlistEntry> {
+    const res = await apiClient.delete<ApiEnvelope<WaitlistEntry>>(
+      `/tickets/types/${encodeURIComponent(ticketTypeId)}/waitlist`,
+    )
+    return res.data.data
+  },
+
+  async listMyWaitlist(): Promise<WaitlistEntry[]> {
+    const res = await apiClient.get<ApiEnvelope<WaitlistEntry[]>>('/tickets/waitlist/my')
+    return res.data.data
+  },
+
+  async listEventWaitlist(eventId: string): Promise<WaitlistEntry[]> {
+    const res = await apiClient.get<ApiEnvelope<WaitlistEntry[]>>(
+      `/tickets/events/${encodeURIComponent(eventId)}/waitlist`,
+    )
     return res.data.data
   },
 }

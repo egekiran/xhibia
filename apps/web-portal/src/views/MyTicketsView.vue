@@ -1,19 +1,21 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { CheckCircle2, QrCode, Ticket as TicketIcon, XCircle } from 'lucide-vue-next'
+import { Bell, CheckCircle2, QrCode, Ticket as TicketIcon, XCircle } from 'lucide-vue-next'
 import { extractApiErrorMessage } from '@/api/client'
 import { ticketingApi } from '@/api/services'
 import BaseModal from '@/components/BaseModal.vue'
 import CancelTicketModal from '@/components/CancelTicketModal.vue'
 import QrCodeCanvas from '@/components/QrCodeCanvas.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
-import type { CancelTicketResult, Ticket } from '@/types/api'
+import type { CancelTicketResult, Ticket, WaitlistEntry } from '@/types/api'
 import { formatDateTime, formatMoney } from '@/utils/format'
 
 const { t } = useI18n()
 
 const tickets = ref<Ticket[]>([])
+const waitlistEntries = ref<WaitlistEntry[]>([])
+const leavingWaitlistTierId = ref<string | null>(null)
 const loading = ref(true)
 const errorMessage = ref<string | null>(null)
 const notice = ref<{ title: string; detail: string } | null>(null)
@@ -24,11 +26,36 @@ async function loadTickets(): Promise<void> {
   loading.value = true
   errorMessage.value = null
   try {
-    tickets.value = await ticketingApi.listMyTickets()
+    const [loadedTickets, loadedWaitlist] = await Promise.all([
+      ticketingApi.listMyTickets(),
+      ticketingApi.listMyWaitlist().catch(() => [] as WaitlistEntry[]),
+    ])
+    tickets.value = loadedTickets
+    waitlistEntries.value = loadedWaitlist
   } catch (err) {
     errorMessage.value = extractApiErrorMessage(err, t('myTickets.loadError'))
   } finally {
     loading.value = false
+  }
+}
+
+async function handleLeaveWaitlist(entry: WaitlistEntry): Promise<void> {
+  if (leavingWaitlistTierId.value) return
+  leavingWaitlistTierId.value = entry.ticket_type_id
+  errorMessage.value = null
+  try {
+    await ticketingApi.leaveWaitlist(entry.ticket_type_id)
+    notice.value = {
+      title: t('myTickets.waitlistLeftTitle'),
+      detail: t('myTickets.waitlistLeftDetail', {
+        tier: entry.ticket_type_name || t('myTickets.eventPass'),
+      }),
+    }
+    await loadTickets()
+  } catch (err) {
+    errorMessage.value = extractApiErrorMessage(err, t('myTickets.waitlistLeaveError'))
+  } finally {
+    leavingWaitlistTierId.value = null
   }
 }
 
@@ -189,6 +216,66 @@ onMounted(loadTickets)
         </div>
       </div>
     </div>
+
+    <!-- Waitlist Section -->
+    <section v-if="!loading && waitlistEntries.length > 0" class="mt-10">
+      <div class="border-b border-slate-200 pb-3">
+        <div class="flex items-center gap-2">
+          <Bell class="h-4 w-4 text-slate-700" />
+          <h2 class="text-lg font-semibold text-slate-900">{{ t('myTickets.waitlistTitle') }}</h2>
+        </div>
+        <p class="mt-0.5 text-sm text-slate-500">
+          {{ t('myTickets.waitlistSubtitle') }}
+        </p>
+      </div>
+
+      <div class="mt-4 space-y-3">
+        <div
+          v-for="entry in waitlistEntries"
+          :key="entry.id"
+          class="flex flex-col gap-3 rounded-lg border border-slate-200 bg-white p-4 sm:flex-row sm:items-center sm:justify-between"
+        >
+          <div class="space-y-1">
+            <div class="flex flex-wrap items-center gap-2">
+              <h3 class="text-sm font-semibold text-slate-900">
+                {{ entry.ticket_type_name || t('myTickets.eventPass') }}
+              </h3>
+              <StatusBadge :status="entry.status" />
+              <span
+                v-if="entry.status === 'waiting' && entry.position"
+                class="rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-xs font-medium text-slate-700"
+              >
+                {{ t('myTickets.waitlistPosition', { position: entry.position }) }}
+              </span>
+            </div>
+            <p v-if="entry.status === 'notified'" class="text-xs font-medium text-emerald-700">
+              {{ t('myTickets.waitlistNotifiedHint') }}
+            </p>
+            <p class="text-xs text-slate-400">
+              {{ t('myTickets.waitlistJoinedAt', { date: formatDateTime(entry.created_at) }) }}
+              <template v-if="entry.notified_at">
+                · {{ t('myTickets.waitlistNotifiedAt', { date: formatDateTime(entry.notified_at) }) }}
+              </template>
+            </p>
+          </div>
+
+          <div v-if="entry.status === 'waiting'" class="flex items-center">
+            <button
+              type="button"
+              :disabled="leavingWaitlistTierId === entry.ticket_type_id"
+              class="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+              @click="handleLeaveWaitlist(entry)"
+            >
+              {{
+                leavingWaitlistTierId === entry.ticket_type_id
+                  ? t('myTickets.waitlistLeaving')
+                  : t('myTickets.waitlistLeave')
+              }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
 
     <BaseModal
       :open="selectedTicket !== null"

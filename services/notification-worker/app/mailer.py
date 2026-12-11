@@ -12,6 +12,7 @@ from app.schemas import (
     ExhibitorProvisionedPayload,
     TicketCancelledPayload,
     TicketIssuedPayload,
+    WaitlistSpotAvailablePayload,
 )
 
 
@@ -33,6 +34,12 @@ class TicketMailer:
 
     async def send_ticket_cancelled_email(self, payload: TicketCancelledPayload) -> None:
         message = self._build_ticket_cancelled_message(payload)
+        await self._send_email(message)
+
+    async def send_waitlist_spot_available_email(
+        self, payload: WaitlistSpotAvailablePayload
+    ) -> None:
+        message = self._build_waitlist_spot_available_message(payload)
         await self._send_email(message)
 
     async def _send_email(self, message: EmailMessage) -> None:
@@ -447,6 +454,68 @@ class TicketMailer:
         <p style="margin-bottom: 0; font-size: 13px; color: #475569;">
           Your previous QR code is no longer valid for event entry.
         </p>
+      </div>
+    </div>
+  </body>
+</html>
+"""
+        msg.add_alternative(html_body, subtype="html")
+        return msg
+
+    def _build_waitlist_spot_available_message(
+        self, payload: WaitlistSpotAvailablePayload
+    ) -> EmailMessage:
+        msg = EmailMessage()
+        msg["From"] = formataddr((self._settings.smtp_from_name, self._settings.smtp_from_email))
+        msg["To"] = payload.attendee_email
+        msg["Subject"] = f"A Spot Opened Up — {payload.ticket_type_name}"
+
+        plain_body = (
+            f"Hello {payload.attendee_name},\n\n"
+            f"Good news! A spot just opened up for {payload.ticket_type_name}.\n\n"
+            "Because availability is limited and spots are offered on a first-come basis, "
+            "please sign in to Xhibia and complete your ticket registration promptly.\n\n"
+            f"Ticket Tier: {payload.ticket_type_name}\n"
+            f"Waitlist Reference: {payload.waitlist_entry_id}\n\n"
+            "— Xhibia Platform\n"
+        )
+        msg.set_content(plain_body)
+
+        safe_name = html.escape(payload.attendee_name)
+        safe_tier = html.escape(payload.ticket_type_name)
+        safe_ref = html.escape(str(payload.waitlist_entry_id))
+
+        html_body = f"""<!DOCTYPE html>
+<html lang="en">
+  <body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+               color: #0f172a; margin: 0; padding: 24px; background-color: #f8fafc;">
+    <div style="max-width: 560px; margin: 0 auto; background: #ffffff;
+                border: 1px solid #e2e8f0; border-radius: 8px; overflow: hidden;">
+      <div style="background: #0f172a; color: #ffffff; padding: 20px 24px;">
+        <h1 style="margin: 0; font-size: 18px;">Xhibia</h1>
+        <p style="margin: 4px 0 0; font-size: 13px; color: #cbd5e1;">
+          Waitlist spot available
+        </p>
+      </div>
+      <div style="padding: 24px;">
+        <p style="margin-top: 0;">Hello <strong>{safe_name}</strong>,</p>
+        <p>
+          Good news! A spot just opened up for <strong>{safe_tier}</strong>.
+        </p>
+        <p style="font-size: 14px; color: #334155;">
+          Availability is limited, so please sign in to Xhibia and complete your
+          registration promptly to secure your pass.
+        </p>
+        <table style="width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 14px;">
+          <tr>
+            <td style="padding: 6px 0; color: #64748b;">Ticket Tier</td>
+            <td style="padding: 6px 0; font-weight: 600;">{safe_tier}</td>
+          </tr>
+          <tr>
+            <td style="padding: 6px 0; color: #64748b;">Waitlist Reference</td>
+            <td style="padding: 6px 0; font-family: monospace;">{safe_ref}</td>
+          </tr>
+        </table>
       </div>
     </div>
   </body>
