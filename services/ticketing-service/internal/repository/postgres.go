@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -2163,4 +2164,266 @@ func scanWaitlistEntries(rows pgx.Rows) ([]domain.WaitlistEntry, error) {
 		return nil, fmt.Errorf("iterate waitlist entries: %w", err)
 	}
 	return entries, nil
+}
+
+type ExportEventAttendeesParams struct {
+	EventID        uuid.UUID
+	Status         *domain.TicketStatus
+	TicketTypeID   *uuid.UUID
+	PaymentChannel *domain.PaymentChannel
+	Query          string
+}
+
+func (r *PostgresTicketRepository) GetEventSummary(ctx context.Context, eventID uuid.UUID) (domain.EventSummaryReport, error) {
+	report := domain.EventSummaryReport{
+		EventID:  eventID,
+		Currency: "TRY",
+		Tiers:    make([]domain.TierSummaryItem, 0),
+	}
+
+	// 1. Overview ticket metrics & financial totals (active tickets = issued or checked_in).
+	if err := r.pool.QueryRow(ctx, `
+		SELECT
+			COUNT(*) FILTER (WHERE t.status IN ('issued', 'checked_in'))::int AS total_active,
+			COUNT(*) FILTER (WHERE t.status = 'checked_in')::int AS total_checked_in,
+			COUNT(*) FILTER (WHERE t.status = 'cancelled')::int AS total_cancelled,
+			COALESCE(SUM(t.discount_minor) FILTER (WHERE t.status IN ('issued', 'checked_in')), 0)::bigint AS total_discount_minor,
+			COALESCE(SUM(
+				COALESCE(
+					t.final_price_minor,
+					CASE WHEN t.payment_channel = 'free' THEN 0 ELSE GREATEST(tt.price_minor - t.discount_minor, 0) END
+				)
+			) FILTER (WHERE t.status IN ('issued', 'checked_in')), 0)::bigint AS net_revenue_minor
+		FROM tickets t
+		JOIN ticket_types tt ON tt.id = t.ticket_type_id
+		WHERE t.event_id = $1
+	`, eventID).Scan(
+		&report.TotalActiveTickets,
+		&report.TotalCheckedIn,
+		&report.TotalCancelled,
+		&report.TotalDiscountMinor,
+		&report.NetRevenueMinor,
+	); err != nil {
+		return domain.EventSummaryReport{}, fmt.Errorf("query event summary overview: %w", err)
+	}
+	report.GrossRevenueMinor = report.NetRevenueMinor + report.TotalDiscountMinor
+	if report.TotalActiveTickets > 0 {
+		report.CheckInRate = math.Round((float64(report.TotalCheckedIn)/float64(report.TotalActiveTickets))*10000) / 100
+	}
+
+	// 2. Waitlist waiting count.
+	if err := r.pool.QueryRow(ctx, `
+		SELECT COUNT(*)::int
+		FROM waitlist_entries
+		WHERE event_id = $1 AND status = 'waiting'
+	`, eventID).Scan(&report.WaitlistWaitingCount); err != nil {
+		return domain.EventSummaryReport{}, fmt.Errorf("query waitlist waiting count: %w", err)
+	}
+
+	// 3. Breakdown by ticket tier.
+	tierRows, err := r.pool.Query(ctx, `
+		SELECT
+			tt.id,
+			tt.name,
+			tt.badge_label,
+			tt.section,
+			tt.quota,
+			tt.sold_count,
+			COUNT(t.id) FILTER (WHERE t.status = 'checked_in')::int AS checked_in_count,
+			COUNT(t.id) FILTER (WHERE t.status = 'cancelled')::int AS cancelled_count,
+			COALESCE(SUM(
+				COALESCE(
+					t.final_price_minor,
+					CASE WHEN t.payment_channel = 'free' THEN 0 ELSE GREATEST(tt.price_minor - t.discount_minor, 0) END
+				)
+			) FILTER (WHERE t.status IN ('issued', 'checked_in')), 0)::bigint AS net_revenue_minor,
+			tt.currency
+		FROM ticket_types tt
+		LEFT JOIN tickets t ON t.ticket_type_id = tt.id
+		WHERE tt.event_id = $1
+		GROUP BY tt.id, tt.name, tt.badge_label, tt.section, tt.quota, tt.sold_count, tt.currency, tt.created_at
+		ORDER BY tt.created_at ASC
+	`, eventID)
+	if err != nil {
+		return domain.EventSummaryReport{}, fmt.Errorf("query event summary tiers: %w", err)
+	}
+	defer tierRows.Close()
+
+	for tierRows.Next() {
+		var item domain.TierSummaryItem
+		if scanErr := tierRows.Scan(
+			&item.TicketTypeID,
+			&item.Name,
+			&item.BadgeLabel,
+			&item.Section,
+			&item.Quota,
+			&item.SoldCount,
+			&item.CheckedInCount,
+			&item.CancelledCount,
+			&item.NetRevenueMinor,
+			&item.Currency,
+		); scanErr != nil {
+			return domain.EventSummaryReport{}, fmt.Errorf("scan tier summary row: %w", scanErr)
+		}
+		if len(report.Tiers) == 0 && item.Currency != "" {
+			report.Currency = item.Currency
+		}
+		report.Tiers = append(report.Tiers, item)
+	}
+	if err := tierRows.Err(); err != nil {
+		return domain.EventSummaryReport{}, fmt.Errorf("iterate tier summary rows: %w", err)
+	}
+
+	// 4. Breakdown by payment channel (active non-cancelled tickets).
+	chRows, err := r.pool.Query(ctx, `
+		SELECT
+			t.payment_channel,
+			COUNT(*)::int AS cnt,
+			COALESCE(SUM(
+				COALESCE(
+					t.final_price_minor,
+					CASE WHEN t.payment_channel = 'free' THEN 0 ELSE GREATEST(tt.price_minor - t.discount_minor, 0) END
+				)
+			), 0)::bigint AS net_revenue_minor
+		FROM tickets t
+		JOIN ticket_types tt ON tt.id = t.ticket_type_id
+		WHERE t.event_id = $1
+		  AND t.status IN ('issued', 'checked_in')
+		GROUP BY t.payment_channel
+	`, eventID)
+	if err != nil {
+		return domain.EventSummaryReport{}, fmt.Errorf("query payment channel summary: %w", err)
+	}
+	defer chRows.Close()
+
+	byChannel := make(map[domain.PaymentChannel]domain.PaymentChannelSummaryItem, 4)
+	for chRows.Next() {
+		var rawChannel string
+		var count int
+		var netMinor int64
+		if scanErr := chRows.Scan(&rawChannel, &count, &netMinor); scanErr != nil {
+			return domain.EventSummaryReport{}, fmt.Errorf("scan payment channel summary: %w", scanErr)
+		}
+		ch := domain.PaymentChannel(rawChannel)
+		byChannel[ch] = domain.PaymentChannelSummaryItem{
+			Channel:         ch,
+			Count:           count,
+			NetRevenueMinor: netMinor,
+		}
+	}
+	if err := chRows.Err(); err != nil {
+		return domain.EventSummaryReport{}, fmt.Errorf("iterate payment channel summary: %w", err)
+	}
+
+	canonicalChannels := []domain.PaymentChannel{
+		domain.PaymentChannelOnline,
+		domain.PaymentChannelCash,
+		domain.PaymentChannelPOS,
+		domain.PaymentChannelFree,
+	}
+	report.PaymentChannels = make([]domain.PaymentChannelSummaryItem, 0, len(canonicalChannels))
+	for _, ch := range canonicalChannels {
+		if item, ok := byChannel[ch]; ok {
+			report.PaymentChannels = append(report.PaymentChannels, item)
+		} else {
+			report.PaymentChannels = append(report.PaymentChannels, domain.PaymentChannelSummaryItem{
+				Channel:         ch,
+				Count:           0,
+				NetRevenueMinor: 0,
+			})
+		}
+	}
+
+	return report, nil
+}
+
+func (r *PostgresTicketRepository) ListEventAttendeesForExport(ctx context.Context, params ExportEventAttendeesParams) ([]domain.AttendeeExportRow, error) {
+	args := []any{params.EventID}
+	clauses := []string{"t.event_id = $1"}
+
+	if params.Status != nil {
+		args = append(args, string(*params.Status))
+		clauses = append(clauses, fmt.Sprintf("t.status = $%d", len(args)))
+	}
+	if params.TicketTypeID != nil {
+		args = append(args, *params.TicketTypeID)
+		clauses = append(clauses, fmt.Sprintf("t.ticket_type_id = $%d", len(args)))
+	}
+	if params.PaymentChannel != nil {
+		args = append(args, string(*params.PaymentChannel))
+		clauses = append(clauses, fmt.Sprintf("t.payment_channel = $%d", len(args)))
+	}
+	if q := strings.TrimSpace(params.Query); q != "" {
+		args = append(args, "%"+q+"%")
+		idx := len(args)
+		clauses = append(clauses, fmt.Sprintf(
+			"(t.attendee_name ILIKE $%d OR t.attendee_email ILIKE $%d OR COALESCE(t.attendee_company, '') ILIKE $%d)",
+			idx, idx, idx,
+		))
+	}
+
+	query := fmt.Sprintf(`
+		SELECT
+			t.id,
+			t.attendee_name,
+			t.attendee_email,
+			t.attendee_company,
+			t.attendee_title,
+			tt.name,
+			tt.badge_label,
+			tt.section,
+			t.status,
+			t.payment_channel,
+			t.discount_minor,
+			COALESCE(
+				t.final_price_minor,
+				CASE WHEN t.payment_channel = 'free' THEN 0 ELSE GREATEST(tt.price_minor - t.discount_minor, 0) END
+			)::bigint AS final_price_minor,
+			tt.currency,
+			t.checked_in_at,
+			t.created_at
+		FROM tickets t
+		JOIN ticket_types tt ON tt.id = t.ticket_type_id
+		WHERE %s
+		ORDER BY t.created_at DESC, t.id ASC
+	`, strings.Join(clauses, " AND "))
+
+	rows, err := r.pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list attendees for export: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]domain.AttendeeExportRow, 0)
+	for rows.Next() {
+		var row domain.AttendeeExportRow
+		var status string
+		var channel string
+		if scanErr := rows.Scan(
+			&row.TicketID,
+			&row.AttendeeName,
+			&row.AttendeeEmail,
+			&row.AttendeeCompany,
+			&row.AttendeeTitle,
+			&row.TicketType,
+			&row.BadgeLabel,
+			&row.Section,
+			&status,
+			&channel,
+			&row.DiscountMinor,
+			&row.FinalPriceMinor,
+			&row.Currency,
+			&row.CheckedInAt,
+			&row.CreatedAt,
+		); scanErr != nil {
+			return nil, fmt.Errorf("scan attendee export row: %w", scanErr)
+		}
+		row.Status = domain.TicketStatus(status)
+		row.PaymentChannel = domain.PaymentChannel(channel)
+		out = append(out, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate attendee export rows: %w", err)
+	}
+	return out, nil
 }

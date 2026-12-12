@@ -292,3 +292,55 @@ type WaitlistSpotAvailableEvent struct {
 	AttendeeName    string    `json:"attendee_name"`
 	AttendeeEmail   string    `json:"attendee_email"`
 }
+
+type TierSummaryItem struct {
+	TicketTypeID    uuid.UUID `json:"ticket_type_id"`
+	Name            string    `json:"name"`
+	BadgeLabel      *string   `json:"badge_label"`
+	Section         *string   `json:"section"`
+	Quota           int       `json:"quota"`
+	SoldCount       int       `json:"sold_count"`
+	CheckedInCount  int       `json:"checked_in_count"`
+	CancelledCount  int       `json:"cancelled_count"`
+	NetRevenueMinor int64     `json:"net_revenue_minor"`
+	Currency        string    `json:"currency"`
+}
+
+type PaymentChannelSummaryItem struct {
+	Channel         PaymentChannel `json:"channel"`
+	Count           int            `json:"count"`
+	NetRevenueMinor int64          `json:"net_revenue_minor"`
+}
+
+type EventSummaryReport struct {
+	EventID              uuid.UUID                   `json:"event_id"`
+	TotalActiveTickets   int                         `json:"total_active_tickets"`
+	TotalCheckedIn       int                         `json:"total_checked_in"`
+	TotalCancelled       int                         `json:"total_cancelled"`
+	CheckInRate          float64                     `json:"check_in_rate"`
+	WaitlistWaitingCount int                         `json:"waitlist_waiting_count"`
+	GrossRevenueMinor    int64                       `json:"gross_revenue_minor"`
+	TotalDiscountMinor   int64                       `json:"total_discount_minor"`
+	NetRevenueMinor      int64                       `json:"net_revenue_minor"`
+	Currency             string                      `json:"currency"`
+	Tiers                []TierSummaryItem           `json:"tiers"`
+	PaymentChannels      []PaymentChannelSummaryItem `json:"payment_channels"`
+}
+
+type AttendeeExportRow struct {
+	TicketID        uuid.UUID
+	AttendeeName    string
+	AttendeeEmail   string
+	AttendeeCompany *string
+	AttendeeTitle   *string
+	TicketType      string
+	BadgeLabel      *string
+	Section         *string
+	Status          TicketStatus
+	PaymentChannel  PaymentChannel
+	DiscountMinor   int64
+	FinalPriceMinor int64
+	Currency        string
+	CheckedInAt     *time.Time
+	CreatedAt       time.Time
+}

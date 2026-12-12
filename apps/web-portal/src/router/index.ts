@@ -78,6 +78,12 @@ const routes: RouteRecordRaw[] = [
         component: () => import('@/views/dashboard/DashboardCatalogView.vue'),
         meta: { requiresAuth: true, roles: ['super_admin', 'organizer', 'exhibitor'] },
       },
+      {
+        path: 'reports',
+        name: 'dashboard-reports',
+        component: () => import('@/views/dashboard/DashboardReportsView.vue'),
+        meta: { requiresAuth: true, roles: ['super_admin', 'organizer'] },
+      },
     ],
   },
   {

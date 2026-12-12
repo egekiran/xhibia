@@ -1,6 +1,7 @@
 import { apiClient } from '@/api/client'
 import type {
   ApiEnvelope,
+  AttendeeExportFilters,
   CancelTicketResult,
   DeskAttendee,
   DeskBadge,
@@ -9,6 +10,7 @@ import type {
   EventItem,
   EventSettings,
   EventStatus,
+  EventSummaryReport,
   EventType,
   Exhibitor,
   ExhibitorImportResult,
@@ -424,6 +426,36 @@ export const ticketingApi = {
       `/tickets/events/${encodeURIComponent(eventId)}/waitlist`,
     )
     return res.data.data
+  },
+
+  async getEventSummary(eventId: string): Promise<EventSummaryReport> {
+    const res = await apiClient.get<ApiEnvelope<EventSummaryReport>>(
+      `/tickets/events/${encodeURIComponent(eventId)}/summary`,
+    )
+    return res.data.data
+  },
+
+  async exportEventAttendeesCsv(
+    eventId: string,
+    filters?: AttendeeExportFilters,
+  ): Promise<Blob> {
+    const params: Record<string, string> = {}
+    if (filters?.status) params.status = filters.status
+    if (filters?.ticket_type_id) params.ticket_type_id = filters.ticket_type_id
+    if (filters?.payment_channel) params.payment_channel = filters.payment_channel
+    if (filters?.q?.trim()) params.q = filters.q.trim()
+
+    const res = await apiClient.get<Blob>(
+      `/tickets/events/${encodeURIComponent(eventId)}/attendees/export`,
+      {
+        params,
+        responseType: 'blob',
+        headers: {
+          Accept: 'text/csv',
+        },
+      },
+    )
+    return res.data
   },
 }
 

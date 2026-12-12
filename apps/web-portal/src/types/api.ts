@@ -248,6 +248,47 @@ export interface WaitlistEntry {
   created_at: string
 }
 
+export interface TierSummaryItem {
+  ticket_type_id: string
+  name: string
+  badge_label: string | null
+  section: string | null
+  quota: number
+  sold_count: number
+  checked_in_count: number
+  cancelled_count: number
+  net_revenue_minor: number
+  currency: string
+}
+
+export interface PaymentChannelSummaryItem {
+  channel: PaymentChannel
+  count: number
+  net_revenue_minor: number
+}
+
+export interface EventSummaryReport {
+  event_id: string
+  total_active_tickets: number
+  total_checked_in: number
+  total_cancelled: number
+  check_in_rate: number
+  waitlist_waiting_count: number
+  gross_revenue_minor: number
+  total_discount_minor: number
+  net_revenue_minor: number
+  currency: string
+  tiers: TierSummaryItem[]
+  payment_channels: PaymentChannelSummaryItem[]
+}
+
+export interface AttendeeExportFilters {
+  status?: 'issued' | 'checked_in' | 'cancelled'
+  ticket_type_id?: string
+  payment_channel?: PaymentChannel
+  q?: string
+}
+
 export interface DeskAttendee {
   ticket_id: string
   event_id: string

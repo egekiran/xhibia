@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -897,6 +898,154 @@ func (m *memoryTicketStore) ClaimNextWaitlistEntry(_ context.Context, ticketType
 		}
 	}
 	return nil, nil
+}
+
+func (m *memoryTicketStore) GetEventSummary(_ context.Context, eventID uuid.UUID) (domain.EventSummaryReport, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	report := domain.EventSummaryReport{
+		EventID:  eventID,
+		Currency: "TRY",
+		Tiers:    make([]domain.TierSummaryItem, 0),
+	}
+	tierItems := make(map[uuid.UUID]*domain.TierSummaryItem)
+	for _, tt := range m.ticketTypes {
+		if tt.EventID != eventID {
+			continue
+		}
+		if report.Currency == "TRY" && tt.Currency != "" {
+			report.Currency = tt.Currency
+		}
+		item := &domain.TierSummaryItem{
+			TicketTypeID: tt.ID,
+			Name:         tt.Name,
+			BadgeLabel:   tt.BadgeLabel,
+			Section:      tt.Section,
+			Quota:        tt.Quota,
+			SoldCount:    tt.SoldCount,
+			Currency:     tt.Currency,
+		}
+		tierItems[tt.ID] = item
+	}
+	chMap := map[domain.PaymentChannel]*domain.PaymentChannelSummaryItem{
+		domain.PaymentChannelOnline: {Channel: domain.PaymentChannelOnline},
+		domain.PaymentChannelCash:   {Channel: domain.PaymentChannelCash},
+		domain.PaymentChannelPOS:    {Channel: domain.PaymentChannelPOS},
+		domain.PaymentChannelFree:   {Channel: domain.PaymentChannelFree},
+	}
+	for _, t := range m.tickets {
+		if t.EventID != eventID {
+			continue
+		}
+		ti := tierItems[t.TicketTypeID]
+		netMinor := t.TicketTypePrice - t.DiscountMinor
+		if t.FinalPriceMinor != nil {
+			netMinor = *t.FinalPriceMinor
+		} else if t.PaymentChannel == domain.PaymentChannelFree {
+			netMinor = 0
+		}
+		switch t.Status {
+		case domain.TicketStatusIssued, domain.TicketStatusCheckedIn:
+			report.TotalActiveTickets++
+			report.TotalDiscountMinor += t.DiscountMinor
+			report.NetRevenueMinor += netMinor
+			if t.Status == domain.TicketStatusCheckedIn {
+				report.TotalCheckedIn++
+				if ti != nil {
+					ti.CheckedInCount++
+				}
+			}
+			if ti != nil {
+				ti.NetRevenueMinor += netMinor
+			}
+			if chItem, ok := chMap[t.PaymentChannel]; ok {
+				chItem.Count++
+				chItem.NetRevenueMinor += netMinor
+			}
+		case domain.TicketStatusCancelled:
+			report.TotalCancelled++
+			if ti != nil {
+				ti.CancelledCount++
+			}
+		}
+	}
+	report.GrossRevenueMinor = report.NetRevenueMinor + report.TotalDiscountMinor
+	if report.TotalActiveTickets > 0 {
+		report.CheckInRate = math.Round((float64(report.TotalCheckedIn)/float64(report.TotalActiveTickets))*10000) / 100
+	}
+	for _, w := range m.waitlist {
+		if w.EventID == eventID && w.Status == domain.WaitlistStatusWaiting {
+			report.WaitlistWaitingCount++
+		}
+	}
+	for _, item := range tierItems {
+		report.Tiers = append(report.Tiers, *item)
+	}
+	report.PaymentChannels = []domain.PaymentChannelSummaryItem{
+		*chMap[domain.PaymentChannelOnline],
+		*chMap[domain.PaymentChannelCash],
+		*chMap[domain.PaymentChannelPOS],
+		*chMap[domain.PaymentChannelFree],
+	}
+	return report, nil
+}
+
+func (m *memoryTicketStore) ListEventAttendeesForExport(_ context.Context, params repository.ExportEventAttendeesParams) ([]domain.AttendeeExportRow, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	q := strings.ToLower(strings.TrimSpace(params.Query))
+	out := make([]domain.AttendeeExportRow, 0)
+	for _, t := range m.tickets {
+		if t.EventID != params.EventID {
+			continue
+		}
+		if params.Status != nil && t.Status != *params.Status {
+			continue
+		}
+		if params.TicketTypeID != nil && t.TicketTypeID != *params.TicketTypeID {
+			continue
+		}
+		if params.PaymentChannel != nil && t.PaymentChannel != *params.PaymentChannel {
+			continue
+		}
+		if q != "" {
+			comp := ""
+			if t.AttendeeCompany != nil {
+				comp = *t.AttendeeCompany
+			}
+			if !strings.Contains(strings.ToLower(t.AttendeeName), q) &&
+				!strings.Contains(strings.ToLower(t.AttendeeEmail), q) &&
+				!strings.Contains(strings.ToLower(comp), q) {
+				continue
+			}
+		}
+		finalMinor := t.TicketTypePrice - t.DiscountMinor
+		if t.FinalPriceMinor != nil {
+			finalMinor = *t.FinalPriceMinor
+		}
+		currency := t.Currency
+		if currency == "" {
+			currency = "TRY"
+		}
+		out = append(out, domain.AttendeeExportRow{
+			TicketID:        t.ID,
+			AttendeeName:    t.AttendeeName,
+			AttendeeEmail:   t.AttendeeEmail,
+			AttendeeCompany: t.AttendeeCompany,
+			AttendeeTitle:   t.AttendeeTitle,
+			TicketType:      t.TicketTypeName,
+			BadgeLabel:      t.BadgeLabel,
+			Section:         t.Section,
+			Status:          t.Status,
+			PaymentChannel:  t.PaymentChannel,
+			DiscountMinor:   t.DiscountMinor,
+			FinalPriceMinor: finalMinor,
+			Currency:        currency,
+			CheckedInAt:     t.CheckedInAt,
+			CreatedAt:       t.CreatedAt,
+		})
+	}
+	return out, nil
 }
 
 func memTicketToDeskBadge(t domain.Ticket) domain.DeskBadge {
@@ -2700,5 +2849,163 @@ func TestWaitlistLifecycleAndFIFOCancellationPromotion(t *testing.T) {
 	myC, err := svc.ListMyWaitlist(ctx, userC)
 	if err != nil || len(myC) != 1 || myC[0].Status != domain.WaitlistStatusWaiting || myC[0].Position == nil || *myC[0].Position != 1 {
 		t.Fatalf("expected userC still waiting at position=1, got %+v (%v)", myC, err)
+	}
+}
+
+func TestEventSummaryMathChannelsAndExportFilters(t *testing.T) {
+	ctx := context.Background()
+	store := newMemoryTicketStore()
+	gw := newStubPaymentGateway()
+	pub := &spyPublisher{}
+	checkin := newMemoryCheckinStore()
+	svc := service.NewTicketingService(store, gw, pub, checkin, "test-secret", nil)
+
+	eventID := uuid.New()
+	otherEventID := uuid.New()
+	admin := &auth.Claims{UserID: uuid.New(), Email: "admin@xhibia.test", Role: domain.RoleSuperAdmin}
+	orgScoped := &auth.Claims{UserID: uuid.New(), Email: "org@xhibia.test", Role: domain.RoleOrganizer, EventID: &eventID}
+	otherOrg := &auth.Claims{UserID: uuid.New(), Email: "other@xhibia.test", Role: domain.RoleOrganizer, EventID: &otherEventID}
+	visitor := &auth.Claims{UserID: uuid.New(), Email: "visitor@xhibia.test", Role: domain.RoleVisitor}
+
+	paidTier, err := svc.CreateTicketType(ctx, admin, service.CreateTicketTypeInput{
+		EventID:    eventID,
+		Name:       "VIP",
+		PriceMinor: 25000,
+		Currency:   "TRY",
+		Quota:      10,
+	})
+	if err != nil {
+		t.Fatalf("create paid tier: %v", err)
+	}
+	limitedFreeTier, err := svc.CreateTicketType(ctx, admin, service.CreateTicketTypeInput{
+		EventID:    eventID,
+		Name:       "Free Workshop",
+		PriceMinor: 0,
+		Currency:   "TRY",
+		Quota:      1,
+	})
+	if err != nil {
+		t.Fatalf("create free tier: %v", err)
+	}
+
+	_, err = svc.CreatePromoCode(ctx, admin, service.CreatePromoCodeInput{
+		EventID:       eventID,
+		Code:          "SUM20",
+		DiscountType:  "percentage",
+		DiscountValue: 20,
+	})
+	if err != nil {
+		t.Fatalf("create promo: %v", err)
+	}
+
+	// 1) Paid online ticket with 20% promo -> 20000 net, 5000 discount, checked in
+	code := "SUM20"
+	p1, err := svc.PurchaseTicket(ctx, visitor, service.PurchaseTicketInput{
+		EventID:        eventID,
+		TicketTypeID:   paidTier.ID,
+		AttendeeName:   "Online Buyer",
+		AttendeeEmail:  "online@xhibia.test",
+		PromoCode:      &code,
+		IdempotencyKey: "sum-paid-1",
+	})
+	if err != nil || p1.PaymentID == nil {
+		t.Fatalf("purchase p1: %v", err)
+	}
+	gw.setStatus(*p1.PaymentID, paymentv1.PaymentStatus_PAID)
+	t1, err := svc.FinalizeTicket(ctx, visitor, p1.ID)
+	if err != nil || t1.QRToken == nil {
+		t.Fatalf("finalize p1: %v", err)
+	}
+	if _, err := svc.ScanCheckIn(ctx, admin, service.CheckinScanInput{QRToken: *t1.QRToken, EventID: eventID}); err != nil {
+		t.Fatalf("checkin t1: %v", err)
+	}
+
+	// 2) Paid online ticket later cancelled -> excluded from active & net revenue, counted in total_cancelled
+	p2, err := svc.PurchaseTicket(ctx, visitor, service.PurchaseTicketInput{
+		EventID:        eventID,
+		TicketTypeID:   paidTier.ID,
+		AttendeeName:   "Cancelled Buyer",
+		AttendeeEmail:  "cancelled@xhibia.test",
+		IdempotencyKey: "sum-paid-2",
+	})
+	if err != nil || p2.PaymentID == nil {
+		t.Fatalf("purchase p2: %v", err)
+	}
+	gw.setStatus(*p2.PaymentID, paymentv1.PaymentStatus_PAID)
+	t2, err := svc.FinalizeTicket(ctx, visitor, p2.ID)
+	if err != nil {
+		t.Fatalf("finalize p2: %v", err)
+	}
+	if _, err := svc.CancelTicket(ctx, visitor, service.CancelTicketInput{TicketID: t2.ID}); err != nil {
+		t.Fatalf("cancel t2: %v", err)
+	}
+
+	// 3) Walk-in cash ticket on VIP -> 25000 net, checked in
+	markIn := true
+	if _, err := svc.CreateWalkInTicket(ctx, admin, service.CreateWalkInTicketInput{
+		EventID:        eventID,
+		TicketTypeID:   paidTier.ID,
+		AttendeeName:   "Cash Visitor",
+		AttendeeEmail:  "cash@xhibia.test",
+		PaymentMethod:  "cash",
+		MarkCheckedIn:  &markIn,
+		IdempotencyKey: "sum-cash-1",
+	}); err != nil {
+		t.Fatalf("walk-in cash: %v", err)
+	}
+
+	// 4) Free ticket (issued, not checked in) + 1 waiting waitlist entry
+	if _, err := svc.PurchaseTicket(ctx, visitor, service.PurchaseTicketInput{
+		EventID:        eventID,
+		TicketTypeID:   limitedFreeTier.ID,
+		AttendeeName:   "Free Visitor",
+		AttendeeEmail:  "free@xhibia.test",
+		IdempotencyKey: "sum-free-1",
+	}); err != nil {
+		t.Fatalf("free ticket: %v", err)
+	}
+	if _, err := svc.JoinWaitlist(ctx, &auth.Claims{UserID: uuid.New(), Email: "wait@xhibia.test", Role: domain.RoleVisitor}, service.JoinWaitlistInput{
+		TicketTypeID: limitedFreeTier.ID,
+		AttendeeName: "Waiter",
+	}); err != nil {
+		t.Fatalf("join waitlist: %v", err)
+	}
+
+	// Scope check: wrong-event organizer gets ErrForbidden
+	if _, err := svc.GetEventSummary(ctx, otherOrg, eventID); !errors.Is(err, domain.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden for wrong-event organizer, got %v", err)
+	}
+
+	summary, err := svc.GetEventSummary(ctx, orgScoped, eventID)
+	if err != nil {
+		t.Fatalf("GetEventSummary: %v", err)
+	}
+	if summary.TotalActiveTickets != 3 || summary.TotalCheckedIn != 2 || summary.TotalCancelled != 1 {
+		t.Fatalf("unexpected counts: active=%d checked_in=%d cancelled=%d", summary.TotalActiveTickets, summary.TotalCheckedIn, summary.TotalCancelled)
+	}
+	if summary.CheckInRate != 66.67 {
+		t.Fatalf("expected check_in_rate=66.67, got %.2f", summary.CheckInRate)
+	}
+	if summary.NetRevenueMinor != 45000 || summary.TotalDiscountMinor != 5000 || summary.GrossRevenueMinor != 50000 {
+		t.Fatalf("unexpected revenue math: gross=%d discount=%d net=%d", summary.GrossRevenueMinor, summary.TotalDiscountMinor, summary.NetRevenueMinor)
+	}
+	if summary.WaitlistWaitingCount != 1 {
+		t.Fatalf("expected waitlist_waiting_count=1, got %d", summary.WaitlistWaitingCount)
+	}
+
+	// Export filter validation
+	if _, err := svc.ExportEventAttendees(ctx, orgScoped, service.ExportEventAttendeesInput{
+		EventID: eventID,
+		Status:  "bogus",
+	}); !errors.Is(err, domain.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for invalid status filter, got %v", err)
+	}
+
+	cashRows, err := svc.ExportEventAttendees(ctx, orgScoped, service.ExportEventAttendeesInput{
+		EventID:        eventID,
+		PaymentChannel: "cash",
+	})
+	if err != nil || len(cashRows) != 1 || cashRows[0].AttendeeEmail != "cash@xhibia.test" {
+		t.Fatalf("expected 1 cash export row, got %+v (%v)", cashRows, err)
 	}
 }

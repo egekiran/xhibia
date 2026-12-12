@@ -64,6 +64,13 @@ func NewRouter(h *Handler, verifier *auth.Verifier, m *metrics.Metrics) http.Han
 			r.With(auth.RequireRoles(domain.RoleSuperAdmin, domain.RoleOrganizer)).
 				Get("/tickets/events/{event_id}/waitlist", h.ListEventWaitlist)
 
+			// Organizer Reports & CSV Export
+			r.With(auth.RequireRoles(domain.RoleSuperAdmin, domain.RoleOrganizer)).
+				Get("/tickets/events/{event_id}/summary", h.GetEventSummary)
+
+			r.With(auth.RequireRoles(domain.RoleSuperAdmin, domain.RoleOrganizer)).
+				Get("/tickets/events/{event_id}/attendees/export", h.ExportEventAttendeesCSV)
+
 			r.With(auth.RequireRoles(domain.RoleKiosk, domain.RoleOrganizer, domain.RoleSuperAdmin)).
 				Post("/checkin/scan", h.ScanCheckIn)
 

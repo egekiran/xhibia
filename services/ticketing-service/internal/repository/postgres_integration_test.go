@@ -613,4 +613,20 @@ func TestPostgresQuotaLockingAndRedisCheckInIntegration(t *testing.T) {
 	if err != nil || claimedEmpty != nil {
 		t.Fatalf("expected nil when waitlist empty, got %+v (%v)", claimedEmpty, err)
 	}
+
+	// Step 5A: Event Summary SQL aggregation & Attendee Export query against real PostgreSQL.
+	pgSummary, err := repo.GetEventSummary(ctx, promoEventID)
+	if err != nil {
+		t.Fatalf("GetEventSummary failed: %v", err)
+	}
+	if pgSummary.TotalActiveTickets != 3 || pgSummary.TotalCancelled != 2 || len(pgSummary.PaymentChannels) != 4 {
+		t.Fatalf("unexpected pgSummary for promoEventID: %+v", pgSummary)
+	}
+	cancelledExport, err := repo.ListEventAttendeesForExport(ctx, repository.ExportEventAttendeesParams{
+		EventID: promoEventID,
+		Status:  func() *domain.TicketStatus { s := domain.TicketStatusCancelled; return &s }(),
+	})
+	if err != nil || len(cancelledExport) != 2 {
+		t.Fatalf("expected 2 cancelled export rows from postgres, got len=%d err=%v", len(cancelledExport), err)
+	}
 }

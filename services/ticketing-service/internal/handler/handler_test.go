@@ -758,6 +758,80 @@ func (r *simpleRepo) ClaimNextWaitlistEntry(_ context.Context, ticketTypeID uuid
 	}
 	return nil, nil
 }
+func (r *simpleRepo) GetEventSummary(_ context.Context, eventID uuid.UUID) (domain.EventSummaryReport, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	report := domain.EventSummaryReport{
+		EventID:         eventID,
+		Currency:        "TRY",
+		Tiers:           make([]domain.TierSummaryItem, 0),
+		PaymentChannels: make([]domain.PaymentChannelSummaryItem, 0),
+	}
+	for _, t := range r.tickets {
+		if t.EventID != eventID {
+			continue
+		}
+		if t.Status == domain.TicketStatusIssued || t.Status == domain.TicketStatusCheckedIn {
+			report.TotalActiveTickets++
+			if t.Status == domain.TicketStatusCheckedIn {
+				report.TotalCheckedIn++
+			}
+			if t.FinalPriceMinor != nil {
+				report.NetRevenueMinor += *t.FinalPriceMinor
+			}
+			report.TotalDiscountMinor += t.DiscountMinor
+		} else if t.Status == domain.TicketStatusCancelled {
+			report.TotalCancelled++
+		}
+	}
+	report.GrossRevenueMinor = report.NetRevenueMinor + report.TotalDiscountMinor
+	return report, nil
+}
+func (r *simpleRepo) ListEventAttendeesForExport(_ context.Context, params repository.ExportEventAttendeesParams) ([]domain.AttendeeExportRow, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]domain.AttendeeExportRow, 0)
+	for _, t := range r.tickets {
+		if t.EventID != params.EventID {
+			continue
+		}
+		if params.Status != nil && t.Status != *params.Status {
+			continue
+		}
+		if params.TicketTypeID != nil && t.TicketTypeID != *params.TicketTypeID {
+			continue
+		}
+		if params.PaymentChannel != nil && t.PaymentChannel != *params.PaymentChannel {
+			continue
+		}
+		finalMinor := int64(0)
+		if t.FinalPriceMinor != nil {
+			finalMinor = *t.FinalPriceMinor
+		}
+		cur := t.Currency
+		if cur == "" {
+			cur = "TRY"
+		}
+		out = append(out, domain.AttendeeExportRow{
+			TicketID:        t.ID,
+			AttendeeName:    t.AttendeeName,
+			AttendeeEmail:   t.AttendeeEmail,
+			AttendeeCompany: t.AttendeeCompany,
+			AttendeeTitle:   t.AttendeeTitle,
+			TicketType:      t.TicketTypeName,
+			BadgeLabel:      t.BadgeLabel,
+			Section:         t.Section,
+			Status:          t.Status,
+			PaymentChannel:  t.PaymentChannel,
+			DiscountMinor:   t.DiscountMinor,
+			FinalPriceMinor: finalMinor,
+			Currency:        cur,
+			CheckedInAt:     t.CheckedInAt,
+			CreatedAt:       t.CreatedAt,
+		})
+	}
+	return out, nil
+}
 
 func generateTestRSA(t *testing.T) (*rsa.PrivateKey, string) {
 	t.Helper()
@@ -1547,5 +1621,117 @@ func TestWaitlistEndpointsAndRBAC(t *testing.T) {
 	router.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"status":"cancelled"`) {
 		t.Fatalf("expected 200 leaving waitlist, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestEventSummaryAndAttendeeCSVExportEndpoints(t *testing.T) {
+	priv, pubPEM := generateTestRSA(t)
+	verifier := auth.NewVerifier("xhibia-auth", "", pubPEM, time.Hour, 2*time.Second)
+
+	repo := &simpleRepo{
+		ticketTypes:     make(map[uuid.UUID]domain.TicketType),
+		eventCapacities: make(map[uuid.UUID]int),
+		promoCodes:      make(map[uuid.UUID]domain.PromoCode),
+		tickets:         make(map[uuid.UUID]domain.Ticket),
+		byQR:            make(map[string]uuid.UUID),
+	}
+	svc := service.NewTicketingService(repo, mockPayments{}, noopPublisher{}, &simpleCheckin{
+		locks: make(map[string]bool),
+		done:  make(map[string]bool),
+	}, "secret", nil)
+	h := handler.NewHandler(svc, okPinger{}, okPinger{}, okPinger{}, nil)
+	router := handler.NewRouter(h, verifier, metrics.New())
+
+	eventID := uuid.New()
+	otherEventID := uuid.New()
+	orgToken := signTestJWT(t, priv, uuid.New(), domain.RoleOrganizer, &eventID)
+	otherOrgToken := signTestJWT(t, priv, uuid.New(), domain.RoleOrganizer, &otherEventID)
+	visitorToken := signTestJWT(t, priv, uuid.New(), domain.RoleVisitor, nil)
+	exhibitorToken := signTestJWT(t, priv, uuid.New(), domain.RoleExhibitor, &eventID)
+	kioskToken := signTestJWT(t, priv, uuid.New(), domain.RoleKiosk, &eventID)
+
+	// Create tier and purchase ticket with spreadsheet formula payloads in name & company.
+	ttBody := mustMarshal(t, map[string]any{
+		"event_id":    eventID.String(),
+		"name":        "General",
+		"price_minor": 0,
+		"currency":    "TRY",
+		"quota":       5,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/tickets/types", bytes.NewReader(ttBody))
+	req.Header.Set("Authorization", "Bearer "+orgToken)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	var ttResp struct {
+		Data domain.TicketType `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &ttResp)
+
+	buyBody := mustMarshal(t, map[string]any{
+		"event_id":         eventID.String(),
+		"ticket_type_id":   ttResp.Data.ID.String(),
+		"attendee_name":    "=CMD|' /C calc'!A0",
+		"attendee_email":   "csv@xhibia.test",
+		"attendee_company": "+Evil Corp",
+		"attendee_title":   "@Director",
+		"idempotency_key":  "http-csv-1",
+	})
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/tickets/purchase", bytes.NewReader(buyBody))
+	req.Header.Set("Authorization", "Bearer "+visitorToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 purchase, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// RBAC: visitor, exhibitor, kiosk, and wrong-event organizer must receive 403 on summary & export.
+	for _, deniedTok := range []string{visitorToken, exhibitorToken, kioskToken, otherOrgToken} {
+		for _, path := range []string{
+			"/api/v1/tickets/events/" + eventID.String() + "/summary",
+			"/api/v1/tickets/events/" + eventID.String() + "/attendees/export",
+		} {
+			r := httptest.NewRequest(http.MethodGet, path, nil)
+			r.Header.Set("Authorization", "Bearer "+deniedTok)
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, r)
+			if w.Code != http.StatusForbidden {
+				t.Fatalf("expected 403 on %s, got %d", path, w.Code)
+			}
+		}
+	}
+
+	// Summary 200 for scoped organizer
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/tickets/events/"+eventID.String()+"/summary", nil)
+	req.Header.Set("Authorization", "Bearer "+orgToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"total_active_tickets":1`) {
+		t.Fatalf("expected 200 summary with 1 active ticket, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// CSV Export 200 with UTF-8 BOM + formula injection sanitization
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/tickets/events/"+eventID.String()+"/attendees/export?status=issued", nil)
+	req.Header.Set("Authorization", "Bearer "+orgToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 CSV export, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "text/csv") {
+		t.Fatalf("expected text/csv content type, got %q", ct)
+	}
+	rawBytes := rec.Body.Bytes()
+	if len(rawBytes) < 3 || rawBytes[0] != 0xEF || rawBytes[1] != 0xBB || rawBytes[2] != 0xBF {
+		t.Fatalf("expected UTF-8 BOM prefix on CSV export")
+	}
+	csvBody := string(rawBytes[3:])
+	if !strings.HasPrefix(csvBody, "ticket_id,attendee_name,attendee_email,attendee_company,attendee_title,ticket_type,badge_label,section,status,payment_channel,discount_minor,final_price_minor,currency,checked_in_at,created_at\n") {
+		t.Fatalf("unexpected CSV header: %s", csvBody)
+	}
+	if !strings.Contains(csvBody, "'=CMD") || !strings.Contains(csvBody, "'+Evil Corp") || !strings.Contains(csvBody, "'@Director") {
+		t.Fatalf("expected formula-injection cells sanitized with leading apostrophe, got: %s", csvBody)
+	}
+	if got := handler.SanitizeCSVCell(" -100"); got != "' -100" {
+		t.Fatalf("expected trimmed leading minus sanitized, got %q", got)
 	}
 }

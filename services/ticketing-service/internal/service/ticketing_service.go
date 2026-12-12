@@ -74,6 +74,8 @@ type TicketStore interface {
 	ListMyWaitlist(ctx context.Context, userID uuid.UUID) ([]domain.WaitlistEntry, error)
 	ListEventWaitlist(ctx context.Context, eventID uuid.UUID) ([]domain.WaitlistEntry, error)
 	ClaimNextWaitlistEntry(ctx context.Context, ticketTypeID uuid.UUID) (*domain.WaitlistEntry, error)
+	GetEventSummary(ctx context.Context, eventID uuid.UUID) (domain.EventSummaryReport, error)
+	ListEventAttendeesForExport(ctx context.Context, params repository.ExportEventAttendeesParams) ([]domain.AttendeeExportRow, error)
 }
 
 type PaymentGateway interface {
@@ -204,6 +206,14 @@ type JoinWaitlistInput struct {
 	TicketTypeID  uuid.UUID
 	AttendeeName  string
 	AttendeeEmail string
+}
+
+type ExportEventAttendeesInput struct {
+	EventID        uuid.UUID
+	Status         string
+	TicketTypeID   *uuid.UUID
+	PaymentChannel string
+	Query          string
 }
 
 type TicketingService struct {
@@ -759,6 +769,80 @@ func (s *TicketingService) ListEventWaitlist(ctx context.Context, claims *auth.C
 		return nil, domain.ErrForbidden
 	}
 	return s.repo.ListEventWaitlist(ctx, eventID)
+}
+
+func (s *TicketingService) GetEventSummary(ctx context.Context, claims *auth.Claims, eventID uuid.UUID) (domain.EventSummaryReport, error) {
+	if eventID == uuid.Nil {
+		return domain.EventSummaryReport{}, domain.ErrInvalidInput
+	}
+	if !canViewEventReports(claims, eventID) {
+		return domain.EventSummaryReport{}, domain.ErrForbidden
+	}
+	return s.repo.GetEventSummary(ctx, eventID)
+}
+
+func (s *TicketingService) ExportEventAttendees(ctx context.Context, claims *auth.Claims, input ExportEventAttendeesInput) ([]domain.AttendeeExportRow, error) {
+	if input.EventID == uuid.Nil {
+		return nil, domain.ErrInvalidInput
+	}
+	if !canViewEventReports(claims, input.EventID) {
+		return nil, domain.ErrForbidden
+	}
+
+	var statusFilter *domain.TicketStatus
+	if raw := strings.ToLower(strings.TrimSpace(input.Status)); raw != "" {
+		switch raw {
+		case string(domain.TicketStatusIssued):
+			st := domain.TicketStatusIssued
+			statusFilter = &st
+		case string(domain.TicketStatusCheckedIn):
+			st := domain.TicketStatusCheckedIn
+			statusFilter = &st
+		case string(domain.TicketStatusCancelled):
+			st := domain.TicketStatusCancelled
+			statusFilter = &st
+		default:
+			return nil, domain.ErrInvalidInput
+		}
+	}
+
+	var channelFilter *domain.PaymentChannel
+	if raw := strings.ToLower(strings.TrimSpace(input.PaymentChannel)); raw != "" {
+		switch raw {
+		case string(domain.PaymentChannelOnline):
+			ch := domain.PaymentChannelOnline
+			channelFilter = &ch
+		case string(domain.PaymentChannelCash):
+			ch := domain.PaymentChannelCash
+			channelFilter = &ch
+		case string(domain.PaymentChannelPOS):
+			ch := domain.PaymentChannelPOS
+			channelFilter = &ch
+		case string(domain.PaymentChannelFree):
+			ch := domain.PaymentChannelFree
+			channelFilter = &ch
+		default:
+			return nil, domain.ErrInvalidInput
+		}
+	}
+
+	return s.repo.ListEventAttendeesForExport(ctx, repository.ExportEventAttendeesParams{
+		EventID:        input.EventID,
+		Status:         statusFilter,
+		TicketTypeID:   input.TicketTypeID,
+		PaymentChannel: channelFilter,
+		Query:          strings.TrimSpace(input.Query),
+	})
+}
+
+func canViewEventReports(claims *auth.Claims, eventID uuid.UUID) bool {
+	if claims.Role == domain.RoleSuperAdmin {
+		return true
+	}
+	if claims.Role == domain.RoleOrganizer {
+		return claims.EventID == nil || *claims.EventID == eventID
+	}
+	return false
 }
 
 func (s *TicketingService) notifyNextWaitlistEntry(ctx context.Context, ticketTypeID uuid.UUID) {

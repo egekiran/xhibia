@@ -45,10 +45,7 @@ export function formatDateTime(iso: string): string {
   }).format(d)
 }
 
-export function formatMoney(amountMinor: number, currency: string): string {
-  if (amountMinor === 0) {
-    return i18n.global.t('common.free')
-  }
+export function formatCurrency(amountMinor: number, currency: string): string {
   const major = amountMinor / 100
   try {
     return new Intl.NumberFormat(getIntlLocale(), {
@@ -59,6 +56,13 @@ export function formatMoney(amountMinor: number, currency: string): string {
   } catch {
     return `${major.toFixed(2)} ${currency.toUpperCase()}`
   }
+}
+
+export function formatMoney(amountMinor: number, currency: string): string {
+  if (amountMinor === 0) {
+    return i18n.global.t('common.free')
+  }
+  return formatCurrency(amountMinor, currency)
 }
 
 export function formatAttributeValue(value: unknown): string {

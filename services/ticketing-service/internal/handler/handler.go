@@ -2,12 +2,15 @@ package handler
 
 import (
 	"context"
+	"encoding/csv"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/egekiran/xhibia/services/ticketing-service/internal/auth"
@@ -627,6 +630,143 @@ func (h *Handler) ListEventWaitlist(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{"data": entries})
+}
+
+func (h *Handler) GetEventSummary(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.ClaimsFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "Unauthenticated.")
+		return
+	}
+
+	eventID, err := uuid.Parse(chi.URLParam(r, "event_id"))
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "invalid_input", "event_id path parameter must be a valid UUID.")
+		return
+	}
+
+	summary, err := h.svc.GetEventSummary(r.Context(), claims, eventID)
+	if err != nil {
+		h.handleDomainError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"data": summary})
+}
+
+func (h *Handler) ExportEventAttendeesCSV(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.ClaimsFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "Unauthenticated.")
+		return
+	}
+
+	eventID, err := uuid.Parse(chi.URLParam(r, "event_id"))
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "invalid_input", "event_id path parameter must be a valid UUID.")
+		return
+	}
+
+	var ticketTypeID *uuid.UUID
+	if rawTT := strings.TrimSpace(r.URL.Query().Get("ticket_type_id")); rawTT != "" {
+		parsed, parseErr := uuid.Parse(rawTT)
+		if parseErr != nil {
+			writeError(w, http.StatusUnprocessableEntity, "invalid_input", "ticket_type_id query parameter must be a valid UUID.")
+			return
+		}
+		ticketTypeID = &parsed
+	}
+
+	rows, err := h.svc.ExportEventAttendees(r.Context(), claims, service.ExportEventAttendeesInput{
+		EventID:        eventID,
+		Status:         r.URL.Query().Get("status"),
+		TicketTypeID:   ticketTypeID,
+		PaymentChannel: r.URL.Query().Get("payment_channel"),
+		Query:          r.URL.Query().Get("q"),
+	})
+	if err != nil {
+		h.handleDomainError(w, err)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="attendees-%s.csv"`, eventID.String()))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+
+	// UTF-8 BOM so Excel opens Turkish and international UTF-8 text cleanly.
+	if _, err := w.Write([]byte{0xEF, 0xBB, 0xBF}); err != nil {
+		return
+	}
+
+	cw := csv.NewWriter(w)
+	if err := cw.Write([]string{
+		"ticket_id",
+		"attendee_name",
+		"attendee_email",
+		"attendee_company",
+		"attendee_title",
+		"ticket_type",
+		"badge_label",
+		"section",
+		"status",
+		"payment_channel",
+		"discount_minor",
+		"final_price_minor",
+		"currency",
+		"checked_in_at",
+		"created_at",
+	}); err != nil {
+		return
+	}
+
+	for _, row := range rows {
+		checkedInStr := ""
+		if row.CheckedInAt != nil {
+			checkedInStr = row.CheckedInAt.UTC().Format(time.RFC3339)
+		}
+		if err := cw.Write([]string{
+			row.TicketID.String(),
+			SanitizeCSVCell(row.AttendeeName),
+			SanitizeCSVCell(row.AttendeeEmail),
+			SanitizeCSVCell(derefString(row.AttendeeCompany)),
+			SanitizeCSVCell(derefString(row.AttendeeTitle)),
+			SanitizeCSVCell(row.TicketType),
+			SanitizeCSVCell(derefString(row.BadgeLabel)),
+			SanitizeCSVCell(derefString(row.Section)),
+			string(row.Status),
+			string(row.PaymentChannel),
+			strconv.FormatInt(row.DiscountMinor, 10),
+			strconv.FormatInt(row.FinalPriceMinor, 10),
+			row.Currency,
+			checkedInStr,
+			row.CreatedAt.UTC().Format(time.RFC3339),
+		}); err != nil {
+			return
+		}
+	}
+	cw.Flush()
+}
+
+// SanitizeCSVCell guards against Excel/spreadsheet formula injection.
+func SanitizeCSVCell(value string) string {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return value
+	}
+	switch trimmed[0] {
+	case '=', '+', '-', '@':
+		return "'" + value
+	default:
+		return value
+	}
+}
+
+func derefString(ptr *string) string {
+	if ptr == nil {
+		return ""
+	}
+	return *ptr
 }
 
 type checkinScanRequest struct {

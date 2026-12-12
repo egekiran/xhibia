@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { useI18n } from 'vue-i18n'
-import { CalendarCog, Package, ScanLine } from 'lucide-vue-next'
+import { BarChart3, CalendarCog, Package, ScanLine } from 'lucide-vue-next'
 import LanguageSwitcher from '@/components/LanguageSwitcher.vue'
 import { useAuthStore } from '@/stores/auth'
 
@@ -47,6 +47,16 @@ const { t } = useI18n()
           >
             <Package class="h-4 w-4 shrink-0" />
             <span>{{ t('nav.exhibitorsAndProducts') }}</span>
+          </RouterLink>
+
+          <RouterLink
+            v-if="auth.canManageEvents"
+            to="/dashboard/reports"
+            class="flex items-center gap-2 rounded-md px-2.5 py-2 font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+            active-class="bg-slate-900 text-white hover:bg-slate-900 hover:text-white"
+          >
+            <BarChart3 class="h-4 w-4 shrink-0" />
+            <span>{{ t('nav.reports') }}</span>
           </RouterLink>
         </nav>
       </div>
