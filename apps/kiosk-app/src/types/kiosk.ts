@@ -99,3 +99,54 @@ export interface ScanHistoryEntry {
   detail: string
   timestamp: string
 }
+
+export interface SnapshotPass {
+  ticket_id: string
+  qr_token: string
+  attendee_name: string
+  attendee_email: string
+  attendee_company: string | null
+  attendee_title: string | null
+  ticket_type_name: string
+  badge_label: string | null
+  section: string | null
+  perks: string[]
+  status: 'issued' | 'checked_in' | string
+  checked_in_at: string | null
+}
+
+export interface CheckinSnapshotResponse {
+  data: SnapshotPass[]
+  synced_at: string
+  total: number
+}
+
+export interface PendingCheckinRecord {
+  qr_token: string
+  event_id: string
+  checked_in_at: string
+  created_at: string
+}
+
+export interface OfflineStats {
+  cached_count: number
+  pending_count: number
+}
+
+export type OfflineCheckinResult =
+  | { status: 'ok'; badge: CheckinBadge }
+  | { status: 'already_checked_in'; badge: null }
+  | { status: 'not_found'; badge: null }
+
+export interface CheckinSyncRecordResult {
+  qr_token: string
+  status: 'synced' | 'already_checked_in' | 'rejected'
+  reason?: string
+}
+
+export interface CheckinSyncResponse {
+  synced: number
+  already_checked_in: number
+  rejected: number
+  results: CheckinSyncRecordResult[]
+}

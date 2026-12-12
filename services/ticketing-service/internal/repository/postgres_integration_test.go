@@ -668,4 +668,34 @@ func TestPostgresQuotaLockingAndRedisCheckInIntegration(t *testing.T) {
 	if err := repo.DeleteWebhookEndpoint(ctx, whCreated.ID); err != nil {
 		t.Fatalf("DeleteWebhookEndpoint failed: %v", err)
 	}
+
+	// Step 6A: Kiosk offline check-in snapshot & CheckInByQRTokenAt against real PostgreSQL.
+	snapPasses, err := repo.ListCheckinSnapshot(ctx, promoEventID)
+	if err != nil {
+		t.Fatalf("ListCheckinSnapshot failed: %v", err)
+	}
+	if len(snapPasses) != 3 {
+		t.Fatalf("expected 3 active passes in snapshot (excluding cancelled), got %d", len(snapPasses))
+	}
+	var issuedPass *domain.CheckinSnapshotPass
+	for i := range snapPasses {
+		if snapPasses[i].Status == domain.TicketStatusIssued {
+			issuedPass = &snapPasses[i]
+			break
+		}
+	}
+	if issuedPass == nil {
+		t.Fatalf("expected at least one issued pass in snapshot, got %+v", snapPasses)
+	}
+	offlineTime := time.Now().UTC().Add(-10 * time.Minute).Truncate(time.Microsecond)
+	syncedBadge, err := repo.CheckInByQRTokenAt(ctx, issuedPass.QRToken, promoEventID, &offlineTime)
+	if err != nil {
+		t.Fatalf("CheckInByQRTokenAt failed: %v", err)
+	}
+	if !syncedBadge.CheckedInAt.Equal(offlineTime) {
+		t.Fatalf("expected offline timestamp %v, got %v", offlineTime, syncedBadge.CheckedInAt)
+	}
+	if _, err := repo.CheckInByQRTokenAt(ctx, issuedPass.QRToken, promoEventID, &offlineTime); !errors.Is(err, domain.ErrAlreadyCheckedIn) {
+		t.Fatalf("expected ErrAlreadyCheckedIn on replay, got %v", err)
+	}
 }

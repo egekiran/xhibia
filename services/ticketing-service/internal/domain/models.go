@@ -383,3 +383,44 @@ type WebhookDelivery struct {
 	ErrorMessage      *string               `json:"error_message"`
 	DeliveredAt       time.Time             `json:"delivered_at"`
 }
+
+type CheckinSnapshotPass struct {
+	TicketID        uuid.UUID    `json:"ticket_id"`
+	QRToken         string       `json:"qr_token"`
+	AttendeeName    string       `json:"attendee_name"`
+	AttendeeEmail   string       `json:"attendee_email"`
+	AttendeeCompany *string      `json:"attendee_company"`
+	AttendeeTitle   *string      `json:"attendee_title"`
+	TicketTypeName  string       `json:"ticket_type_name"`
+	BadgeLabel      *string      `json:"badge_label"`
+	Section         *string      `json:"section"`
+	Perks           []string     `json:"perks"`
+	Status          TicketStatus `json:"status"`
+	CheckedInAt     *time.Time   `json:"checked_in_at"`
+}
+
+type CheckinSnapshot struct {
+	EventID  uuid.UUID             `json:"event_id"`
+	SyncedAt time.Time             `json:"synced_at"`
+	Total    int                   `json:"total"`
+	Passes   []CheckinSnapshotPass `json:"passes"`
+}
+
+const (
+	CheckinSyncStatusSynced           = "synced"
+	CheckinSyncStatusAlreadyCheckedIn = "already_checked_in"
+	CheckinSyncStatusRejected         = "rejected"
+)
+
+type CheckinSyncRecordResult struct {
+	QRToken string `json:"qr_token"`
+	Status  string `json:"status"`
+	Reason  string `json:"reason,omitempty"`
+}
+
+type CheckinSyncResponse struct {
+	Synced           int                       `json:"synced"`
+	AlreadyCheckedIn int                       `json:"already_checked_in"`
+	Rejected         int                       `json:"rejected"`
+	Results          []CheckinSyncRecordResult `json:"results"`
+}

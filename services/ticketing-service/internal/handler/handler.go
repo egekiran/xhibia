@@ -1022,6 +1022,82 @@ func (h *Handler) ScanCheckIn(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"data": badge})
 }
 
+func (h *Handler) GetCheckinSnapshot(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.ClaimsFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "Unauthenticated.")
+		return
+	}
+
+	eventID, err := uuid.Parse(chi.URLParam(r, "event_id"))
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "invalid_input", "event_id must be a valid UUID.")
+		return
+	}
+
+	snapshot, err := h.svc.GetCheckinSnapshot(r.Context(), claims, eventID)
+	if err != nil {
+		h.handleDomainError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"data":      snapshot.Passes,
+		"synced_at": snapshot.SyncedAt,
+		"total":     snapshot.Total,
+	})
+}
+
+type checkinSyncRecordRequest struct {
+	QRToken     string `json:"qr_token"`
+	CheckedInAt string `json:"checked_in_at"`
+}
+
+type checkinSyncRequest struct {
+	DeviceID string                     `json:"device_id"`
+	Records  []checkinSyncRecordRequest `json:"records"`
+}
+
+func (h *Handler) SyncOfflineCheckIns(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.ClaimsFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "Unauthenticated.")
+		return
+	}
+
+	eventID, err := uuid.Parse(chi.URLParam(r, "event_id"))
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "invalid_input", "event_id must be a valid UUID.")
+		return
+	}
+
+	var req checkinSyncRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+
+	records := make([]service.CheckinSyncRecordInput, 0, len(req.Records))
+	for _, rec := range req.Records {
+		records = append(records, service.CheckinSyncRecordInput{
+			QRToken:     rec.QRToken,
+			CheckedInAt: rec.CheckedInAt,
+		})
+	}
+
+	res, err := h.svc.SyncOfflineCheckIns(r.Context(), claims, service.CheckinSyncInput{
+		EventID:  eventID,
+		DeviceID: req.DeviceID,
+		Records:  records,
+	})
+	if err != nil {
+		h.handleDomainError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"data": res})
+}
+
 type patchString struct {
 	Set   bool
 	Value *string

@@ -1073,8 +1073,14 @@ func (r *PostgresTicketRepository) CancelIssuedTicket(ctx context.Context, param
 }
 
 // CheckInByQRToken locks the ticket row, verifies event ownership and issued status,
-// and atomically transitions it to checked_in.
+// and atomically transitions it to checked_in using the current server timestamp.
 func (r *PostgresTicketRepository) CheckInByQRToken(ctx context.Context, qrToken string, eventID uuid.UUID) (domain.CheckinBadge, error) {
+	return r.CheckInByQRTokenAt(ctx, qrToken, eventID, nil)
+}
+
+// CheckInByQRTokenAt locks the ticket row, verifies event ownership and issued status,
+// and atomically transitions it to checked_in using checkedInAt (or NOW() when nil).
+func (r *PostgresTicketRepository) CheckInByQRTokenAt(ctx context.Context, qrToken string, eventID uuid.UUID, checkedInAt *time.Time) (domain.CheckinBadge, error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return domain.CheckinBadge{}, fmt.Errorf("begin checkin tx: %w", err)
@@ -1115,14 +1121,25 @@ func (r *PostgresTicketRepository) CheckInByQRToken(ctx context.Context, qrToken
 		return domain.CheckinBadge{}, domain.ErrInvalidState
 	}
 
-	var checkedInAt time.Time
-	if err := tx.QueryRow(ctx, `
-		UPDATE tickets
-		SET status = $2, checked_in_at = NOW(), updated_at = NOW()
-		WHERE id = $1
-		RETURNING checked_in_at
-	`, ticket.ID, string(domain.TicketStatusCheckedIn)).Scan(&checkedInAt); err != nil {
-		return domain.CheckinBadge{}, fmt.Errorf("update ticket checked_in: %w", err)
+	var persistedCheckedInAt time.Time
+	if checkedInAt != nil {
+		if err := tx.QueryRow(ctx, `
+			UPDATE tickets
+			SET status = $2, checked_in_at = $3, updated_at = NOW()
+			WHERE id = $1
+			RETURNING checked_in_at
+		`, ticket.ID, string(domain.TicketStatusCheckedIn), checkedInAt.UTC()).Scan(&persistedCheckedInAt); err != nil {
+			return domain.CheckinBadge{}, fmt.Errorf("update ticket checked_in with timestamp: %w", err)
+		}
+	} else {
+		if err := tx.QueryRow(ctx, `
+			UPDATE tickets
+			SET status = $2, checked_in_at = NOW(), updated_at = NOW()
+			WHERE id = $1
+			RETURNING checked_in_at
+		`, ticket.ID, string(domain.TicketStatusCheckedIn)).Scan(&persistedCheckedInAt); err != nil {
+			return domain.CheckinBadge{}, fmt.Errorf("update ticket checked_in: %w", err)
+		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -1145,8 +1162,63 @@ func (r *PostgresTicketRepository) CheckInByQRToken(ctx context.Context, qrToken
 		Section:         ticket.Section,
 		Perks:           perks,
 		BadgeLabel:      ticket.BadgeLabel,
-		CheckedInAt:     checkedInAt.UTC(),
+		CheckedInAt:     persistedCheckedInAt.UTC(),
 	}, nil
+}
+
+// ListCheckinSnapshot returns all active (issued or checked_in) tickets for an event
+// with the minimal fields needed for offline kiosk verification and badge printing.
+func (r *PostgresTicketRepository) ListCheckinSnapshot(ctx context.Context, eventID uuid.UUID) ([]domain.CheckinSnapshotPass, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT t.id, t.qr_token, t.attendee_name, t.attendee_email,
+		       t.attendee_company, t.attendee_title, tt.name, tt.badge_label,
+		       tt.section, tt.perks, t.status, t.checked_in_at
+		FROM tickets t
+		JOIN ticket_types tt ON tt.id = t.ticket_type_id
+		WHERE t.event_id = $1
+		  AND t.status IN ('issued', 'checked_in')
+		  AND t.qr_token IS NOT NULL
+		ORDER BY t.created_at ASC
+	`, eventID)
+	if err != nil {
+		return nil, fmt.Errorf("list checkin snapshot: %w", err)
+	}
+	defer rows.Close()
+
+	passes := make([]domain.CheckinSnapshotPass, 0)
+	for rows.Next() {
+		var p domain.CheckinSnapshotPass
+		var rawPerks []byte
+		var status string
+		if scanErr := rows.Scan(
+			&p.TicketID,
+			&p.QRToken,
+			&p.AttendeeName,
+			&p.AttendeeEmail,
+			&p.AttendeeCompany,
+			&p.AttendeeTitle,
+			&p.TicketTypeName,
+			&p.BadgeLabel,
+			&p.Section,
+			&rawPerks,
+			&status,
+			&p.CheckedInAt,
+		); scanErr != nil {
+			return nil, fmt.Errorf("scan checkin snapshot pass: %w", scanErr)
+		}
+		perks, perksErr := decodePerksJSON(rawPerks)
+		if perksErr != nil {
+			return nil, fmt.Errorf("decode checkin snapshot perks: %w", perksErr)
+		}
+		p.Perks = perks
+		p.Status = domain.TicketStatus(status)
+		passes = append(passes, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate checkin snapshot: %w", err)
+	}
+
+	return passes, nil
 }
 
 func (r *PostgresTicketRepository) ListDeskAttendees(ctx context.Context, params ListDeskAttendeesParams) ([]domain.DeskAttendee, error) {

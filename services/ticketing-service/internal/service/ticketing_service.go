@@ -46,6 +46,8 @@ const (
 	maxWebhookDescriptionLength = 200
 	defaultWebhookDeliveryLimit = 20
 	maxWebhookDeliveryLimit     = 50
+	maxCheckinSyncBatchSize     = 500
+	maxDeviceIDLength           = 128
 	defaultDeskLimit            = 50
 	maxDeskLimit                = 100
 )
@@ -69,6 +71,8 @@ type TicketStore interface {
 	CancelTicketAndReleaseQuota(ctx context.Context, ticketID uuid.UUID) (domain.Ticket, error)
 	CancelIssuedTicket(ctx context.Context, params repository.CancelIssuedTicketParams) (domain.Ticket, error)
 	CheckInByQRToken(ctx context.Context, qrToken string, eventID uuid.UUID) (domain.CheckinBadge, error)
+	CheckInByQRTokenAt(ctx context.Context, qrToken string, eventID uuid.UUID, checkedInAt *time.Time) (domain.CheckinBadge, error)
+	ListCheckinSnapshot(ctx context.Context, eventID uuid.UUID) ([]domain.CheckinSnapshotPass, error)
 	ListDeskAttendees(ctx context.Context, params repository.ListDeskAttendeesParams) ([]domain.DeskAttendee, error)
 	UpdateDeskAttendee(ctx context.Context, params repository.UpdateDeskAttendeeParams) (domain.Ticket, error)
 	GetOrPrintDeskBadge(ctx context.Context, ticketID uuid.UUID, markCheckedIn bool) (domain.DeskBadge, bool, error)
@@ -1233,6 +1237,149 @@ func (s *TicketingService) ScanCheckIn(ctx context.Context, claims *auth.Claims,
 	}
 
 	return badge, nil
+}
+
+type CheckinSyncRecordInput struct {
+	QRToken     string
+	CheckedInAt string
+}
+
+type CheckinSyncInput struct {
+	EventID  uuid.UUID
+	DeviceID string
+	Records  []CheckinSyncRecordInput
+}
+
+func (s *TicketingService) GetCheckinSnapshot(ctx context.Context, claims *auth.Claims, eventID uuid.UUID) (domain.CheckinSnapshot, error) {
+	if eventID == uuid.Nil {
+		return domain.CheckinSnapshot{}, domain.ErrInvalidInput
+	}
+	if !canOperateEventDesk(claims, eventID) {
+		return domain.CheckinSnapshot{}, domain.ErrForbidden
+	}
+
+	passes, err := s.repo.ListCheckinSnapshot(ctx, eventID)
+	if err != nil {
+		return domain.CheckinSnapshot{}, err
+	}
+	if passes == nil {
+		passes = []domain.CheckinSnapshotPass{}
+	}
+
+	return domain.CheckinSnapshot{
+		EventID:  eventID,
+		SyncedAt: time.Now().UTC(),
+		Total:    len(passes),
+		Passes:   passes,
+	}, nil
+}
+
+func (s *TicketingService) SyncOfflineCheckIns(ctx context.Context, claims *auth.Claims, input CheckinSyncInput) (domain.CheckinSyncResponse, error) {
+	if input.EventID == uuid.Nil {
+		return domain.CheckinSyncResponse{}, domain.ErrInvalidInput
+	}
+	if !canOperateEventDesk(claims, input.EventID) {
+		return domain.CheckinSyncResponse{}, domain.ErrForbidden
+	}
+	if len(input.Records) > maxCheckinSyncBatchSize {
+		return domain.CheckinSyncResponse{}, domain.ErrInvalidInput
+	}
+
+	deviceID := strings.TrimSpace(input.DeviceID)
+	if utf8.RuneCountInString(deviceID) > maxDeviceIDLength {
+		return domain.CheckinSyncResponse{}, domain.ErrInvalidInput
+	}
+
+	response := domain.CheckinSyncResponse{
+		Results: make([]domain.CheckinSyncRecordResult, 0, len(input.Records)),
+	}
+
+	for _, rec := range input.Records {
+		qrToken := strings.TrimSpace(rec.QRToken)
+		if qrToken == "" {
+			response.Rejected++
+			response.Results = append(response.Results, domain.CheckinSyncRecordResult{
+				QRToken: qrToken,
+				Status:  domain.CheckinSyncStatusRejected,
+				Reason:  "empty_qr_token",
+			})
+			continue
+		}
+
+		var parsedCheckedInAt *time.Time
+		if rawTS := strings.TrimSpace(rec.CheckedInAt); rawTS != "" {
+			if ts, parseErr := time.Parse(time.RFC3339Nano, rawTS); parseErr == nil && !ts.IsZero() {
+				utc := ts.UTC()
+				parsedCheckedInAt = &utc
+			}
+		}
+
+		badge, err := s.repo.CheckInByQRTokenAt(ctx, qrToken, input.EventID, parsedCheckedInAt)
+		if err != nil {
+			switch {
+			case errors.Is(err, domain.ErrAlreadyCheckedIn):
+				response.AlreadyCheckedIn++
+				response.Results = append(response.Results, domain.CheckinSyncRecordResult{
+					QRToken: qrToken,
+					Status:  domain.CheckinSyncStatusAlreadyCheckedIn,
+				})
+				if markErr := s.checkinStore.MarkCheckedIn(ctx, qrToken, checkinDoneTTL); markErr != nil {
+					s.logger.Warn("failed to backfill redis checkin marker during offline sync", "error", markErr)
+				}
+			case errors.Is(err, domain.ErrNotFound):
+				response.Rejected++
+				response.Results = append(response.Results, domain.CheckinSyncRecordResult{
+					QRToken: qrToken,
+					Status:  domain.CheckinSyncStatusRejected,
+					Reason:  "ticket_not_found",
+				})
+			case errors.Is(err, domain.ErrInvalidState):
+				response.Rejected++
+				response.Results = append(response.Results, domain.CheckinSyncRecordResult{
+					QRToken: qrToken,
+					Status:  domain.CheckinSyncStatusRejected,
+					Reason:  "ticket_not_valid_for_checkin",
+				})
+			default:
+				return domain.CheckinSyncResponse{}, fmt.Errorf("sync offline checkin record: %w", err)
+			}
+			continue
+		}
+
+		response.Synced++
+		response.Results = append(response.Results, domain.CheckinSyncRecordResult{
+			QRToken: qrToken,
+			Status:  domain.CheckinSyncStatusSynced,
+		})
+
+		s.metrics.RecordCheckinScan(metrics.CheckinResultSuccess)
+
+		if markErr := s.checkinStore.MarkCheckedIn(ctx, qrToken, checkinDoneTTL); markErr != nil {
+			s.logger.Warn("failed to set redis checkin marker during offline sync", "ticket_id", badge.TicketID, "error", markErr)
+		}
+
+		eventPayload := map[string]any{
+			"event_type":       RoutingKeyCheckinRecorded,
+			"ticket_id":        badge.TicketID,
+			"event_id":         badge.EventID,
+			"attendee_name":    badge.AttendeeName,
+			"attendee_email":   badge.AttendeeEmail,
+			"ticket_type_name": badge.TicketTypeName,
+			"section":          badge.Section,
+			"perks":            badge.Perks,
+			"badge_label":      badge.BadgeLabel,
+			"checked_in_at":    badge.CheckedInAt,
+			"offline_synced":   true,
+		}
+		if deviceID != "" {
+			eventPayload["device_id"] = deviceID
+		}
+		if pubErr := s.publisher.Publish(ctx, RoutingKeyCheckinRecorded, eventPayload); pubErr != nil {
+			s.logger.Error("failed to publish checkin.recorded event during offline sync", "ticket_id", badge.TicketID, "error", pubErr)
+		}
+	}
+
+	return response, nil
 }
 
 func (s *TicketingService) ListDeskAttendees(ctx context.Context, claims *auth.Claims, input ListDeskAttendeesInput) ([]domain.DeskAttendee, error) {

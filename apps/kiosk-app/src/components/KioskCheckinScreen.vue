@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import axios from 'axios'
 import {
   AlertTriangle,
   Camera,
@@ -8,10 +9,13 @@ import {
   FileText,
   LogOut,
   MapPin,
+  RefreshCw,
   RotateCcw,
   ScanLine,
   SlidersHorizontal,
   Unlock,
+  Wifi,
+  WifiOff,
   X,
   XCircle,
 } from 'lucide-vue-next'
@@ -21,11 +25,13 @@ import BadgePreviewModal from '@/components/BadgePreviewModal.vue'
 import KioskLanguageBar from '@/components/KioskLanguageBar.vue'
 import WebcamScanner from '@/components/WebcamScanner.vue'
 import { getKioskIntlLocale } from '@/i18n'
+import { offlineStore } from '@/services/offlineStore'
 import { useKioskStore } from '@/stores/kiosk'
 import type { CheckinBadge, ScanResult } from '@/types/kiosk'
 import { generateVisitorBadgePdf } from '@/utils/badgePdf'
 
 const AUTO_RESET_SECONDS = 5
+const ONLINE_SCAN_TIMEOUT_MS = 3_000
 
 const store = useKioskStore()
 const { t, locale } = useI18n()
@@ -131,6 +137,113 @@ function resetForNextVisitor(): void {
   focusScannerInput()
 }
 
+function isNetworkOrServerFailure(error: unknown): boolean {
+  if (!axios.isAxiosError(error)) {
+    return false
+  }
+  const status = error.response?.status
+  return status === undefined || status >= 500
+}
+
+async function applySuccessfulCheckin(
+  badge: CheckinBadge,
+  token: string,
+  eventTitle: string,
+  shouldPrintBadge: boolean,
+  scannedAt: string,
+): Promise<void> {
+  const pdf = shouldPrintBadge
+    ? await generateVisitorBadgePdf(badge, eventTitle, token)
+    : null
+
+  scanResult.value = {
+    kind: 'success',
+    qrToken: token,
+    badge,
+    pdf,
+    scannedAt,
+  }
+
+  const roleLabel = getBadgeRoleLabel(badge)
+  store.recordScan({
+    qrToken: token,
+    status: 'success',
+    label: badge.attendee_name,
+    detail: badge.section ? `${roleLabel} · ${badge.section}` : roleLabel,
+    timestamp: scannedAt,
+  })
+
+  if (shouldPrintBadge && autoOpenBadgeModal.value && pdf) {
+    badgeModalOpen.value = true
+  } else {
+    startAutoResetTimer()
+  }
+}
+
+function applyDuplicateCheckin(token: string, scannedAt: string): void {
+  scanResult.value = {
+    kind: 'already_checked_in',
+    qrToken: token,
+    message: t('checkin.duplicateMessage'),
+    scannedAt,
+  }
+  store.recordScan({
+    qrToken: token,
+    status: 'already_checked_in',
+    label: t('checkin.historyDuplicateLabel'),
+    detail: t('checkin.duplicateTitle'),
+    timestamp: scannedAt,
+  })
+  startAutoResetTimer()
+}
+
+function applyInvalidCheckin(token: string, code: string, scannedAt: string): void {
+  scanResult.value = {
+    kind: 'invalid',
+    qrToken: token,
+    code,
+    message: t('checkin.invalidMessage'),
+    scannedAt,
+  }
+  store.recordScan({
+    qrToken: token,
+    status: 'invalid',
+    label: t('checkin.historyInvalidLabel'),
+    detail: t('checkin.invalidTitle'),
+    timestamp: scannedAt,
+  })
+  startAutoResetTimer()
+}
+
+async function runOfflineCheckin(
+  eventId: string,
+  eventTitle: string,
+  shouldPrintBadge: boolean,
+  token: string,
+  scannedAt: string,
+): Promise<void> {
+  const localResult = await offlineStore.checkInOffline(eventId, token, scannedAt)
+  await store.refreshOfflineStats(eventId)
+
+  if (localResult.status === 'ok') {
+    await applySuccessfulCheckin(
+      localResult.badge,
+      token,
+      eventTitle,
+      shouldPrintBadge,
+      scannedAt,
+    )
+    return
+  }
+
+  if (localResult.status === 'already_checked_in') {
+    applyDuplicateCheckin(token, scannedAt)
+    return
+  }
+
+  applyInvalidCheckin(token, 'offline_not_found', scannedAt)
+}
+
 async function processQrToken(rawToken: string): Promise<void> {
   const token = rawToken.trim()
   const currentEvent = activeEvent.value
@@ -146,71 +259,63 @@ async function processQrToken(rawToken: string): Promise<void> {
   revokeResultPdf(scanResult.value)
 
   const scannedAt = new Date().toISOString()
+  const shouldPrintBadge = currentEvent.settings.requires_badge_printing
 
   try {
-    const badge = await kioskApi.scanCheckin(token, currentEvent.id)
-    const shouldPrintBadge = currentEvent.settings.requires_badge_printing
-    const pdf = shouldPrintBadge
-      ? await generateVisitorBadgePdf(badge, currentEvent.title, token)
-      : null
+    const browserOnline = typeof navigator === 'undefined' ? store.isOnline : navigator.onLine
+    store.isOnline = browserOnline
 
-    scanResult.value = {
-      kind: 'success',
-      qrToken: token,
-      badge,
-      pdf,
-      scannedAt,
-    }
-
-    const roleLabel = getBadgeRoleLabel(badge)
-    store.recordScan({
-      qrToken: token,
-      status: 'success',
-      label: badge.attendee_name,
-      detail: badge.section ? `${roleLabel} · ${badge.section}` : roleLabel,
-      timestamp: scannedAt,
-    })
-
-    if (shouldPrintBadge && autoOpenBadgeModal.value && pdf) {
-      badgeModalOpen.value = true
-    } else {
-      startAutoResetTimer()
-    }
-  } catch (error) {
-    const parsed = extractApiError(error)
-
-    if (parsed.status === 409 || parsed.code === 'already_checked_in') {
-      scanResult.value = {
-        kind: 'already_checked_in',
-        qrToken: token,
-        message: t('checkin.duplicateMessage'),
+    if (!browserOnline) {
+      await runOfflineCheckin(
+        currentEvent.id,
+        currentEvent.title,
+        shouldPrintBadge,
+        token,
         scannedAt,
-      }
-      store.recordScan({
-        qrToken: token,
-        status: 'already_checked_in',
-        label: t('checkin.historyDuplicateLabel'),
-        detail: t('checkin.duplicateTitle'),
-        timestamp: scannedAt,
-      })
-    } else {
-      scanResult.value = {
-        kind: 'invalid',
-        qrToken: token,
-        code: parsed.code,
-        message: t('checkin.invalidMessage'),
-        scannedAt,
-      }
-      store.recordScan({
-        qrToken: token,
-        status: 'invalid',
-        label: t('checkin.historyInvalidLabel'),
-        detail: t('checkin.invalidTitle'),
-        timestamp: scannedAt,
-      })
+      )
+      return
     }
 
-    startAutoResetTimer()
+    try {
+      const badge = await kioskApi.scanCheckin(token, currentEvent.id, {
+        timeoutMs: ONLINE_SCAN_TIMEOUT_MS,
+      })
+      try {
+        await offlineStore.markLocalCheckedIn(currentEvent.id, token, badge.checked_in_at)
+      } catch {
+        // Best-effort local cache update after live check-in.
+      }
+      await applySuccessfulCheckin(
+        badge,
+        token,
+        currentEvent.title,
+        shouldPrintBadge,
+        scannedAt,
+      )
+    } catch (error) {
+      if (isNetworkOrServerFailure(error)) {
+        await runOfflineCheckin(
+          currentEvent.id,
+          currentEvent.title,
+          shouldPrintBadge,
+          token,
+          scannedAt,
+        )
+        return
+      }
+
+      const parsed = extractApiError(error)
+      if (parsed.status === 409 || parsed.code === 'already_checked_in') {
+        try {
+          await offlineStore.markLocalCheckedIn(currentEvent.id, token, scannedAt)
+        } catch {
+          // Best-effort local cache backfill.
+        }
+        applyDuplicateCheckin(token, scannedAt)
+      } else {
+        applyInvalidCheckin(token, parsed.code, scannedAt)
+      }
+    }
   } finally {
     isScanning.value = false
     if (!badgeModalOpen.value) {
@@ -272,10 +377,13 @@ watch(locale, () => {
 })
 
 onMounted(() => {
+  store.startOfflineSyncLoops()
+  void store.refreshOfflineStats()
   focusScannerInput()
 })
 
 onBeforeUnmount(() => {
+  store.stopOfflineSyncLoops()
   clearAutoResetTimer()
   revokeResultPdf(scanResult.value)
 })
@@ -318,10 +426,21 @@ onBeforeUnmount(() => {
             :aria-expanded="showOperatorPanel"
             :aria-label="t('checkin.operatorControls')"
             :title="t('checkin.operatorControls')"
-            class="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-500 hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900 cursor-pointer"
+            class="relative inline-flex h-10 w-10 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-500 hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900 cursor-pointer"
             @click="showOperatorPanel = !showOperatorPanel"
           >
             <SlidersHorizontal class="h-4 w-4" />
+            <span
+              v-if="!store.isOnline"
+              :title="t('checkin.statusOffline')"
+              class="absolute -end-1 -top-1 h-2.5 w-2.5 rounded-full border-2 border-white bg-amber-500"
+            />
+            <span
+              v-else-if="store.isSyncing || store.pendingSyncCount > 0"
+              :title="t('checkin.statusSyncing')"
+              class="absolute -end-1 -top-1 h-2.5 w-2.5 rounded-full border-2 border-white bg-sky-500"
+              :class="{ 'animate-pulse': store.isSyncing }"
+            />
           </button>
         </div>
       </div>
@@ -698,6 +817,67 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="flex-1 space-y-5 overflow-y-auto p-5">
+          <!-- Connection & Offline Readiness Status -->
+          <div class="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-3.5">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-xs font-medium text-slate-600">
+                {{ t('checkin.connectionStatus') }}
+              </span>
+              <span
+                class="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium"
+                :class="
+                  store.isSyncing
+                    ? 'bg-sky-100 text-sky-800'
+                    : store.isOnline
+                      ? 'bg-emerald-100 text-emerald-800'
+                      : 'bg-amber-100 text-amber-800'
+                "
+              >
+                <Wifi v-if="store.isOnline" class="h-3.5 w-3.5" />
+                <WifiOff v-else class="h-3.5 w-3.5" />
+                {{
+                  store.isSyncing
+                    ? t('checkin.statusSyncing')
+                    : store.isOnline
+                      ? t('checkin.statusOnline')
+                      : t('checkin.statusOffline')
+                }}
+              </span>
+            </div>
+
+            <div class="grid grid-cols-2 gap-2.5">
+              <div class="rounded-lg border border-slate-200 bg-white px-3 py-2">
+                <p class="text-xs text-slate-500">{{ t('checkin.cachedPasses') }}</p>
+                <p class="mt-0.5 text-lg font-semibold text-slate-900">
+                  {{ store.cachedPassCount }}
+                </p>
+              </div>
+              <div class="rounded-lg border border-slate-200 bg-white px-3 py-2">
+                <p class="text-xs text-slate-500">{{ t('checkin.pendingSync') }}</p>
+                <p
+                  class="mt-0.5 text-lg font-semibold"
+                  :class="store.pendingSyncCount > 0 ? 'text-amber-700' : 'text-slate-900'"
+                >
+                  {{ store.pendingSyncCount }}
+                </p>
+              </div>
+            </div>
+
+            <p v-if="!store.isOnline" class="text-xs text-amber-800">
+              {{ t('checkin.offlineModeHint') }}
+            </p>
+
+            <button
+              type="button"
+              :disabled="!store.isOnline || store.isSyncing"
+              class="inline-flex min-h-9 w-full items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
+              @click="store.syncNow()"
+            >
+              <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': store.isSyncing }" />
+              {{ store.isSyncing ? t('checkin.syncingNow') : t('checkin.syncNow') }}
+            </button>
+          </div>
+
           <!-- Manual QR Input -->
           <form class="space-y-2" @submit.prevent="handleManualSubmit">
             <label for="operator-manual-qr" class="block text-xs font-medium text-slate-700">

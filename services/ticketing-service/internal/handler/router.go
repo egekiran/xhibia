@@ -93,6 +93,12 @@ func NewRouter(h *Handler, verifier *auth.Verifier, m *metrics.Metrics) http.Han
 			r.With(auth.RequireRoles(domain.RoleKiosk, domain.RoleOrganizer, domain.RoleSuperAdmin)).
 				Post("/checkin/scan", h.ScanCheckIn)
 
+			r.With(auth.RequireRoles(domain.RoleKiosk, domain.RoleOrganizer, domain.RoleSuperAdmin)).
+				Get("/checkin/events/{event_id}/snapshot", h.GetCheckinSnapshot)
+
+			r.With(auth.RequireRoles(domain.RoleKiosk, domain.RoleOrganizer, domain.RoleSuperAdmin)).
+				Post("/checkin/events/{event_id}/sync", h.SyncOfflineCheckIns)
+
 			// Box Office / On-Site Desk API
 			r.With(auth.RequireRoles(domain.RoleSuperAdmin, domain.RoleOrganizer, domain.RoleKiosk)).
 				Get("/desk/events/{event_id}/attendees", h.ListDeskAttendees)

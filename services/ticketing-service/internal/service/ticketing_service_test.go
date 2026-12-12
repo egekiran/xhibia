@@ -458,7 +458,11 @@ func (m *memoryTicketStore) CancelIssuedTicket(_ context.Context, params reposit
 	return t, nil
 }
 
-func (m *memoryTicketStore) CheckInByQRToken(_ context.Context, qrToken string, eventID uuid.UUID) (domain.CheckinBadge, error) {
+func (m *memoryTicketStore) CheckInByQRToken(ctx context.Context, qrToken string, eventID uuid.UUID) (domain.CheckinBadge, error) {
+	return m.CheckInByQRTokenAt(ctx, qrToken, eventID, nil)
+}
+
+func (m *memoryTicketStore) CheckInByQRTokenAt(_ context.Context, qrToken string, eventID uuid.UUID, checkedInAt *time.Time) (domain.CheckinBadge, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	id, ok := m.byQR[qrToken]
@@ -475,9 +479,12 @@ func (m *memoryTicketStore) CheckInByQRToken(_ context.Context, qrToken string, 
 	if t.Status != domain.TicketStatusIssued {
 		return domain.CheckinBadge{}, domain.ErrInvalidState
 	}
-	now := time.Now().UTC()
+	ts := time.Now().UTC()
+	if checkedInAt != nil {
+		ts = checkedInAt.UTC()
+	}
 	t.Status = domain.TicketStatusCheckedIn
-	t.CheckedInAt = &now
+	t.CheckedInAt = &ts
 	m.tickets[id] = t
 	return domain.CheckinBadge{
 		TicketID:        t.ID,
@@ -490,8 +497,41 @@ func (m *memoryTicketStore) CheckInByQRToken(_ context.Context, qrToken string, 
 		Section:         t.Section,
 		Perks:           t.Perks,
 		BadgeLabel:      t.BadgeLabel,
-		CheckedInAt:     now,
+		CheckedInAt:     ts,
 	}, nil
+}
+
+func (m *memoryTicketStore) ListCheckinSnapshot(_ context.Context, eventID uuid.UUID) ([]domain.CheckinSnapshotPass, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]domain.CheckinSnapshotPass, 0)
+	for _, t := range m.tickets {
+		if t.EventID != eventID || t.QRToken == nil {
+			continue
+		}
+		if t.Status != domain.TicketStatusIssued && t.Status != domain.TicketStatusCheckedIn {
+			continue
+		}
+		perks := t.Perks
+		if perks == nil {
+			perks = []string{}
+		}
+		out = append(out, domain.CheckinSnapshotPass{
+			TicketID:        t.ID,
+			QRToken:         *t.QRToken,
+			AttendeeName:    t.AttendeeName,
+			AttendeeEmail:   t.AttendeeEmail,
+			AttendeeCompany: t.AttendeeCompany,
+			AttendeeTitle:   t.AttendeeTitle,
+			TicketTypeName:  t.TicketTypeName,
+			BadgeLabel:      t.BadgeLabel,
+			Section:         t.Section,
+			Perks:           perks,
+			Status:          t.Status,
+			CheckedInAt:     t.CheckedInAt,
+		})
+	}
+	return out, nil
 }
 
 func (m *memoryTicketStore) ListDeskAttendees(_ context.Context, params repository.ListDeskAttendeesParams) ([]domain.DeskAttendee, error) {
@@ -3260,5 +3300,133 @@ func TestWebhooksLifecycleTestPingAndDispatch(t *testing.T) {
 	}
 	if err := svc.DeleteWebhookEndpoint(ctx, org, created.ID); err != nil {
 		t.Fatalf("DeleteWebhookEndpoint: %v", err)
+	}
+}
+
+func TestCheckinSnapshotAndOfflineSyncLifecycle(t *testing.T) {
+	ctx := context.Background()
+	store := newMemoryTicketStore()
+	pub := &spyPublisher{}
+	checkin := newMemoryCheckinStore()
+	svc := service.NewTicketingService(store, newStubPaymentGateway(), pub, checkin, "test-secret", nil)
+
+	eventID := uuid.New()
+	otherEventID := uuid.New()
+	admin := &auth.Claims{UserID: uuid.New(), Email: "admin@xhibia.test", Role: domain.RoleSuperAdmin}
+	kiosk := &auth.Claims{UserID: uuid.New(), Email: "kiosk@xhibia.test", Role: domain.RoleKiosk, EventID: &eventID}
+	otherKiosk := &auth.Claims{UserID: uuid.New(), Email: "kiosk2@xhibia.test", Role: domain.RoleKiosk, EventID: &otherEventID}
+	visitor := &auth.Claims{UserID: uuid.New(), Email: "visitor@xhibia.test", Role: domain.RoleVisitor}
+
+	tt, err := svc.CreateTicketType(ctx, admin, service.CreateTicketTypeInput{
+		EventID:    eventID,
+		Name:       "Expo Pass",
+		PriceMinor: 0,
+		Currency:   "TRY",
+		Quota:      10,
+		Section:    strPtr("Hall A"),
+		BadgeLabel: strPtr("Visitor"),
+		Perks:      []string{"Wi-Fi"},
+	})
+	if err != nil {
+		t.Fatalf("CreateTicketType: %v", err)
+	}
+
+	t1, err := svc.PurchaseTicket(ctx, visitor, service.PurchaseTicketInput{
+		EventID:        eventID,
+		TicketTypeID:   tt.ID,
+		AttendeeName:   "Ada Lovelace",
+		AttendeeEmail:  "ada@xhibia.test",
+		IdempotencyKey: "snap-1",
+	})
+	if err != nil {
+		t.Fatalf("PurchaseTicket 1: %v", err)
+	}
+	t2, err := svc.PurchaseTicket(ctx, visitor, service.PurchaseTicketInput{
+		EventID:        eventID,
+		TicketTypeID:   tt.ID,
+		AttendeeName:   "Cancelled Guest",
+		AttendeeEmail:  "cancel@xhibia.test",
+		IdempotencyKey: "snap-2",
+	})
+	if err != nil {
+		t.Fatalf("PurchaseTicket 2: %v", err)
+	}
+	if _, err := svc.CancelTicket(ctx, visitor, service.CancelTicketInput{TicketID: t2.ID}); err != nil {
+		t.Fatalf("CancelTicket: %v", err)
+	}
+
+	// RBAC: visitor & wrong-event kiosk forbidden.
+	if _, err := svc.GetCheckinSnapshot(ctx, visitor, eventID); !errors.Is(err, domain.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden for visitor snapshot, got %v", err)
+	}
+	if _, err := svc.GetCheckinSnapshot(ctx, otherKiosk, eventID); !errors.Is(err, domain.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden for wrong-event kiosk snapshot, got %v", err)
+	}
+
+	// Snapshot includes only active issued/checked_in tickets (excludes cancelled t2).
+	snap, err := svc.GetCheckinSnapshot(ctx, kiosk, eventID)
+	if err != nil {
+		t.Fatalf("GetCheckinSnapshot: %v", err)
+	}
+	if snap.Total != 1 || len(snap.Passes) != 1 || snap.Passes[0].TicketID != t1.ID || snap.Passes[0].QRToken != *t1.QRToken {
+		t.Fatalf("unexpected snapshot: %+v", snap)
+	}
+
+	// Reject batch > 500 records.
+	oversized := make([]service.CheckinSyncRecordInput, 501)
+	if _, err := svc.SyncOfflineCheckIns(ctx, kiosk, service.CheckinSyncInput{
+		EventID:  eventID,
+		DeviceID: "kiosk-gate-1",
+		Records:  oversized,
+	}); !errors.Is(err, domain.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for >500 batch, got %v", err)
+	}
+
+	// Sync mixed batch: valid issued ticket (with offline timestamp), cancelled ticket, unknown token.
+	offlineTS := time.Now().UTC().Add(-15 * time.Minute).Truncate(time.Second)
+	syncRes, err := svc.SyncOfflineCheckIns(ctx, kiosk, service.CheckinSyncInput{
+		EventID:  eventID,
+		DeviceID: "kiosk-gate-1",
+		Records: []service.CheckinSyncRecordInput{
+			{QRToken: *t1.QRToken, CheckedInAt: offlineTS.Format(time.RFC3339)},
+			{QRToken: *t2.QRToken, CheckedInAt: offlineTS.Format(time.RFC3339)},
+			{QRToken: "unknown-token", CheckedInAt: "not-a-date"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SyncOfflineCheckIns: %v", err)
+	}
+	if syncRes.Synced != 1 || syncRes.AlreadyCheckedIn != 0 || syncRes.Rejected != 2 || len(syncRes.Results) != 3 {
+		t.Fatalf("unexpected sync summary: %+v", syncRes)
+	}
+	if syncRes.Results[0].Status != domain.CheckinSyncStatusSynced ||
+		syncRes.Results[1].Status != domain.CheckinSyncStatusRejected ||
+		syncRes.Results[2].Status != domain.CheckinSyncStatusRejected {
+		t.Fatalf("unexpected sync per-record results: %+v", syncRes.Results)
+	}
+
+	// Verify Redis marker and persisted offline timestamp.
+	doneInRedis, err := checkin.IsCheckedIn(ctx, *t1.QRToken)
+	if err != nil || !doneInRedis {
+		t.Fatalf("expected redis checkin marker set after sync, done=%v err=%v", doneInRedis, err)
+	}
+	updatedT1, err := store.GetTicketByID(ctx, t1.ID)
+	if err != nil || updatedT1.CheckedInAt == nil || !updatedT1.CheckedInAt.Equal(offlineTS) {
+		t.Fatalf("expected offline timestamp %v persisted, got %+v (%v)", offlineTS, updatedT1.CheckedInAt, err)
+	}
+
+	// Replay the same record idempotently -> already_checked_in, never fails batch.
+	replayRes, err := svc.SyncOfflineCheckIns(ctx, kiosk, service.CheckinSyncInput{
+		EventID:  eventID,
+		DeviceID: "kiosk-gate-1",
+		Records: []service.CheckinSyncRecordInput{
+			{QRToken: *t1.QRToken, CheckedInAt: offlineTS.Format(time.RFC3339)},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SyncOfflineCheckIns replay: %v", err)
+	}
+	if replayRes.Synced != 0 || replayRes.AlreadyCheckedIn != 1 || replayRes.Rejected != 0 {
+		t.Fatalf("expected idempotent already_checked_in on replay, got %+v", replayRes)
 	}
 }

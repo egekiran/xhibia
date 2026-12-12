@@ -435,7 +435,10 @@ func (r *simpleRepo) CancelIssuedTicket(_ context.Context, params repository.Can
 	r.tickets[t.ID] = t
 	return t, nil
 }
-func (r *simpleRepo) CheckInByQRToken(_ context.Context, qr string, eventID uuid.UUID) (domain.CheckinBadge, error) {
+func (r *simpleRepo) CheckInByQRToken(ctx context.Context, qr string, eventID uuid.UUID) (domain.CheckinBadge, error) {
+	return r.CheckInByQRTokenAt(ctx, qr, eventID, nil)
+}
+func (r *simpleRepo) CheckInByQRTokenAt(_ context.Context, qr string, eventID uuid.UUID, checkedInAt *time.Time) (domain.CheckinBadge, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	id, ok := r.byQR[qr]
@@ -449,9 +452,15 @@ func (r *simpleRepo) CheckInByQRToken(_ context.Context, qr string, eventID uuid
 	if t.Status == domain.TicketStatusCheckedIn {
 		return domain.CheckinBadge{}, domain.ErrAlreadyCheckedIn
 	}
-	now := time.Now().UTC()
+	if t.Status != domain.TicketStatusIssued {
+		return domain.CheckinBadge{}, domain.ErrInvalidState
+	}
+	ts := time.Now().UTC()
+	if checkedInAt != nil {
+		ts = checkedInAt.UTC()
+	}
 	t.Status = domain.TicketStatusCheckedIn
-	t.CheckedInAt = &now
+	t.CheckedInAt = &ts
 	r.tickets[id] = t
 	return domain.CheckinBadge{
 		TicketID:        t.ID,
@@ -464,8 +473,40 @@ func (r *simpleRepo) CheckInByQRToken(_ context.Context, qr string, eventID uuid
 		Section:         t.Section,
 		Perks:           t.Perks,
 		BadgeLabel:      t.BadgeLabel,
-		CheckedInAt:     now,
+		CheckedInAt:     ts,
 	}, nil
+}
+func (r *simpleRepo) ListCheckinSnapshot(_ context.Context, eventID uuid.UUID) ([]domain.CheckinSnapshotPass, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]domain.CheckinSnapshotPass, 0)
+	for _, t := range r.tickets {
+		if t.EventID != eventID || t.QRToken == nil {
+			continue
+		}
+		if t.Status != domain.TicketStatusIssued && t.Status != domain.TicketStatusCheckedIn {
+			continue
+		}
+		perks := t.Perks
+		if perks == nil {
+			perks = []string{}
+		}
+		out = append(out, domain.CheckinSnapshotPass{
+			TicketID:        t.ID,
+			QRToken:         *t.QRToken,
+			AttendeeName:    t.AttendeeName,
+			AttendeeEmail:   t.AttendeeEmail,
+			AttendeeCompany: t.AttendeeCompany,
+			AttendeeTitle:   t.AttendeeTitle,
+			TicketTypeName:  t.TicketTypeName,
+			BadgeLabel:      t.BadgeLabel,
+			Section:         t.Section,
+			Perks:           perks,
+			Status:          t.Status,
+			CheckedInAt:     t.CheckedInAt,
+		})
+	}
+	return out, nil
 }
 func (r *simpleRepo) ListDeskAttendees(_ context.Context, params repository.ListDeskAttendeesParams) ([]domain.DeskAttendee, error) {
 	r.mu.Lock()
@@ -1936,5 +1977,149 @@ func TestWebhookEndpointsRBACAndMaskedSecret(t *testing.T) {
 	router.ServeHTTP(rec, req)
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("expected 204 deleting webhook, got %d", rec.Code)
+	}
+}
+
+func TestHTTPCheckinSnapshotAndSyncEndpoints(t *testing.T) {
+	priv, pubPEM := generateTestRSA(t)
+	authServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"algorithm":  "RS256",
+			"issuer":     "xhibia-auth",
+			"public_key": pubPEM,
+		})
+	}))
+	defer authServer.Close()
+
+	verifier := auth.NewVerifier("xhibia-auth", authServer.URL, "", time.Hour, 2*time.Second)
+	repo := &simpleRepo{
+		ticketTypes:     make(map[uuid.UUID]domain.TicketType),
+		eventCapacities: make(map[uuid.UUID]int),
+		tickets:         make(map[uuid.UUID]domain.Ticket),
+		byQR:            make(map[string]uuid.UUID),
+	}
+	checkin := &simpleCheckin{locks: make(map[string]bool), done: make(map[string]bool)}
+	promMetrics := metrics.New()
+	svc := service.NewTicketingService(repo, mockPayments{}, noopPublisher{}, checkin, "qr-secret", nil).WithMetrics(promMetrics)
+	h := handler.NewHandler(svc, okPinger{}, okPinger{}, okPinger{}, nil)
+	router := handler.NewRouter(h, verifier, promMetrics)
+
+	eventID := uuid.New()
+	otherEventID := uuid.New()
+	orgToken := signTestJWT(t, priv, uuid.New(), domain.RoleOrganizer, &eventID)
+	kioskToken := signTestJWT(t, priv, uuid.New(), domain.RoleKiosk, &eventID)
+	otherKioskToken := signTestJWT(t, priv, uuid.New(), domain.RoleKiosk, &otherEventID)
+	visitorToken := signTestJWT(t, priv, uuid.New(), domain.RoleVisitor, nil)
+
+	// Create free tier & purchase 1 ticket.
+	createTierReq := httptest.NewRequest(http.MethodPost, "/api/v1/tickets/types", bytes.NewReader(mustMarshal(t, map[string]any{
+		"event_id":    eventID.String(),
+		"name":        "Expo Entry",
+		"price_minor": 0,
+		"currency":    "TRY",
+		"quota":       10,
+	})))
+	createTierReq.Header.Set("Authorization", "Bearer "+orgToken)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, createTierReq)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create tier: %d %s", rec.Code, rec.Body.String())
+	}
+	var tierResp struct {
+		Data domain.TicketType `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &tierResp)
+
+	buyReq := httptest.NewRequest(http.MethodPost, "/api/v1/tickets/purchase", bytes.NewReader(mustMarshal(t, map[string]any{
+		"event_id":        eventID.String(),
+		"ticket_type_id":  tierResp.Data.ID.String(),
+		"attendee_name":   "Offline Guest",
+		"attendee_email":  "offline@xhibia.test",
+		"idempotency_key": "http-sync-1",
+	})))
+	buyReq.Header.Set("Authorization", "Bearer "+visitorToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, buyReq)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("purchase ticket: %d %s", rec.Code, rec.Body.String())
+	}
+	var ticketResp struct {
+		Data domain.Ticket `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &ticketResp)
+
+	// RBAC: visitor & wrong-event kiosk get 403 on snapshot.
+	for _, tok := range []string{visitorToken, otherKioskToken} {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/checkin/events/"+eventID.String()+"/snapshot", nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		rec = httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 on snapshot, got %d", rec.Code)
+		}
+	}
+
+	// Event-scoped kiosk fetches snapshot -> 200 with data, synced_at, total.
+	snapReq := httptest.NewRequest(http.MethodGet, "/api/v1/checkin/events/"+eventID.String()+"/snapshot", nil)
+	snapReq.Header.Set("Authorization", "Bearer "+kioskToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, snapReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 snapshot, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var snapEnvelope struct {
+		Data     []domain.CheckinSnapshotPass `json:"data"`
+		SyncedAt time.Time                    `json:"synced_at"`
+		Total    int                          `json:"total"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &snapEnvelope)
+	if snapEnvelope.Total != 1 || len(snapEnvelope.Data) != 1 || snapEnvelope.SyncedAt.IsZero() {
+		t.Fatalf("unexpected snapshot envelope: %+v", snapEnvelope)
+	}
+
+	// POST /sync checks in the pass and idempotently reports already_checked_in on replay.
+	syncPayload := mustMarshal(t, map[string]any{
+		"device_id": "gate-a-ipad",
+		"records": []map[string]string{
+			{
+				"qr_token":      *ticketResp.Data.QRToken,
+				"checked_in_at": time.Now().UTC().Add(-5 * time.Minute).Format(time.RFC3339),
+			},
+			{
+				"qr_token":      "invalid-qr-token",
+				"checked_in_at": time.Now().UTC().Format(time.RFC3339),
+			},
+		},
+	})
+	syncReq := httptest.NewRequest(http.MethodPost, "/api/v1/checkin/events/"+eventID.String()+"/sync", bytes.NewReader(syncPayload))
+	syncReq.Header.Set("Authorization", "Bearer "+kioskToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, syncReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 sync, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var syncResp struct {
+		Data domain.CheckinSyncResponse `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &syncResp)
+	if syncResp.Data.Synced != 1 || syncResp.Data.Rejected != 1 || syncResp.Data.AlreadyCheckedIn != 0 {
+		t.Fatalf("unexpected sync response: %+v", syncResp.Data)
+	}
+
+	// Replay same batch -> already_checked_in=1.
+	replayReq := httptest.NewRequest(http.MethodPost, "/api/v1/checkin/events/"+eventID.String()+"/sync", bytes.NewReader(syncPayload))
+	replayReq.Header.Set("Authorization", "Bearer "+kioskToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, replayReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 replay sync, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var replayResp struct {
+		Data domain.CheckinSyncResponse `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &replayResp)
+	if replayResp.Data.Synced != 0 || replayResp.Data.AlreadyCheckedIn != 1 || replayResp.Data.Rejected != 1 {
+		t.Fatalf("unexpected replay response: %+v", replayResp.Data)
 	}
 }
