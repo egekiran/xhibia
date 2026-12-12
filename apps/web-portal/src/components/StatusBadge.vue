@@ -18,6 +18,7 @@ const config = computed(() => {
     case 'issued':
     case 'paid':
     case 'notified':
+    case 'succeeded':
       return {
         label,
         classes: 'border-emerald-200 bg-emerald-50 text-emerald-700',

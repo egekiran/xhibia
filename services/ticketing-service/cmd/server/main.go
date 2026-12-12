@@ -20,6 +20,8 @@ import (
 	"github.com/egekiran/xhibia/services/ticketing-service/internal/metrics"
 	"github.com/egekiran/xhibia/services/ticketing-service/internal/repository"
 	"github.com/egekiran/xhibia/services/ticketing-service/internal/service"
+	"github.com/egekiran/xhibia/services/ticketing-service/internal/webhook"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 )
@@ -111,6 +113,7 @@ func main() {
 	)
 
 	promMetrics := metrics.New()
+	webhookDispatcher := webhook.NewDispatcher(cfg.WebhookAllowPrivateURLs, webhook.DefaultTimeout)
 
 	ticketingSvc := service.NewTicketingService(
 		ticketRepo,
@@ -119,7 +122,7 @@ func main() {
 		checkinStore,
 		cfg.QRSigningSecret,
 		logger,
-	).WithMetrics(promMetrics)
+	).WithMetrics(promMetrics).WithWebhookDispatcher(webhookDispatcher)
 
 	httpHandler := handler.NewHandler(ticketingSvc, ticketRepo, checkinStore, rmqPublisher, logger)
 	router := handler.NewRouter(httpHandler, jwtVerifier, promMetrics)
@@ -156,6 +159,32 @@ func main() {
 	go func() {
 		defer consumerWG.Done()
 		passConsumer.Run(ctx)
+	}()
+
+	// 7. Start RabbitMQ outbound webhook consumer (ticket.issued, ticket.cancelled, checkin.recorded).
+	webhookConsumer := messaging.NewWebhookConsumer(
+		messaging.WebhookConsumerConfig{
+			URL:      cfg.RabbitMQURL(),
+			Exchange: cfg.RabbitMQExchange,
+			DLX:      cfg.RabbitMQDLX,
+			Queue:    cfg.RabbitMQWebhookQueue,
+			DLQ:      cfg.RabbitMQWebhookDLQ,
+			RoutingKeys: []string{
+				service.RoutingKeyTicketIssued,
+				service.RoutingKeyTicketCancelled,
+				service.RoutingKeyCheckinRecorded,
+			},
+			Prefetch: 10,
+		},
+		func(msgCtx context.Context, eventID uuid.UUID, eventType string, rawBody []byte) error {
+			return ticketingSvc.DispatchWebhookEvent(msgCtx, eventID, eventType, rawBody)
+		},
+		logger,
+	)
+	consumerWG.Add(1)
+	go func() {
+		defer consumerWG.Done()
+		webhookConsumer.Run(ctx)
 	}()
 
 	srv := &http.Server{

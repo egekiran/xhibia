@@ -26,4 +26,5 @@ var (
 	ErrCannotCancelCheckedInTicket = errors.New("cannot_cancel_checked_in_ticket")
 	ErrTierNotSoldOut              = errors.New("tier_not_sold_out")
 	ErrAlreadyOnWaitlist           = errors.New("already_on_waitlist")
+	ErrInvalidWebhookURL           = errors.New("invalid_webhook_url")
 )

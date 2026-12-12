@@ -2427,3 +2427,322 @@ func (r *PostgresTicketRepository) ListEventAttendeesForExport(ctx context.Conte
 	}
 	return out, nil
 }
+
+type UpdateWebhookEndpointParams struct {
+	ID                  uuid.UUID
+	SetURL              bool
+	URL                 string
+	SetDescription      bool
+	Description         *string
+	SetSubscribedEvents bool
+	SubscribedEvents    []string
+	SetIsActive         bool
+	IsActive            bool
+}
+
+func (r *PostgresTicketRepository) CreateWebhookEndpoint(ctx context.Context, ep domain.WebhookEndpoint) (domain.WebhookEndpoint, error) {
+	if ep.ID == uuid.Nil {
+		ep.ID = uuid.New()
+	}
+	eventsJSON, err := json.Marshal(ep.SubscribedEvents)
+	if err != nil {
+		return domain.WebhookEndpoint{}, fmt.Errorf("marshal subscribed_events: %w", err)
+	}
+
+	row := r.pool.QueryRow(ctx, `
+		INSERT INTO webhook_endpoints (
+			id, event_id, url, description, secret, subscribed_events, is_active
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		RETURNING id, event_id, url, description, secret, subscribed_events, is_active, created_at, updated_at
+	`, ep.ID, ep.EventID, ep.URL, ep.Description, ep.Secret, eventsJSON, ep.IsActive)
+
+	created, err := scanWebhookEndpoint(row)
+	if err != nil {
+		return domain.WebhookEndpoint{}, fmt.Errorf("insert webhook endpoint: %w", err)
+	}
+	return created, nil
+}
+
+func (r *PostgresTicketRepository) ListWebhookEndpoints(ctx context.Context, eventID uuid.UUID) ([]domain.WebhookEndpoint, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT
+			w.id,
+			w.event_id,
+			w.url,
+			w.description,
+			w.secret,
+			w.subscribed_events,
+			w.is_active,
+			d.status AS last_delivery_status,
+			d.delivered_at AS last_delivered_at,
+			w.created_at,
+			w.updated_at
+		FROM webhook_endpoints w
+		LEFT JOIN LATERAL (
+			SELECT status, delivered_at
+			FROM webhook_deliveries
+			WHERE webhook_endpoint_id = w.id
+			ORDER BY delivered_at DESC
+			LIMIT 1
+		) d ON TRUE
+		WHERE w.event_id = $1
+		ORDER BY w.created_at DESC
+	`, eventID)
+	if err != nil {
+		return nil, fmt.Errorf("list webhook endpoints: %w", err)
+	}
+	defer rows.Close()
+
+	endpoints := make([]domain.WebhookEndpoint, 0)
+	for rows.Next() {
+		var ep domain.WebhookEndpoint
+		var rawEvents []byte
+		var lastStatus *string
+		if scanErr := rows.Scan(
+			&ep.ID,
+			&ep.EventID,
+			&ep.URL,
+			&ep.Description,
+			&ep.Secret,
+			&rawEvents,
+			&ep.IsActive,
+			&lastStatus,
+			&ep.LastDeliveredAt,
+			&ep.CreatedAt,
+			&ep.UpdatedAt,
+		); scanErr != nil {
+			return nil, fmt.Errorf("scan webhook endpoint: %w", scanErr)
+		}
+		events, decErr := decodePerksJSON(rawEvents)
+		if decErr != nil {
+			return nil, fmt.Errorf("decode webhook subscribed_events: %w", decErr)
+		}
+		ep.SubscribedEvents = events
+		if lastStatus != nil {
+			st := domain.WebhookDeliveryStatus(*lastStatus)
+			ep.LastDeliveryStatus = &st
+		}
+		endpoints = append(endpoints, ep)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate webhook endpoints: %w", err)
+	}
+	return endpoints, nil
+}
+
+func (r *PostgresTicketRepository) GetWebhookEndpointByID(ctx context.Context, webhookID uuid.UUID) (domain.WebhookEndpoint, error) {
+	row := r.pool.QueryRow(ctx, `
+		SELECT id, event_id, url, description, secret, subscribed_events, is_active, created_at, updated_at
+		FROM webhook_endpoints
+		WHERE id = $1
+	`, webhookID)
+
+	ep, err := scanWebhookEndpoint(row)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.WebhookEndpoint{}, domain.ErrNotFound
+		}
+		return domain.WebhookEndpoint{}, fmt.Errorf("get webhook endpoint by id: %w", err)
+	}
+	return ep, nil
+}
+
+func (r *PostgresTicketRepository) UpdateWebhookEndpoint(ctx context.Context, params UpdateWebhookEndpointParams) (domain.WebhookEndpoint, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return domain.WebhookEndpoint{}, fmt.Errorf("begin update webhook tx: %w", err)
+	}
+	defer rollbackTx(ctx, tx)
+
+	row := tx.QueryRow(ctx, `
+		SELECT id, event_id, url, description, secret, subscribed_events, is_active, created_at, updated_at
+		FROM webhook_endpoints
+		WHERE id = $1
+		FOR UPDATE
+	`, params.ID)
+
+	existing, err := scanWebhookEndpoint(row)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.WebhookEndpoint{}, domain.ErrNotFound
+		}
+		return domain.WebhookEndpoint{}, fmt.Errorf("lock webhook endpoint for update: %w", err)
+	}
+
+	nextURL := existing.URL
+	if params.SetURL {
+		nextURL = params.URL
+	}
+	nextDesc := existing.Description
+	if params.SetDescription {
+		nextDesc = params.Description
+	}
+	nextEvents := existing.SubscribedEvents
+	if params.SetSubscribedEvents {
+		nextEvents = params.SubscribedEvents
+	}
+	nextActive := existing.IsActive
+	if params.SetIsActive {
+		nextActive = params.IsActive
+	}
+
+	eventsJSON, err := json.Marshal(nextEvents)
+	if err != nil {
+		return domain.WebhookEndpoint{}, fmt.Errorf("marshal updated subscribed_events: %w", err)
+	}
+
+	updatedRow := tx.QueryRow(ctx, `
+		UPDATE webhook_endpoints
+		SET url = $2,
+		    description = $3,
+		    subscribed_events = $4,
+		    is_active = $5,
+		    updated_at = NOW()
+		WHERE id = $1
+		RETURNING id, event_id, url, description, secret, subscribed_events, is_active, created_at, updated_at
+	`, params.ID, nextURL, nextDesc, eventsJSON, nextActive)
+
+	updated, err := scanWebhookEndpoint(updatedRow)
+	if err != nil {
+		return domain.WebhookEndpoint{}, fmt.Errorf("update webhook endpoint: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return domain.WebhookEndpoint{}, fmt.Errorf("commit update webhook tx: %w", err)
+	}
+	return updated, nil
+}
+
+func (r *PostgresTicketRepository) DeleteWebhookEndpoint(ctx context.Context, webhookID uuid.UUID) error {
+	tag, err := r.pool.Exec(ctx, `DELETE FROM webhook_endpoints WHERE id = $1`, webhookID)
+	if err != nil {
+		return fmt.Errorf("delete webhook endpoint: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return domain.ErrNotFound
+	}
+	return nil
+}
+
+func (r *PostgresTicketRepository) ListActiveWebhooksForEventType(ctx context.Context, eventID uuid.UUID, eventType string) ([]domain.WebhookEndpoint, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT id, event_id, url, description, secret, subscribed_events, is_active, created_at, updated_at
+		FROM webhook_endpoints
+		WHERE event_id = $1
+		  AND is_active = TRUE
+		  AND subscribed_events ? $2
+		ORDER BY created_at ASC
+	`, eventID, eventType)
+	if err != nil {
+		return nil, fmt.Errorf("list active webhooks for event type: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]domain.WebhookEndpoint, 0)
+	for rows.Next() {
+		ep, scanErr := scanWebhookEndpoint(rows)
+		if scanErr != nil {
+			return nil, fmt.Errorf("scan active webhook: %w", scanErr)
+		}
+		out = append(out, ep)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate active webhooks: %w", err)
+	}
+	return out, nil
+}
+
+func (r *PostgresTicketRepository) RecordWebhookDelivery(ctx context.Context, d domain.WebhookDelivery) (domain.WebhookDelivery, error) {
+	if d.ID == uuid.Nil {
+		d.ID = uuid.New()
+	}
+	if d.DeliveredAt.IsZero() {
+		d.DeliveredAt = time.Now().UTC()
+	}
+
+	var saved domain.WebhookDelivery
+	var status string
+	if err := r.pool.QueryRow(ctx, `
+		INSERT INTO webhook_deliveries (
+			id, webhook_endpoint_id, event_type, status, response_status, attempt_count, error_message, delivered_at
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		RETURNING id, webhook_endpoint_id, event_type, status, response_status, attempt_count, error_message, delivered_at
+	`, d.ID, d.WebhookEndpointID, d.EventType, string(d.Status), d.ResponseStatus, d.AttemptCount, d.ErrorMessage, d.DeliveredAt).Scan(
+		&saved.ID,
+		&saved.WebhookEndpointID,
+		&saved.EventType,
+		&status,
+		&saved.ResponseStatus,
+		&saved.AttemptCount,
+		&saved.ErrorMessage,
+		&saved.DeliveredAt,
+	); err != nil {
+		return domain.WebhookDelivery{}, fmt.Errorf("insert webhook delivery: %w", err)
+	}
+	saved.Status = domain.WebhookDeliveryStatus(status)
+	return saved, nil
+}
+
+func (r *PostgresTicketRepository) ListWebhookDeliveries(ctx context.Context, webhookID uuid.UUID, limit int) ([]domain.WebhookDelivery, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT id, webhook_endpoint_id, event_type, status, response_status, attempt_count, error_message, delivered_at
+		FROM webhook_deliveries
+		WHERE webhook_endpoint_id = $1
+		ORDER BY delivered_at DESC
+		LIMIT $2
+	`, webhookID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list webhook deliveries: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]domain.WebhookDelivery, 0)
+	for rows.Next() {
+		var d domain.WebhookDelivery
+		var status string
+		if scanErr := rows.Scan(
+			&d.ID,
+			&d.WebhookEndpointID,
+			&d.EventType,
+			&status,
+			&d.ResponseStatus,
+			&d.AttemptCount,
+			&d.ErrorMessage,
+			&d.DeliveredAt,
+		); scanErr != nil {
+			return nil, fmt.Errorf("scan webhook delivery: %w", scanErr)
+		}
+		d.Status = domain.WebhookDeliveryStatus(status)
+		out = append(out, d)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate webhook deliveries: %w", err)
+	}
+	return out, nil
+}
+
+func scanWebhookEndpoint(row rowScanner) (domain.WebhookEndpoint, error) {
+	var ep domain.WebhookEndpoint
+	var rawEvents []byte
+	if err := row.Scan(
+		&ep.ID,
+		&ep.EventID,
+		&ep.URL,
+		&ep.Description,
+		&ep.Secret,
+		&rawEvents,
+		&ep.IsActive,
+		&ep.CreatedAt,
+		&ep.UpdatedAt,
+	); err != nil {
+		return domain.WebhookEndpoint{}, err
+	}
+	events, err := decodePerksJSON(rawEvents)
+	if err != nil {
+		return domain.WebhookEndpoint{}, fmt.Errorf("decode webhook subscribed_events: %w", err)
+	}
+	ep.SubscribedEvents = events
+	return ep, nil
+}

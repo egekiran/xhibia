@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { ArrowLeft, ArrowRight, Check, Copy, KeyRound, Pencil, Plus, Tag, Ticket, X } from 'lucide-vue-next'
+import { ArrowLeft, ArrowRight, Check, Copy, KeyRound, Pencil, Plus, Tag, Ticket, Webhook, X } from 'lucide-vue-next'
 import { extractApiErrorMessage } from '@/api/client'
 import { eventsApi, ticketingApi } from '@/api/services'
 import BaseModal from '@/components/BaseModal.vue'
 import EventTypeBadge from '@/components/EventTypeBadge.vue'
+import EventWebhooksModal from '@/components/EventWebhooksModal.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
 import TicketSegmentDraftList from '@/components/TicketSegmentDraftList.vue'
 import { useAuthStore } from '@/stores/auth'
@@ -48,6 +49,7 @@ const feedbackMessage = ref<string | null>(null)
 const selectedEventForTiers = ref<EventItem | null>(null)
 const selectedEventTicketTypes = ref<TicketType[]>([])
 const loadingTiers = ref(false)
+const webhookModalEvent = ref<EventItem | null>(null)
 
 // Create / Edit Event Modal
 type CreateEventStep = 'details' | 'segments'
@@ -775,6 +777,14 @@ onMounted(loadEvents)
                   >
                     <Tag class="h-3.5 w-3.5" />
                     <span>{{ t('dashboardEvents.promoCodesButton') }}</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 cursor-pointer"
+                    @click="webhookModalEvent = event"
+                  >
+                    <Webhook class="h-3.5 w-3.5" />
+                    <span>{{ t('dashboardEvents.webhooksButton') }}</span>
                   </button>
                   <button
                     type="button"
@@ -1702,5 +1712,7 @@ onMounted(loadEvents)
         </div>
       </div>
     </BaseModal>
+
+    <EventWebhooksModal :event="webhookModalEvent" @close="webhookModalEvent = null" />
   </div>
 </template>

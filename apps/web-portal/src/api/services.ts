@@ -28,6 +28,10 @@ import type {
   TicketType,
   WaitlistEntry,
   WalkInPaymentMethod,
+  WebhookDelivery,
+  WebhookEndpoint,
+  WebhookEndpointCreated,
+  WebhookEventType,
 } from '@/types/api'
 
 export interface CreateEventPayload {
@@ -139,6 +143,20 @@ export interface ValidatePromoCodePayload {
   event_id: string
   ticket_type_id: string
   code: string
+}
+
+export interface CreateWebhookPayload {
+  url: string
+  description?: string | null
+  subscribed_events: WebhookEventType[]
+  is_active?: boolean
+}
+
+export interface UpdateWebhookPayload {
+  url?: string
+  description?: string | null
+  subscribed_events?: WebhookEventType[]
+  is_active?: boolean
 }
 
 export interface ListDeskAttendeesParams {
@@ -456,6 +474,54 @@ export const ticketingApi = {
       },
     )
     return res.data
+  },
+
+  async listWebhooks(eventId: string): Promise<WebhookEndpoint[]> {
+    const res = await apiClient.get<ApiEnvelope<WebhookEndpoint[]>>(
+      `/tickets/events/${encodeURIComponent(eventId)}/webhooks`,
+    )
+    return res.data.data
+  },
+
+  async createWebhook(
+    eventId: string,
+    payload: CreateWebhookPayload,
+  ): Promise<WebhookEndpointCreated> {
+    const res = await apiClient.post<ApiEnvelope<WebhookEndpointCreated>>(
+      `/tickets/events/${encodeURIComponent(eventId)}/webhooks`,
+      payload,
+    )
+    return res.data.data
+  },
+
+  async updateWebhook(
+    webhookId: string,
+    payload: UpdateWebhookPayload,
+  ): Promise<WebhookEndpoint> {
+    const res = await apiClient.patch<ApiEnvelope<WebhookEndpoint>>(
+      `/tickets/webhooks/${encodeURIComponent(webhookId)}`,
+      payload,
+    )
+    return res.data.data
+  },
+
+  async deleteWebhook(webhookId: string): Promise<void> {
+    await apiClient.delete(`/tickets/webhooks/${encodeURIComponent(webhookId)}`)
+  },
+
+  async listWebhookDeliveries(webhookId: string, limit = 20): Promise<WebhookDelivery[]> {
+    const res = await apiClient.get<ApiEnvelope<WebhookDelivery[]>>(
+      `/tickets/webhooks/${encodeURIComponent(webhookId)}/deliveries`,
+      { params: { limit } },
+    )
+    return res.data.data
+  },
+
+  async sendTestWebhook(webhookId: string): Promise<WebhookDelivery> {
+    const res = await apiClient.post<ApiEnvelope<WebhookDelivery>>(
+      `/tickets/webhooks/${encodeURIComponent(webhookId)}/test`,
+    )
+    return res.data.data
   },
 }
 

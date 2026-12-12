@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -19,6 +20,7 @@ import (
 	"github.com/egekiran/xhibia/services/ticketing-service/internal/metrics"
 	"github.com/egekiran/xhibia/services/ticketing-service/internal/pb/paymentv1"
 	"github.com/egekiran/xhibia/services/ticketing-service/internal/repository"
+	"github.com/egekiran/xhibia/services/ticketing-service/internal/webhook"
 	"github.com/google/uuid"
 )
 
@@ -41,8 +43,11 @@ const (
 	maxPromoCodeLength          = 50
 	maxCancellationReasonLength = 255
 	maxWaitlistNameLength       = 150
-	defaultDeskLimit         = 50
-	maxDeskLimit             = 100
+	maxWebhookDescriptionLength = 200
+	defaultWebhookDeliveryLimit = 20
+	maxWebhookDeliveryLimit     = 50
+	defaultDeskLimit            = 50
+	maxDeskLimit                = 100
 )
 
 type TicketStore interface {
@@ -76,6 +81,19 @@ type TicketStore interface {
 	ClaimNextWaitlistEntry(ctx context.Context, ticketTypeID uuid.UUID) (*domain.WaitlistEntry, error)
 	GetEventSummary(ctx context.Context, eventID uuid.UUID) (domain.EventSummaryReport, error)
 	ListEventAttendeesForExport(ctx context.Context, params repository.ExportEventAttendeesParams) ([]domain.AttendeeExportRow, error)
+	CreateWebhookEndpoint(ctx context.Context, ep domain.WebhookEndpoint) (domain.WebhookEndpoint, error)
+	ListWebhookEndpoints(ctx context.Context, eventID uuid.UUID) ([]domain.WebhookEndpoint, error)
+	GetWebhookEndpointByID(ctx context.Context, webhookID uuid.UUID) (domain.WebhookEndpoint, error)
+	UpdateWebhookEndpoint(ctx context.Context, params repository.UpdateWebhookEndpointParams) (domain.WebhookEndpoint, error)
+	DeleteWebhookEndpoint(ctx context.Context, webhookID uuid.UUID) error
+	ListActiveWebhooksForEventType(ctx context.Context, eventID uuid.UUID, eventType string) ([]domain.WebhookEndpoint, error)
+	RecordWebhookDelivery(ctx context.Context, delivery domain.WebhookDelivery) (domain.WebhookDelivery, error)
+	ListWebhookDeliveries(ctx context.Context, webhookID uuid.UUID, limit int) ([]domain.WebhookDelivery, error)
+}
+
+type WebhookDispatcher interface {
+	AllowPrivateURLs() bool
+	Deliver(ctx context.Context, endpoint domain.WebhookEndpoint, eventType string, rawBody []byte) domain.WebhookDelivery
 }
 
 type PaymentGateway interface {
@@ -216,14 +234,35 @@ type ExportEventAttendeesInput struct {
 	Query          string
 }
 
+type CreateWebhookEndpointInput struct {
+	EventID          uuid.UUID
+	URL              string
+	Description      *string
+	SubscribedEvents []string
+	IsActive         *bool
+}
+
+type UpdateWebhookEndpointInput struct {
+	WebhookID           uuid.UUID
+	SetURL              bool
+	URL                 string
+	SetDescription      bool
+	Description         *string
+	SetSubscribedEvents bool
+	SubscribedEvents    []string
+	SetIsActive         bool
+	IsActive            bool
+}
+
 type TicketingService struct {
-	repo            TicketStore
-	payments        PaymentGateway
-	publisher       EventPublisher
-	checkinStore    CheckinStore
-	metrics         MetricsRecorder
-	qrSigningSecret []byte
-	logger          *slog.Logger
+	repo              TicketStore
+	payments          PaymentGateway
+	publisher         EventPublisher
+	checkinStore      CheckinStore
+	webhookDispatcher WebhookDispatcher
+	metrics           MetricsRecorder
+	qrSigningSecret   []byte
+	logger            *slog.Logger
 }
 
 func NewTicketingService(
@@ -238,19 +277,27 @@ func NewTicketingService(
 		logger = slog.Default()
 	}
 	return &TicketingService{
-		repo:            repo,
-		payments:        payments,
-		publisher:       publisher,
-		checkinStore:    checkinStore,
-		metrics:         noopMetricsRecorder{},
-		qrSigningSecret: []byte(qrSigningSecret),
-		logger:          logger,
+		repo:              repo,
+		payments:          payments,
+		publisher:         publisher,
+		checkinStore:      checkinStore,
+		webhookDispatcher: webhook.NewDispatcher(false, webhook.DefaultTimeout),
+		metrics:           noopMetricsRecorder{},
+		qrSigningSecret:   []byte(qrSigningSecret),
+		logger:            logger,
 	}
 }
 
 func (s *TicketingService) WithMetrics(recorder MetricsRecorder) *TicketingService {
 	if recorder != nil {
 		s.metrics = recorder
+	}
+	return s
+}
+
+func (s *TicketingService) WithWebhookDispatcher(dispatcher WebhookDispatcher) *TicketingService {
+	if dispatcher != nil {
+		s.webhookDispatcher = dispatcher
 	}
 	return s
 }
@@ -843,6 +890,242 @@ func canViewEventReports(claims *auth.Claims, eventID uuid.UUID) bool {
 		return claims.EventID == nil || *claims.EventID == eventID
 	}
 	return false
+}
+
+func (s *TicketingService) CreateWebhookEndpoint(ctx context.Context, claims *auth.Claims, input CreateWebhookEndpointInput) (domain.WebhookEndpointCreated, error) {
+	if input.EventID == uuid.Nil {
+		return domain.WebhookEndpointCreated{}, domain.ErrInvalidInput
+	}
+	if !canViewEventReports(claims, input.EventID) {
+		return domain.WebhookEndpointCreated{}, domain.ErrForbidden
+	}
+
+	validURL, err := webhook.ValidateTargetURL(input.URL, s.webhookDispatcher.AllowPrivateURLs())
+	if err != nil {
+		return domain.WebhookEndpointCreated{}, err
+	}
+
+	desc, err := normalizeOptionalString(input.Description, maxWebhookDescriptionLength)
+	if err != nil {
+		return domain.WebhookEndpointCreated{}, err
+	}
+
+	subscribed, err := normalizeWebhookEvents(input.SubscribedEvents)
+	if err != nil {
+		return domain.WebhookEndpointCreated{}, err
+	}
+
+	secret, err := webhook.GenerateSecret()
+	if err != nil {
+		return domain.WebhookEndpointCreated{}, err
+	}
+
+	isActive := true
+	if input.IsActive != nil {
+		isActive = *input.IsActive
+	}
+
+	created, err := s.repo.CreateWebhookEndpoint(ctx, domain.WebhookEndpoint{
+		ID:               uuid.New(),
+		EventID:          input.EventID,
+		URL:              validURL,
+		Description:      desc,
+		Secret:           secret,
+		SubscribedEvents: subscribed,
+		IsActive:         isActive,
+	})
+	if err != nil {
+		return domain.WebhookEndpointCreated{}, err
+	}
+	created.SecretMasked = webhook.MaskSecret(created.Secret)
+
+	return domain.WebhookEndpointCreated{
+		WebhookEndpoint: created,
+		Secret:          created.Secret,
+	}, nil
+}
+
+func (s *TicketingService) ListWebhookEndpoints(ctx context.Context, claims *auth.Claims, eventID uuid.UUID) ([]domain.WebhookEndpoint, error) {
+	if eventID == uuid.Nil {
+		return nil, domain.ErrInvalidInput
+	}
+	if !canViewEventReports(claims, eventID) {
+		return nil, domain.ErrForbidden
+	}
+
+	endpoints, err := s.repo.ListWebhookEndpoints(ctx, eventID)
+	if err != nil {
+		return nil, err
+	}
+	for i := range endpoints {
+		endpoints[i].SecretMasked = webhook.MaskSecret(endpoints[i].Secret)
+	}
+	return endpoints, nil
+}
+
+func (s *TicketingService) UpdateWebhookEndpoint(ctx context.Context, claims *auth.Claims, input UpdateWebhookEndpointInput) (domain.WebhookEndpoint, error) {
+	if input.WebhookID == uuid.Nil {
+		return domain.WebhookEndpoint{}, domain.ErrInvalidInput
+	}
+	existing, err := s.repo.GetWebhookEndpointByID(ctx, input.WebhookID)
+	if err != nil {
+		return domain.WebhookEndpoint{}, err
+	}
+	if !canViewEventReports(claims, existing.EventID) {
+		return domain.WebhookEndpoint{}, domain.ErrForbidden
+	}
+
+	params := repository.UpdateWebhookEndpointParams{
+		ID:          input.WebhookID,
+		SetIsActive: input.SetIsActive,
+		IsActive:    input.IsActive,
+	}
+
+	if input.SetURL {
+		validURL, urlErr := webhook.ValidateTargetURL(input.URL, s.webhookDispatcher.AllowPrivateURLs())
+		if urlErr != nil {
+			return domain.WebhookEndpoint{}, urlErr
+		}
+		params.SetURL = true
+		params.URL = validURL
+	}
+	if input.SetDescription {
+		desc, descErr := normalizeOptionalString(input.Description, maxWebhookDescriptionLength)
+		if descErr != nil {
+			return domain.WebhookEndpoint{}, descErr
+		}
+		params.SetDescription = true
+		params.Description = desc
+	}
+	if input.SetSubscribedEvents {
+		subscribed, evErr := normalizeWebhookEvents(input.SubscribedEvents)
+		if evErr != nil {
+			return domain.WebhookEndpoint{}, evErr
+		}
+		params.SetSubscribedEvents = true
+		params.SubscribedEvents = subscribed
+	}
+
+	updated, err := s.repo.UpdateWebhookEndpoint(ctx, params)
+	if err != nil {
+		return domain.WebhookEndpoint{}, err
+	}
+	updated.SecretMasked = webhook.MaskSecret(updated.Secret)
+	return updated, nil
+}
+
+func (s *TicketingService) DeleteWebhookEndpoint(ctx context.Context, claims *auth.Claims, webhookID uuid.UUID) error {
+	if webhookID == uuid.Nil {
+		return domain.ErrInvalidInput
+	}
+	existing, err := s.repo.GetWebhookEndpointByID(ctx, webhookID)
+	if err != nil {
+		return err
+	}
+	if !canViewEventReports(claims, existing.EventID) {
+		return domain.ErrForbidden
+	}
+	return s.repo.DeleteWebhookEndpoint(ctx, webhookID)
+}
+
+func (s *TicketingService) ListWebhookDeliveries(ctx context.Context, claims *auth.Claims, webhookID uuid.UUID, limit int) ([]domain.WebhookDelivery, error) {
+	if webhookID == uuid.Nil {
+		return nil, domain.ErrInvalidInput
+	}
+	existing, err := s.repo.GetWebhookEndpointByID(ctx, webhookID)
+	if err != nil {
+		return nil, err
+	}
+	if !canViewEventReports(claims, existing.EventID) {
+		return nil, domain.ErrForbidden
+	}
+	if limit <= 0 {
+		limit = defaultWebhookDeliveryLimit
+	}
+	if limit > maxWebhookDeliveryLimit {
+		limit = maxWebhookDeliveryLimit
+	}
+	return s.repo.ListWebhookDeliveries(ctx, webhookID, limit)
+}
+
+func (s *TicketingService) SendTestWebhook(ctx context.Context, claims *auth.Claims, webhookID uuid.UUID) (domain.WebhookDelivery, error) {
+	if webhookID == uuid.Nil {
+		return domain.WebhookDelivery{}, domain.ErrInvalidInput
+	}
+	endpoint, err := s.repo.GetWebhookEndpointByID(ctx, webhookID)
+	if err != nil {
+		return domain.WebhookDelivery{}, err
+	}
+	if !canViewEventReports(claims, endpoint.EventID) {
+		return domain.WebhookDelivery{}, domain.ErrForbidden
+	}
+
+	testPayload := map[string]any{
+		"event_type":          "webhook.test",
+		"event_id":            endpoint.EventID,
+		"webhook_endpoint_id": endpoint.ID,
+		"message":             "Test webhook delivery from Xhibia.",
+		"sent_at":             time.Now().UTC().Format(time.RFC3339),
+	}
+	rawBody, err := json.Marshal(testPayload)
+	if err != nil {
+		return domain.WebhookDelivery{}, fmt.Errorf("marshal webhook.test payload: %w", err)
+	}
+
+	delivery := s.webhookDispatcher.Deliver(ctx, endpoint, "webhook.test", rawBody)
+	saved, recordErr := s.repo.RecordWebhookDelivery(ctx, delivery)
+	if recordErr != nil {
+		s.logger.Error("failed to record test webhook delivery", "webhook_id", endpoint.ID, "error", recordErr)
+		return delivery, nil
+	}
+	return saved, nil
+}
+
+// DispatchWebhookEvent delivers a domain event payload to all active subscribed endpoints for the event.
+func (s *TicketingService) DispatchWebhookEvent(ctx context.Context, eventID uuid.UUID, eventType string, rawBody []byte) error {
+	endpoints, err := s.repo.ListActiveWebhooksForEventType(ctx, eventID, eventType)
+	if err != nil {
+		return fmt.Errorf("load active webhooks for event %s (%s): %w", eventID, eventType, err)
+	}
+	for _, ep := range endpoints {
+		delivery := s.webhookDispatcher.Deliver(ctx, ep, eventType, rawBody)
+		if _, recordErr := s.repo.RecordWebhookDelivery(ctx, delivery); recordErr != nil {
+			s.logger.Error("failed to persist webhook delivery log",
+				"webhook_id", ep.ID,
+				"event_type", eventType,
+				"status", delivery.Status,
+				"error", recordErr,
+			)
+		}
+	}
+	return nil
+}
+
+func normalizeWebhookEvents(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, domain.ErrInvalidInput
+	}
+	allowed := map[string]bool{
+		RoutingKeyTicketIssued:    true,
+		RoutingKeyTicketCancelled: true,
+		RoutingKeyCheckinRecorded: true,
+	}
+	seen := make(map[string]bool, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		ev := strings.ToLower(strings.TrimSpace(item))
+		if !allowed[ev] {
+			return nil, domain.ErrInvalidInput
+		}
+		if !seen[ev] {
+			seen[ev] = true
+			out = append(out, ev)
+		}
+	}
+	if len(out) == 0 {
+		return nil, domain.ErrInvalidInput
+	}
+	return out, nil
 }
 
 func (s *TicketingService) notifyNextWaitlistEntry(ctx context.Context, ticketTypeID uuid.UUID) {

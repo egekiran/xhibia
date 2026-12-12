@@ -146,6 +146,7 @@ const TRANSLATED_ERROR_CODES = new Set([
   'cannot_cancel_checked_in_ticket',
   'tier_not_sold_out',
   'already_on_waitlist',
+  'invalid_webhook_url',
 ])
 
 export function extractApiErrorMessage(err: unknown, fallback?: string): string {

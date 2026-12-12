@@ -17,6 +17,7 @@ import (
 	"github.com/egekiran/xhibia/services/ticketing-service/internal/pb/paymentv1"
 	"github.com/egekiran/xhibia/services/ticketing-service/internal/repository"
 	"github.com/egekiran/xhibia/services/ticketing-service/internal/service"
+	"github.com/egekiran/xhibia/services/ticketing-service/internal/webhook"
 	"github.com/google/uuid"
 )
 
@@ -25,9 +26,11 @@ type memoryTicketStore struct {
 	ticketTypes     map[uuid.UUID]domain.TicketType
 	eventCapacities map[uuid.UUID]int
 	promoCodes      map[uuid.UUID]domain.PromoCode
-	tickets         map[uuid.UUID]domain.Ticket
-	waitlist        []domain.WaitlistEntry
-	byIdem          map[string]uuid.UUID
+	tickets           map[uuid.UUID]domain.Ticket
+	waitlist          []domain.WaitlistEntry
+	webhooks          map[uuid.UUID]domain.WebhookEndpoint
+	webhookDeliveries []domain.WebhookDelivery
+	byIdem            map[string]uuid.UUID
 	byQR            map[string]uuid.UUID
 }
 
@@ -37,6 +40,7 @@ func newMemoryTicketStore() *memoryTicketStore {
 		eventCapacities: make(map[uuid.UUID]int),
 		promoCodes:      make(map[uuid.UUID]domain.PromoCode),
 		tickets:         make(map[uuid.UUID]domain.Ticket),
+		webhooks:        make(map[uuid.UUID]domain.WebhookEndpoint),
 		byIdem:          make(map[string]uuid.UUID),
 		byQR:            make(map[string]uuid.UUID),
 	}
@@ -1044,6 +1048,132 @@ func (m *memoryTicketStore) ListEventAttendeesForExport(_ context.Context, param
 			CheckedInAt:     t.CheckedInAt,
 			CreatedAt:       t.CreatedAt,
 		})
+	}
+	return out, nil
+}
+
+func (m *memoryTicketStore) CreateWebhookEndpoint(_ context.Context, ep domain.WebhookEndpoint) (domain.WebhookEndpoint, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if ep.ID == uuid.Nil {
+		ep.ID = uuid.New()
+	}
+	now := time.Now().UTC()
+	ep.CreatedAt = now
+	ep.UpdatedAt = now
+	m.webhooks[ep.ID] = ep
+	return ep, nil
+}
+
+func (m *memoryTicketStore) ListWebhookEndpoints(_ context.Context, eventID uuid.UUID) ([]domain.WebhookEndpoint, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]domain.WebhookEndpoint, 0)
+	for _, ep := range m.webhooks {
+		if ep.EventID != eventID {
+			continue
+		}
+		cp := ep
+		for i := len(m.webhookDeliveries) - 1; i >= 0; i-- {
+			if m.webhookDeliveries[i].WebhookEndpointID == ep.ID {
+				st := m.webhookDeliveries[i].Status
+				ts := m.webhookDeliveries[i].DeliveredAt
+				cp.LastDeliveryStatus = &st
+				cp.LastDeliveredAt = &ts
+				break
+			}
+		}
+		out = append(out, cp)
+	}
+	return out, nil
+}
+
+func (m *memoryTicketStore) GetWebhookEndpointByID(_ context.Context, webhookID uuid.UUID) (domain.WebhookEndpoint, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ep, ok := m.webhooks[webhookID]
+	if !ok {
+		return domain.WebhookEndpoint{}, domain.ErrNotFound
+	}
+	return ep, nil
+}
+
+func (m *memoryTicketStore) UpdateWebhookEndpoint(_ context.Context, params repository.UpdateWebhookEndpointParams) (domain.WebhookEndpoint, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ep, ok := m.webhooks[params.ID]
+	if !ok {
+		return domain.WebhookEndpoint{}, domain.ErrNotFound
+	}
+	if params.SetURL {
+		ep.URL = params.URL
+	}
+	if params.SetDescription {
+		ep.Description = params.Description
+	}
+	if params.SetSubscribedEvents {
+		ep.SubscribedEvents = params.SubscribedEvents
+	}
+	if params.SetIsActive {
+		ep.IsActive = params.IsActive
+	}
+	ep.UpdatedAt = time.Now().UTC()
+	m.webhooks[ep.ID] = ep
+	return ep, nil
+}
+
+func (m *memoryTicketStore) DeleteWebhookEndpoint(_ context.Context, webhookID uuid.UUID) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.webhooks[webhookID]; !ok {
+		return domain.ErrNotFound
+	}
+	delete(m.webhooks, webhookID)
+	return nil
+}
+
+func (m *memoryTicketStore) ListActiveWebhooksForEventType(_ context.Context, eventID uuid.UUID, eventType string) ([]domain.WebhookEndpoint, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]domain.WebhookEndpoint, 0)
+	for _, ep := range m.webhooks {
+		if ep.EventID != eventID || !ep.IsActive {
+			continue
+		}
+		for _, sub := range ep.SubscribedEvents {
+			if sub == eventType {
+				out = append(out, ep)
+				break
+			}
+		}
+	}
+	return out, nil
+}
+
+func (m *memoryTicketStore) RecordWebhookDelivery(_ context.Context, d domain.WebhookDelivery) (domain.WebhookDelivery, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if d.ID == uuid.Nil {
+		d.ID = uuid.New()
+	}
+	if d.DeliveredAt.IsZero() {
+		d.DeliveredAt = time.Now().UTC()
+	}
+	m.webhookDeliveries = append(m.webhookDeliveries, d)
+	return d, nil
+}
+
+func (m *memoryTicketStore) ListWebhookDeliveries(_ context.Context, webhookID uuid.UUID, limit int) ([]domain.WebhookDelivery, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]domain.WebhookDelivery, 0)
+	for i := len(m.webhookDeliveries) - 1; i >= 0; i-- {
+		if m.webhookDeliveries[i].WebhookEndpointID == webhookID {
+			out = append(out, m.webhookDeliveries[i])
+			if len(out) >= limit {
+				break
+			}
+		}
 	}
 	return out, nil
 }
@@ -3007,5 +3137,128 @@ func TestEventSummaryMathChannelsAndExportFilters(t *testing.T) {
 	})
 	if err != nil || len(cashRows) != 1 || cashRows[0].AttendeeEmail != "cash@xhibia.test" {
 		t.Fatalf("expected 1 cash export row, got %+v (%v)", cashRows, err)
+	}
+}
+
+type stubWebhookDispatcher struct {
+	mu          sync.Mutex
+	allowPriv   bool
+	deliveries  int
+	lastEvent   string
+	lastSecret  string
+	lastPayload []byte
+}
+
+func (d *stubWebhookDispatcher) AllowPrivateURLs() bool { return d.allowPriv }
+
+func (d *stubWebhookDispatcher) Deliver(_ context.Context, ep domain.WebhookEndpoint, eventType string, rawBody []byte) domain.WebhookDelivery {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.deliveries++
+	d.lastEvent = eventType
+	d.lastSecret = ep.Secret
+	d.lastPayload = append([]byte(nil), rawBody...)
+	code := 200
+	return domain.WebhookDelivery{
+		ID:                uuid.New(),
+		WebhookEndpointID: ep.ID,
+		EventType:         eventType,
+		Status:            domain.WebhookDeliverySucceeded,
+		ResponseStatus:    &code,
+		AttemptCount:      1,
+		DeliveredAt:       time.Now().UTC(),
+	}
+}
+
+func TestWebhooksLifecycleTestPingAndDispatch(t *testing.T) {
+	ctx := context.Background()
+	store := newMemoryTicketStore()
+	disp := &stubWebhookDispatcher{allowPriv: false}
+	svc := service.NewTicketingService(store, newStubPaymentGateway(), &spyPublisher{}, newMemoryCheckinStore(), "test-secret", nil).
+		WithWebhookDispatcher(disp)
+
+	eventID := uuid.New()
+	otherEventID := uuid.New()
+	org := &auth.Claims{UserID: uuid.New(), Email: "org@xhibia.test", Role: domain.RoleOrganizer, EventID: &eventID}
+	otherOrg := &auth.Claims{UserID: uuid.New(), Email: "other@xhibia.test", Role: domain.RoleOrganizer, EventID: &otherEventID}
+
+	// SSRF guard rejects loopback URL.
+	if _, err := svc.CreateWebhookEndpoint(ctx, org, service.CreateWebhookEndpointInput{
+		EventID:          eventID,
+		URL:              "http://127.0.0.1:9000/hook",
+		SubscribedEvents: []string{"ticket.issued"},
+	}); !errors.Is(err, domain.ErrInvalidWebhookURL) {
+		t.Fatalf("expected ErrInvalidWebhookURL for loopback, got %v", err)
+	}
+
+	// Invalid event type rejected.
+	if _, err := svc.CreateWebhookEndpoint(ctx, org, service.CreateWebhookEndpointInput{
+		EventID:          eventID,
+		URL:              "https://hooks.example.com/xhibia",
+		SubscribedEvents: []string{"unknown.event"},
+	}); !errors.Is(err, domain.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for unknown event, got %v", err)
+	}
+
+	desc := "CRM sync"
+	created, err := svc.CreateWebhookEndpoint(ctx, org, service.CreateWebhookEndpointInput{
+		EventID:          eventID,
+		URL:              "https://hooks.example.com/xhibia",
+		Description:      &desc,
+		SubscribedEvents: []string{"ticket.issued", "checkin.recorded", "ticket.issued"},
+	})
+	if err != nil {
+		t.Fatalf("CreateWebhookEndpoint: %v", err)
+	}
+	if created.Secret == "" || created.SecretMasked != webhook.MaskSecret(created.Secret) {
+		t.Fatalf("unexpected created secret/mask: secret=%q masked=%q", created.Secret, created.SecretMasked)
+	}
+	if len(created.SubscribedEvents) != 2 {
+		t.Fatalf("expected deduplicated 2 subscribed events, got %+v", created.SubscribedEvents)
+	}
+
+	// Wrong-event organizer cannot list, test, update, or delete.
+	if _, err := svc.ListWebhookEndpoints(ctx, otherOrg, eventID); !errors.Is(err, domain.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden listing other event webhooks, got %v", err)
+	}
+	if _, err := svc.SendTestWebhook(ctx, otherOrg, created.ID); !errors.Is(err, domain.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden testing other event webhook, got %v", err)
+	}
+
+	// SendTestWebhook delivers webhook.test and records delivery log.
+	testDelivery, err := svc.SendTestWebhook(ctx, org, created.ID)
+	if err != nil || testDelivery.Status != domain.WebhookDeliverySucceeded || testDelivery.EventType != "webhook.test" {
+		t.Fatalf("SendTestWebhook failed: %+v (%v)", testDelivery, err)
+	}
+
+	// DispatchWebhookEvent dispatches subscribed ticket.issued but ignores unsubscribed ticket.cancelled.
+	if err := svc.DispatchWebhookEvent(ctx, eventID, "ticket.cancelled", []byte(`{"event_id":"`+eventID.String()+`"}`)); err != nil {
+		t.Fatalf("dispatch unsubscribed: %v", err)
+	}
+	if disp.deliveries != 1 {
+		t.Fatalf("expected unsubscribed event not delivered, deliveries=%d", disp.deliveries)
+	}
+	if err := svc.DispatchWebhookEvent(ctx, eventID, "ticket.issued", []byte(`{"event_id":"`+eventID.String()+`"}`)); err != nil {
+		t.Fatalf("dispatch subscribed: %v", err)
+	}
+	if disp.deliveries != 2 || disp.lastEvent != "ticket.issued" {
+		t.Fatalf("expected ticket.issued delivered, deliveries=%d lastEvent=%q", disp.deliveries, disp.lastEvent)
+	}
+
+	deliveries, err := svc.ListWebhookDeliveries(ctx, org, created.ID, 20)
+	if err != nil || len(deliveries) != 2 {
+		t.Fatalf("expected 2 delivery logs, got len=%d err=%v", len(deliveries), err)
+	}
+
+	// Deactivate & delete.
+	if _, err := svc.UpdateWebhookEndpoint(ctx, org, service.UpdateWebhookEndpointInput{
+		WebhookID:   created.ID,
+		SetIsActive: true,
+		IsActive:    false,
+	}); err != nil {
+		t.Fatalf("UpdateWebhookEndpoint: %v", err)
+	}
+	if err := svc.DeleteWebhookEndpoint(ctx, org, created.ID); err != nil {
+		t.Fatalf("DeleteWebhookEndpoint: %v", err)
 	}
 }

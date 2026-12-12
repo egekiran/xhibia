@@ -38,7 +38,7 @@ func TestPostgresQuotaLockingAndRedisCheckInIntegration(t *testing.T) {
 		t.Fatalf("run migrations: %v", err)
 	}
 
-	if _, err := pool.Exec(ctx, "TRUNCATE TABLE waitlist_entries, tickets, promo_codes, ticket_types, event_capacities"); err != nil {
+	if _, err := pool.Exec(ctx, "TRUNCATE TABLE webhook_deliveries, webhook_endpoints, waitlist_entries, tickets, promo_codes, ticket_types, event_capacities"); err != nil {
 		t.Fatalf("truncate tables: %v", err)
 	}
 
@@ -628,5 +628,44 @@ func TestPostgresQuotaLockingAndRedisCheckInIntegration(t *testing.T) {
 	})
 	if err != nil || len(cancelledExport) != 2 {
 		t.Fatalf("expected 2 cancelled export rows from postgres, got len=%d err=%v", len(cancelledExport), err)
+	}
+
+	// Step 5B: Webhook endpoints, JSONB event matching, delivery logs, and cascade delete.
+	whDesc := "Postgres Webhook"
+	whCreated, err := repo.CreateWebhookEndpoint(ctx, domain.WebhookEndpoint{
+		EventID:          promoEventID,
+		URL:              "https://hooks.example.com/pg",
+		Description:      &whDesc,
+		Secret:           "whsec_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		SubscribedEvents: []string{"ticket.issued", "checkin.recorded"},
+		IsActive:         true,
+	})
+	if err != nil {
+		t.Fatalf("CreateWebhookEndpoint failed: %v", err)
+	}
+	httpOK := 200
+	if _, err := repo.RecordWebhookDelivery(ctx, domain.WebhookDelivery{
+		WebhookEndpointID: whCreated.ID,
+		EventType:         "ticket.issued",
+		Status:            domain.WebhookDeliverySucceeded,
+		ResponseStatus:    &httpOK,
+		AttemptCount:      1,
+	}); err != nil {
+		t.Fatalf("RecordWebhookDelivery failed: %v", err)
+	}
+	whList, err := repo.ListWebhookEndpoints(ctx, promoEventID)
+	if err != nil || len(whList) != 1 || whList[0].LastDeliveryStatus == nil || *whList[0].LastDeliveryStatus != domain.WebhookDeliverySucceeded {
+		t.Fatalf("expected 1 webhook with succeeded last delivery, got %+v (%v)", whList, err)
+	}
+	activeIssued, err := repo.ListActiveWebhooksForEventType(ctx, promoEventID, "ticket.issued")
+	if err != nil || len(activeIssued) != 1 {
+		t.Fatalf("expected 1 active webhook for ticket.issued, got len=%d err=%v", len(activeIssued), err)
+	}
+	activeCancelled, err := repo.ListActiveWebhooksForEventType(ctx, promoEventID, "ticket.cancelled")
+	if err != nil || len(activeCancelled) != 0 {
+		t.Fatalf("expected 0 active webhooks for ticket.cancelled, got len=%d err=%v", len(activeCancelled), err)
+	}
+	if err := repo.DeleteWebhookEndpoint(ctx, whCreated.ID); err != nil {
+		t.Fatalf("DeleteWebhookEndpoint failed: %v", err)
 	}
 }

@@ -24,6 +24,7 @@ import (
 	"github.com/egekiran/xhibia/services/ticketing-service/internal/pb/paymentv1"
 	"github.com/egekiran/xhibia/services/ticketing-service/internal/repository"
 	"github.com/egekiran/xhibia/services/ticketing-service/internal/service"
+	"github.com/egekiran/xhibia/services/ticketing-service/internal/webhook"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 )
@@ -98,9 +99,11 @@ type simpleRepo struct {
 	ticketTypes     map[uuid.UUID]domain.TicketType
 	eventCapacities map[uuid.UUID]int
 	promoCodes      map[uuid.UUID]domain.PromoCode
-	tickets         map[uuid.UUID]domain.Ticket
-	waitlist        []domain.WaitlistEntry
-	byQR            map[string]uuid.UUID
+	tickets           map[uuid.UUID]domain.Ticket
+	waitlist          []domain.WaitlistEntry
+	webhooks          map[uuid.UUID]domain.WebhookEndpoint
+	webhookDeliveries []domain.WebhookDelivery
+	byQR              map[string]uuid.UUID
 }
 
 func (r *simpleRepo) CreateTicketType(_ context.Context, tt domain.TicketType) (domain.TicketType, error) {
@@ -829,6 +832,108 @@ func (r *simpleRepo) ListEventAttendeesForExport(_ context.Context, params repos
 			CheckedInAt:     t.CheckedInAt,
 			CreatedAt:       t.CreatedAt,
 		})
+	}
+	return out, nil
+}
+func (r *simpleRepo) CreateWebhookEndpoint(_ context.Context, ep domain.WebhookEndpoint) (domain.WebhookEndpoint, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.webhooks == nil {
+		r.webhooks = make(map[uuid.UUID]domain.WebhookEndpoint)
+	}
+	if ep.ID == uuid.Nil {
+		ep.ID = uuid.New()
+	}
+	now := time.Now().UTC()
+	ep.CreatedAt = now
+	ep.UpdatedAt = now
+	r.webhooks[ep.ID] = ep
+	return ep, nil
+}
+func (r *simpleRepo) ListWebhookEndpoints(_ context.Context, eventID uuid.UUID) ([]domain.WebhookEndpoint, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]domain.WebhookEndpoint, 0)
+	for _, ep := range r.webhooks {
+		if ep.EventID == eventID {
+			out = append(out, ep)
+		}
+	}
+	return out, nil
+}
+func (r *simpleRepo) GetWebhookEndpointByID(_ context.Context, webhookID uuid.UUID) (domain.WebhookEndpoint, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ep, ok := r.webhooks[webhookID]
+	if !ok {
+		return domain.WebhookEndpoint{}, domain.ErrNotFound
+	}
+	return ep, nil
+}
+func (r *simpleRepo) UpdateWebhookEndpoint(_ context.Context, params repository.UpdateWebhookEndpointParams) (domain.WebhookEndpoint, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ep, ok := r.webhooks[params.ID]
+	if !ok {
+		return domain.WebhookEndpoint{}, domain.ErrNotFound
+	}
+	if params.SetURL {
+		ep.URL = params.URL
+	}
+	if params.SetDescription {
+		ep.Description = params.Description
+	}
+	if params.SetSubscribedEvents {
+		ep.SubscribedEvents = params.SubscribedEvents
+	}
+	if params.SetIsActive {
+		ep.IsActive = params.IsActive
+	}
+	r.webhooks[ep.ID] = ep
+	return ep, nil
+}
+func (r *simpleRepo) DeleteWebhookEndpoint(_ context.Context, webhookID uuid.UUID) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.webhooks[webhookID]; !ok {
+		return domain.ErrNotFound
+	}
+	delete(r.webhooks, webhookID)
+	return nil
+}
+func (r *simpleRepo) ListActiveWebhooksForEventType(_ context.Context, eventID uuid.UUID, eventType string) ([]domain.WebhookEndpoint, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]domain.WebhookEndpoint, 0)
+	for _, ep := range r.webhooks {
+		if ep.EventID == eventID && ep.IsActive {
+			for _, sub := range ep.SubscribedEvents {
+				if sub == eventType {
+					out = append(out, ep)
+					break
+				}
+			}
+		}
+	}
+	return out, nil
+}
+func (r *simpleRepo) RecordWebhookDelivery(_ context.Context, d domain.WebhookDelivery) (domain.WebhookDelivery, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.webhookDeliveries = append(r.webhookDeliveries, d)
+	return d, nil
+}
+func (r *simpleRepo) ListWebhookDeliveries(_ context.Context, webhookID uuid.UUID, limit int) ([]domain.WebhookDelivery, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]domain.WebhookDelivery, 0)
+	for i := len(r.webhookDeliveries) - 1; i >= 0; i-- {
+		if r.webhookDeliveries[i].WebhookEndpointID == webhookID {
+			out = append(out, r.webhookDeliveries[i])
+			if len(out) >= limit {
+				break
+			}
+		}
 	}
 	return out, nil
 }
@@ -1733,5 +1838,103 @@ func TestEventSummaryAndAttendeeCSVExportEndpoints(t *testing.T) {
 	}
 	if got := handler.SanitizeCSVCell(" -100"); got != "' -100" {
 		t.Fatalf("expected trimmed leading minus sanitized, got %q", got)
+	}
+}
+
+func TestWebhookEndpointsRBACAndMaskedSecret(t *testing.T) {
+	priv, pubPEM := generateTestRSA(t)
+	verifier := auth.NewVerifier("xhibia-auth", "", pubPEM, time.Hour, 2*time.Second)
+
+	// Local receiver server to verify POST /test HMAC delivery end-to-end.
+	var receivedSig string
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		receivedSig = r.Header.Get("X-Xhibia-Signature")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer receiver.Close()
+
+	repo := &simpleRepo{
+		ticketTypes:     make(map[uuid.UUID]domain.TicketType),
+		eventCapacities: make(map[uuid.UUID]int),
+		promoCodes:      make(map[uuid.UUID]domain.PromoCode),
+		tickets:         make(map[uuid.UUID]domain.Ticket),
+		webhooks:        make(map[uuid.UUID]domain.WebhookEndpoint),
+		byQR:            make(map[string]uuid.UUID),
+	}
+	svc := service.NewTicketingService(repo, mockPayments{}, noopPublisher{}, &simpleCheckin{
+		locks: make(map[string]bool),
+		done:  make(map[string]bool),
+	}, "secret", nil).WithWebhookDispatcher(webhook.NewDispatcher(true, 2*time.Second))
+	h := handler.NewHandler(svc, okPinger{}, okPinger{}, okPinger{}, nil)
+	router := handler.NewRouter(h, verifier, metrics.New())
+
+	eventID := uuid.New()
+	orgToken := signTestJWT(t, priv, uuid.New(), domain.RoleOrganizer, &eventID)
+	visitorToken := signTestJWT(t, priv, uuid.New(), domain.RoleVisitor, nil)
+
+	// Visitor denied (403).
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/tickets/events/"+eventID.String()+"/webhooks", nil)
+	req.Header.Set("Authorization", "Bearer "+visitorToken)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for visitor listing webhooks, got %d", rec.Code)
+	}
+
+	// Organizer creates webhook -> 201 with full secret ONCE.
+	createBody := mustMarshal(t, map[string]any{
+		"url":               receiver.URL,
+		"description":       "Test Hook",
+		"subscribed_events": []string{"ticket.issued", "ticket.cancelled"},
+	})
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/tickets/events/"+eventID.String()+"/webhooks", bytes.NewReader(createBody))
+	req.Header.Set("Authorization", "Bearer "+orgToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 creating webhook, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var createdResp struct {
+		Data domain.WebhookEndpointCreated `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &createdResp)
+	if createdResp.Data.Secret == "" || !strings.HasPrefix(createdResp.Data.Secret, "whsec_") {
+		t.Fatalf("expected full whsec_ secret on create, got %+v", createdResp.Data)
+	}
+
+	// GET list must NOT leak full secret, only secret_masked.
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/tickets/events/"+eventID.String()+"/webhooks", nil)
+	req.Header.Set("Authorization", "Bearer "+orgToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), createdResp.Data.Secret) || !strings.Contains(rec.Body.String(), `"secret_masked"`) {
+		t.Fatalf("expected masked secret in list without full secret leak: %s", rec.Body.String())
+	}
+
+	// POST /test delivers signed ping & records delivery.
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/tickets/webhooks/"+createdResp.Data.ID.String()+"/test", nil)
+	req.Header.Set("Authorization", "Bearer "+orgToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"status":"succeeded"`) || !strings.HasPrefix(receivedSig, "sha256=") {
+		t.Fatalf("expected 200 succeeded test webhook with sha256 sig, got %d body=%s sig=%q", rec.Code, rec.Body.String(), receivedSig)
+	}
+
+	// GET /deliveries returns recorded delivery.
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/tickets/webhooks/"+createdResp.Data.ID.String()+"/deliveries?limit=10", nil)
+	req.Header.Set("Authorization", "Bearer "+orgToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"webhook.test"`) {
+		t.Fatalf("expected 200 deliveries with webhook.test, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// DELETE returns 204 No Content.
+	req = httptest.NewRequest(http.MethodDelete, "/api/v1/tickets/webhooks/"+createdResp.Data.ID.String(), nil)
+	req.Header.Set("Authorization", "Bearer "+orgToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 deleting webhook, got %d", rec.Code)
 	}
 }

@@ -37,6 +37,10 @@ type Config struct {
 	RabbitMQExhibitorQueue      string
 	RabbitMQExhibitorDLQ        string
 	RabbitMQExhibitorRoutingKey string
+	RabbitMQWebhookQueue        string
+	RabbitMQWebhookDLQ          string
+
+	WebhookAllowPrivateURLs bool
 
 	PaymentGRPCAddr    string
 	PaymentGRPCTimeout time.Duration
@@ -108,6 +112,10 @@ func Load() (*Config, error) {
 		RabbitMQExhibitorQueue:      getEnv("RABBITMQ_EXHIBITOR_QUEUE", "ticketing.exhibitor_passes"),
 		RabbitMQExhibitorDLQ:        getEnv("RABBITMQ_EXHIBITOR_DLQ", "ticketing.exhibitor_passes.dlq"),
 		RabbitMQExhibitorRoutingKey: getEnv("RABBITMQ_EXHIBITOR_ROUTING_KEY", "exhibitor.pass_requested"),
+		RabbitMQWebhookQueue:        getEnv("RABBITMQ_WEBHOOK_QUEUE", "ticketing.webhooks"),
+		RabbitMQWebhookDLQ:          getEnv("RABBITMQ_WEBHOOK_DLQ", "ticketing.webhooks.dlq"),
+
+		WebhookAllowPrivateURLs: getEnvBool("WEBHOOK_ALLOW_PRIVATE_URLS", false),
 
 		PaymentGRPCAddr:    getEnv("PAYMENT_GRPC_ADDR", "payment-service:50051"),
 		PaymentGRPCTimeout: time.Duration(grpcTimeoutSec) * time.Second,
@@ -187,4 +195,16 @@ func getEnvInt(key string, fallback int) (int, error) {
 		return 0, fmt.Errorf("invalid integer for %s: %w", key, err)
 	}
 	return parsed, nil
+}
+
+func getEnvBool(key string, fallback bool) bool {
+	raw, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(raw) == "" {
+		return fallback
+	}
+	parsed, err := strconv.ParseBool(strings.TrimSpace(raw))
+	if err != nil {
+		return fallback
+	}
+	return parsed
 }

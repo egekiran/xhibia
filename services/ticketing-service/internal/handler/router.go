@@ -71,6 +71,25 @@ func NewRouter(h *Handler, verifier *auth.Verifier, m *metrics.Metrics) http.Han
 			r.With(auth.RequireRoles(domain.RoleSuperAdmin, domain.RoleOrganizer)).
 				Get("/tickets/events/{event_id}/attendees/export", h.ExportEventAttendeesCSV)
 
+			// Outbound Webhooks
+			r.With(auth.RequireRoles(domain.RoleSuperAdmin, domain.RoleOrganizer)).
+				Post("/tickets/events/{event_id}/webhooks", h.CreateWebhookEndpoint)
+
+			r.With(auth.RequireRoles(domain.RoleSuperAdmin, domain.RoleOrganizer)).
+				Get("/tickets/events/{event_id}/webhooks", h.ListWebhookEndpoints)
+
+			r.With(auth.RequireRoles(domain.RoleSuperAdmin, domain.RoleOrganizer)).
+				Patch("/tickets/webhooks/{webhook_id}", h.UpdateWebhookEndpoint)
+
+			r.With(auth.RequireRoles(domain.RoleSuperAdmin, domain.RoleOrganizer)).
+				Delete("/tickets/webhooks/{webhook_id}", h.DeleteWebhookEndpoint)
+
+			r.With(auth.RequireRoles(domain.RoleSuperAdmin, domain.RoleOrganizer)).
+				Get("/tickets/webhooks/{webhook_id}/deliveries", h.ListWebhookDeliveries)
+
+			r.With(auth.RequireRoles(domain.RoleSuperAdmin, domain.RoleOrganizer)).
+				Post("/tickets/webhooks/{webhook_id}/test", h.SendTestWebhook)
+
 			r.With(auth.RequireRoles(domain.RoleKiosk, domain.RoleOrganizer, domain.RoleSuperAdmin)).
 				Post("/checkin/scan", h.ScanCheckIn)
 

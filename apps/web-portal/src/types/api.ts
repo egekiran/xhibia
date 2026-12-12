@@ -289,6 +289,39 @@ export interface AttendeeExportFilters {
   q?: string
 }
 
+export type WebhookEventType = 'ticket.issued' | 'ticket.cancelled' | 'checkin.recorded'
+
+export type WebhookDeliveryStatus = 'succeeded' | 'failed'
+
+export interface WebhookEndpoint {
+  id: string
+  event_id: string
+  url: string
+  description: string | null
+  secret_masked: string
+  subscribed_events: WebhookEventType[]
+  is_active: boolean
+  last_delivery_status?: WebhookDeliveryStatus | null
+  last_delivered_at?: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface WebhookEndpointCreated extends WebhookEndpoint {
+  secret: string
+}
+
+export interface WebhookDelivery {
+  id: string
+  webhook_endpoint_id: string
+  event_type: string
+  status: WebhookDeliveryStatus
+  response_status: number | null
+  attempt_count: number
+  error_message: string | null
+  delivered_at: string
+}
+
 export interface DeskAttendee {
   ticket_id: string
   event_id: string

@@ -769,6 +769,223 @@ func derefString(ptr *string) string {
 	return *ptr
 }
 
+type createWebhookEndpointRequest struct {
+	URL              string   `json:"url"`
+	Description      *string  `json:"description"`
+	SubscribedEvents []string `json:"subscribed_events"`
+	IsActive         *bool    `json:"is_active"`
+}
+
+type patchStringSlice struct {
+	Set   bool
+	Value []string
+}
+
+func (p *patchStringSlice) UnmarshalJSON(data []byte) error {
+	p.Set = true
+	if string(data) == "null" {
+		p.Value = nil
+		return nil
+	}
+	var s []string
+	if err := json.Unmarshal(data, &s); err != nil {
+		return err
+	}
+	p.Value = s
+	return nil
+}
+
+type updateWebhookEndpointRequest struct {
+	URL              patchString      `json:"url"`
+	Description      patchString      `json:"description"`
+	SubscribedEvents patchStringSlice `json:"subscribed_events"`
+	IsActive         *bool            `json:"is_active"`
+}
+
+func (h *Handler) CreateWebhookEndpoint(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.ClaimsFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "Unauthenticated.")
+		return
+	}
+
+	eventID, err := uuid.Parse(chi.URLParam(r, "event_id"))
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "invalid_input", "event_id path parameter must be a valid UUID.")
+		return
+	}
+
+	var req createWebhookEndpointRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+
+	created, err := h.svc.CreateWebhookEndpoint(r.Context(), claims, service.CreateWebhookEndpointInput{
+		EventID:          eventID,
+		URL:              req.URL,
+		Description:      req.Description,
+		SubscribedEvents: req.SubscribedEvents,
+		IsActive:         req.IsActive,
+	})
+	if err != nil {
+		h.handleDomainError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, map[string]any{"data": created})
+}
+
+func (h *Handler) ListWebhookEndpoints(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.ClaimsFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "Unauthenticated.")
+		return
+	}
+
+	eventID, err := uuid.Parse(chi.URLParam(r, "event_id"))
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "invalid_input", "event_id path parameter must be a valid UUID.")
+		return
+	}
+
+	endpoints, err := h.svc.ListWebhookEndpoints(r.Context(), claims, eventID)
+	if err != nil {
+		h.handleDomainError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"data": endpoints})
+}
+
+func (h *Handler) UpdateWebhookEndpoint(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.ClaimsFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "Unauthenticated.")
+		return
+	}
+
+	webhookID, err := uuid.Parse(chi.URLParam(r, "webhook_id"))
+	if err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "Webhook endpoint not found.")
+		return
+	}
+
+	var req updateWebhookEndpointRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+
+	if req.URL.Set && req.URL.Value == nil {
+		writeError(w, http.StatusUnprocessableEntity, "invalid_webhook_url", "Webhook URL cannot be null.")
+		return
+	}
+
+	var urlVal string
+	if req.URL.Value != nil {
+		urlVal = *req.URL.Value
+	}
+	var isActiveVal bool
+	setIsActive := req.IsActive != nil
+	if setIsActive {
+		isActiveVal = *req.IsActive
+	}
+
+	updated, err := h.svc.UpdateWebhookEndpoint(r.Context(), claims, service.UpdateWebhookEndpointInput{
+		WebhookID:           webhookID,
+		SetURL:              req.URL.Set,
+		URL:                 urlVal,
+		SetDescription:      req.Description.Set,
+		Description:         req.Description.Value,
+		SetSubscribedEvents: req.SubscribedEvents.Set,
+		SubscribedEvents:    req.SubscribedEvents.Value,
+		SetIsActive:         setIsActive,
+		IsActive:            isActiveVal,
+	})
+	if err != nil {
+		h.handleDomainError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"data": updated})
+}
+
+func (h *Handler) DeleteWebhookEndpoint(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.ClaimsFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "Unauthenticated.")
+		return
+	}
+
+	webhookID, err := uuid.Parse(chi.URLParam(r, "webhook_id"))
+	if err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "Webhook endpoint not found.")
+		return
+	}
+
+	if err := h.svc.DeleteWebhookEndpoint(r.Context(), claims, webhookID); err != nil {
+		h.handleDomainError(w, err)
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *Handler) ListWebhookDeliveries(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.ClaimsFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "Unauthenticated.")
+		return
+	}
+
+	webhookID, err := uuid.Parse(chi.URLParam(r, "webhook_id"))
+	if err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "Webhook endpoint not found.")
+		return
+	}
+
+	limit := 0
+	if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
+		parsed, parseErr := strconv.Atoi(rawLimit)
+		if parseErr != nil || parsed <= 0 {
+			writeError(w, http.StatusUnprocessableEntity, "invalid_input", "limit query parameter must be a positive integer.")
+			return
+		}
+		limit = parsed
+	}
+
+	deliveries, err := h.svc.ListWebhookDeliveries(r.Context(), claims, webhookID, limit)
+	if err != nil {
+		h.handleDomainError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"data": deliveries})
+}
+
+func (h *Handler) SendTestWebhook(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.ClaimsFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "Unauthenticated.")
+		return
+	}
+
+	webhookID, err := uuid.Parse(chi.URLParam(r, "webhook_id"))
+	if err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "Webhook endpoint not found.")
+		return
+	}
+
+	delivery, err := h.svc.SendTestWebhook(r.Context(), claims, webhookID)
+	if err != nil {
+		h.handleDomainError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"data": delivery})
+}
+
 type checkinScanRequest struct {
 	QRToken string `json:"qr_token"`
 	EventID string `json:"event_id"`
@@ -1050,6 +1267,8 @@ func (h *Handler) handleDomainError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "tier_not_sold_out", "This ticket tier still has available spots.")
 	case errors.Is(err, domain.ErrAlreadyOnWaitlist):
 		writeError(w, http.StatusConflict, "already_on_waitlist", "You are already on the waitlist for this tier.")
+	case errors.Is(err, domain.ErrInvalidWebhookURL):
+		writeError(w, http.StatusUnprocessableEntity, "invalid_webhook_url", "Webhook URL must be a valid public http:// or https:// address.")
 	case errors.Is(err, domain.ErrPaymentUpstream):
 		writeError(w, http.StatusBadGateway, "payment_service_error", "Failed to communicate with payment service.")
 	default:

@@ -344,3 +344,42 @@ type AttendeeExportRow struct {
 	CheckedInAt     *time.Time
 	CreatedAt       time.Time
 }
+
+type WebhookDeliveryStatus string
+
+const (
+	WebhookDeliverySucceeded WebhookDeliveryStatus = "succeeded"
+	WebhookDeliveryFailed    WebhookDeliveryStatus = "failed"
+)
+
+type WebhookEndpoint struct {
+	ID                 uuid.UUID              `json:"id"`
+	EventID            uuid.UUID              `json:"event_id"`
+	URL                string                 `json:"url"`
+	Description        *string                `json:"description"`
+	Secret             string                 `json:"-"`
+	SecretMasked       string                 `json:"secret_masked"`
+	SubscribedEvents   []string               `json:"subscribed_events"`
+	IsActive           bool                   `json:"is_active"`
+	LastDeliveryStatus *WebhookDeliveryStatus `json:"last_delivery_status,omitempty"`
+	LastDeliveredAt    *time.Time             `json:"last_delivered_at,omitempty"`
+	CreatedAt          time.Time              `json:"created_at"`
+	UpdatedAt          time.Time              `json:"updated_at"`
+}
+
+// WebhookEndpointCreated is returned once upon creation with the full signing secret.
+type WebhookEndpointCreated struct {
+	WebhookEndpoint
+	Secret string `json:"secret"`
+}
+
+type WebhookDelivery struct {
+	ID                uuid.UUID             `json:"id"`
+	WebhookEndpointID uuid.UUID             `json:"webhook_endpoint_id"`
+	EventType         string                `json:"event_type"`
+	Status            WebhookDeliveryStatus `json:"status"`
+	ResponseStatus    *int                  `json:"response_status"`
+	AttemptCount      int                   `json:"attempt_count"`
+	ErrorMessage      *string               `json:"error_message"`
+	DeliveredAt       time.Time             `json:"delivered_at"`
+}
